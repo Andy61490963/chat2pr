@@ -1,7 +1,7 @@
 FROM node:24-bookworm-slim AS build
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci --fetch-retries=4 --fetch-retry-maxtimeout=120000 --fetch-timeout=600000
 COPY . .
 RUN npm run build
 FROM node:24-bookworm-slim

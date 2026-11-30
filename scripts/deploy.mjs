@@ -91,10 +91,12 @@ async function request(url, options = {}) {
     return { status: 0, body: String(error?.cause?.code ?? error?.message) };
   }
 }
-const runnerHealth = () =>
-  request(`${runner}/health`, {
+const authenticatedRequest = (url) =>
+  request(url, {
     headers: { "x-runner-key": localSecrets().runnerSecret ?? "" },
   });
+const runnerHealth = () => authenticatedRequest(`${runner}/health`);
+const appRevision = () => authenticatedRequest(`${app}/internal/deploy/revision`);
 async function until(check, seconds) {
   const deadline = Date.now() + seconds * 1000;
   for (;;) {
@@ -211,7 +213,7 @@ async function smoke(expected, readyAt) {
   );
 
   const runnerState = await runnerHealth();
-  for (const [name, response] of [["app", health], ["執行器", runnerState]]) {
+  for (const [name, response] of [["app", await appRevision()], ["執行器", runnerState]]) {
     const check = revisionCheck(name, response, expected);
     add(`${name} 版本`, check.ok, check.detail);
   }
@@ -361,7 +363,7 @@ async function apply(before, expected) {
     }
     if (plan.install || !existsSync("node_modules")) {
       step("安裝相依套件");
-      run("npm", ["ci"], { shell: true, what: "npm ci" });
+      run("npm", ["ci", "--fetch-retries=4", "--fetch-retry-maxtimeout=120000", "--fetch-timeout=600000"], { shell: true, what: "npm ci" });
     }
     step("建置工作映像（沒有變更時直接使用快取）");
     run("docker", [
@@ -471,7 +473,7 @@ async function deploy(expected) {
   await deployRevision({
     target: expected, recorded, force: flag("--rebuild") || flag("--restart-host"),
     current: async () => {
-      const [appHealth, hostHealth] = await Promise.all([request(`${app}/health`), runnerHealth()]);
+      const [appHealth, hostHealth] = await Promise.all([appRevision(), runnerHealth()]);
       const matches = revisionCheck("app", appHealth, expected).ok && revisionCheck("執行器", hostHealth, expected).ok;
       if (matches) console.log(`執行中的服務已是 ${expected.slice(0, 7)}，只執行冒煙測試。`);
       return matches;

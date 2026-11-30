@@ -3,6 +3,16 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  deploy-images:
+    name: 建置部署映像
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: 建置定期檢查與服務映像
+        run: |
+          docker build -f infra/check/Dockerfile .
+          docker build --build-arg DEPLOY_REVISION="$GITHUB_SHA" .
   dashboard:
     name: 看板瀏覽器驗收
     runs-on: ubuntu-latest
