@@ -7,8 +7,8 @@ import type {
 } from "../shared/context-evidence.js";
 
 
-const messageHash = "encode(sha256(convert_to(m.text,'UTF8')),'hex')";
-const readableToken = `CASE WHEN NOT m.revoked AND m.received_at>message_retention_cutoff()
+export const messageHash = "encode(sha256(convert_to(m.text,'UTF8')),'hex')";
+export const readableToken = `CASE WHEN NOT m.revoked AND m.received_at>message_retention_cutoff()
   AND nullif(btrim(m.text),'') IS NOT NULL AND m.document_error IS NULL
   THEN m.content_revision::text || ':' || ${messageHash} END`;
 const selectedText = "e.phase='triage-selected' AND e.source_kind='message'";

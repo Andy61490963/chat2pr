@@ -1,6 +1,7 @@
 import { dashboardAlerts } from "./dashboard-alerts.js";
 import { stuckTasks } from "./stuck-tasks.js";
 import { pickLists, registerPickLists } from "./pick-lists.js";
+import { registerSpecPlans } from "./spec-plans.js";
 import { createFollowup, relinkTask } from "./followup.js";
 import { createBaselineRepair } from "./baseline.js";
 import { probeSystem } from "./system-status.js";
@@ -235,6 +236,7 @@ export async function buildApp(
   app.setErrorHandler(replyError);
   registerChat(app, db);
   registerPickLists(app, db);
+  registerSpecPlans(app, db);
   registerProjectContext(app, db, enqueueValidation);
   const askConnection = (prompt: string, schema: Record<string, unknown>) =>
     new ProjectSetup(
