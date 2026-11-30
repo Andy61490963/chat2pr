@@ -1,3 +1,4 @@
+import { parseConnectionCode } from "../shared/triage-diagnostic.js";
 import { maskCredentials } from "../shared/credentials.js";
 import { ObservationBuffer, RunnerResponseError, safeDetail } from "./observation.js";
 import { registerRunnerSecrets } from "./runner-secrets.js";
@@ -657,14 +658,14 @@ app.post("/ai", async (req, reply) => {
           if (error instanceof AppError) throw error;
           const status = error && typeof error === "object" && "statusCode" in error ? error.statusCode : undefined;
           throw new RunnerResponseError(typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500,
-            "容器引擎無法完成工作", undefined, "container");
+            "容器引擎無法完成工作", undefined, "container", parseConnectionCode(error && typeof error === "object" && "code" in error ? error.code : undefined));
         }),
     );
   } catch (error) {
     if (error instanceof BrokerError && error.kind)
       return reply.code(error.statusCode).send({ error: maskCredentials(error.message).slice(0, 2000), upstreamFailure: { kind: error.kind } });
     if (error instanceof RunnerResponseError)
-      return reply.code(error.statusCode).send({ error: error.message, runnerFailure: error.runnerFailure });
+      return reply.code(error.statusCode).send({ error: error.message, runnerFailure: error.runnerFailure, connectionCode: error.connectionCode });
     throw error;
   } finally {
     broker.revoke(runId);

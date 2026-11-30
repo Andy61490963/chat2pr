@@ -54,7 +54,8 @@ export const triageNextStep: Record<TriageCode, string> = {
   unknown: "請將批次編號及發生時間交給維護者查核。",
 };
 export type SourceCounts = Record<"text" | "image" | "document" | "other", number>;
-export const connectionCodes = ["TIMEOUT", "ETIMEDOUT", "UND_ERR_HEADERS_TIMEOUT", "ECONNRESET", "ECONNREFUSED", "EPIPE", "EAI_AGAIN", "ENOTFOUND"] as const;
+export const connectionCodes = ["TIMEOUT", "ETIMEDOUT", "UND_ERR_HEADERS_TIMEOUT", "ECONNRESET", "ECONNREFUSED", "EPIPE", "EAI_AGAIN", "ENOTFOUND", "ENOENT"] as const;
+export const parseConnectionCode = (value: unknown) => connectionCodes.find(code => code === value);
 export const outputProblems = { empty: "模型回覆空白", envelope: "執行器回覆的外層格式錯誤", json: "無法解析模型回覆的 JSON", fields: "模型回覆的欄位不符" } as const;
 export const schemaCodes = {
   invalid_type: "型別不符", too_big: "超過上限", too_small: "低於下限", invalid_format: "格式不符",

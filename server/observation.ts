@@ -6,6 +6,7 @@ import {
   type WorkerEventRejectionReason,
 } from "../shared/worker-event.js";
 import { Database } from "./db.js";
+import type { TriageEvidence } from "../shared/triage-diagnostic.js";
 import type { UpstreamFailure } from "../shared/upstream-failure.js";
 import { AppError, redact } from "./policy.js";
 
@@ -190,7 +191,8 @@ export class ObservationBuffer {
 
 export type RunnerFailure = "container" | "worker_image_invalid" | "worker_image_missing";
 export class RunnerResponseError extends AppError {
-  constructor(status: number, message: string, readonly upstreamFailure?: UpstreamFailure, readonly runnerFailure?: RunnerFailure) {
+  constructor(status: number, message: string, readonly upstreamFailure?: UpstreamFailure, readonly runnerFailure?: RunnerFailure,
+    readonly connectionCode?: TriageEvidence["connectionCode"]) {
     super(status, message);
   }
 }

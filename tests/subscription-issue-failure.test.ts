@@ -5,12 +5,13 @@ import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { HttpRunner, RunInferenceDiagnostics, type PhaseResult } from "../server/execution.js";
 import { db, fixture as seed, reset, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
-import { CodexClassifier, Triage } from "../server/triage.js";
+import { CodexClassifier, ModeClassifier, Triage } from "../server/triage.js";
 import { modelFailure } from "../server/triage-diagnostic.js";
 import { WorkerImageError } from "../server/containers.js";
 import { Budget } from "../server/budget.js";
 import { GitHub } from "../server/github.js";
 import { Line } from "../server/line.js";
+import { subscriptionGateName } from "../server/subscription-gate.js";
 import { runTriageJob } from "../server/jobs.js";
 import { subscriptionLimits } from "../server/subscription-broker.js";
 import { upstreamFailureText, type UpstreamFailure } from "../shared/upstream-failure.js";
@@ -93,7 +94,7 @@ const eventStream = (event: unknown) => new Response(`data: ${JSON.stringify(eve
 type Case = {
   name: string; code: string; kind?: UpstreamFailure["kind"]; status?: number; runnerStatus?: number;
   exitCode?: number; oomKilled?: boolean; reply?: () => Response; containerError?: boolean; authError?: boolean;
-  output?: string; limit?: "requestBytes" | "responseBytes"; outputProblem?: string;
+  output?: string; connectionCode?: string; limit?: "requestBytes" | "responseBytes"; outputProblem?: string;
 };
 const cases: Case[] = [
   ...([
@@ -115,7 +116,7 @@ const cases: Case[] = [
   { name: "只有結束碼", code: "worker_exit", exitCode: 1 },
   ...[400, 404, 409, 429, 500].map(runnerStatus => ({
     name: ({ 400: "映像過舊", 404: "映像不存在", 409: "引擎衝突", 429: "引擎限流", 500: "引擎離線" } as Record<number,string>)[runnerStatus],
-    code: runnerStatus === 500 ? "service_unavailable" : runnerStatus === 400 ? "worker_image_invalid" : runnerStatus === 404 ? "worker_image_missing" : "runner_error", runnerStatus, containerError: true,
+    code: runnerStatus === 500 ? "service_unavailable" : runnerStatus === 400 ? "worker_image_invalid" : runnerStatus === 404 ? "worker_image_missing" : "runner_error", runnerStatus, containerError: true, ...(runnerStatus === 500 && { connectionCode: "ENOENT" }),
   })),
   { name: "空白輸出", code: "invalid_output", exitCode: 0, output: "  ", outputProblem: "empty" },
 ];
@@ -138,7 +139,7 @@ it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理�
   try {
     fixture.container.mockImplementation(async (_id, _image, _command, _net, input: string) => {
       if (c.runnerStatus === 400 || c.runnerStatus === 404) throw new WorkerImageError(c.runnerStatus === 400 ? "worker_image_invalid" : "worker_image_missing", c.runnerStatus, privateData);
-      if (c.containerError) throw Object.assign(new Error(privateData), { statusCode: c.runnerStatus === 500 ? undefined : c.runnerStatus });
+      if (c.containerError) throw Object.assign(new Error(privateData), { statusCode: c.runnerStatus === 500 ? undefined : c.runnerStatus, code: c.connectionCode });
       const job = JSON.parse(input);
       expect(job.timeoutMs).toBe(290000);
       if (c.reply || c.limit) await fixture.broker!.inject({ method: "POST", url: new URL(job.proxyUrl).pathname + "/responses",
@@ -146,7 +147,9 @@ it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理�
       return { exitCode: c.exitCode, stdout: c.output ?? privateData, stderr: privateData,
         ...(c.oomKilled !== undefined && { oomKilled: c.oomKilled }) };
     });
-    const triage = new Triage(db, new CodexClassifier(runner), github, new Line(db), new Budget(db));
+    await db.query("INSERT INTO service_health(name,ok,detail) VALUES($1,true,'額度可用') ON CONFLICT(name) DO UPDATE SET ok=true,checked_at=now()", [subscriptionGateName]);
+    const model = new CodexClassifier(runner);
+    const triage = new Triage(db, new ModeClassifier(db, model, model), github, new Line(db), new Budget(db));
     await expect(runTriageJob(db, triage, "group-a")).rejects.toThrow();
     const response = await app.inject({ url: "/api/state", headers: await session() });
     expect(response.statusCode).toBe(200);
@@ -154,10 +157,11 @@ it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理�
     const reading = health.find((h: { name: string }) => h.name === "triage");
     const expected = { stage: c.outputProblem ? "validate" : "model", code: c.code,
       ...(c.kind && { upstreamKind: c.kind }), ...(c.status && { upstreamStatus: c.status }),
-      ...(c.runnerStatus && { runnerStatus: c.runnerStatus }), ...(c.exitCode && { exitCode: c.exitCode }),
+      ...(c.runnerStatus && { runnerStatus: c.runnerStatus }), ...(c.exitCode !== undefined && { exitCode: c.exitCode }), ...(c.connectionCode && { connectionCode: c.connectionCode }),
       ...(c.oomKilled && { oomKilled: true }), ...(c.outputProblem && { outputProblem: c.outputProblem }) };
     const saved = await db.one("SELECT triage_recent,triage_error,triage_last_stop,extract(epoch FROM triage_retry_at-now()) AS delay FROM groups");
     expect(saved.triage_last_stop).toMatchObject(expected);
+    expect(await db.one("SELECT ok FROM service_health WHERE name=$1", [subscriptionGateName])).toEqual({ ok: true });
     expect(Number(saved.delay)).toBeGreaterThan(57);
     expect(Number(saved.delay)).toBeLessThanOrEqual(60);
     expect(groups[0]).toMatchObject({ triage_failures: 3, triage_pending: 1, triage_recent: [saved.triage_last_stop], triage_last_stop: saved.triage_last_stop });
@@ -167,8 +171,24 @@ it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理�
     expect(JSON.stringify([saved, groups, alerts, health, notices])).not.toContain(privateData);
   } finally {
     if (c.limit && prior !== undefined) subscriptionLimits[c.limit] = prior;
+    await db.query("DELETE FROM service_health WHERE name=$1", [subscriptionGateName]);
     await app.close();
   }
+});
+
+it("其他一次性推論成功時不新增完成訊號", async () => {
+  fixture.credentials.mockResolvedValue(identity);
+  fixture.upstream.mockImplementation(async () => eventStream({ type: "response.completed", response: {
+    usage: { input_tokens: 2, output_tokens: 1 }, output: [{ type: "message", content: [{ type: "output_text", text: "完成" }] }],
+  } }));
+  const expected = { exitCode: 0, stdout: "完成", stderr: "" };
+  fixture.container.mockImplementation(async (_id, _image, _cmd, _net, input: string) => {
+    const job = JSON.parse(input);
+    expect((await fixture.broker!.inject({ method: "POST", url: new URL(job.proxyUrl).pathname + "/responses",
+      headers: { authorization: `Bearer ${job.token}` }, payload: { model: job.model, input: [], stream: true, store: false } })).statusCode).toBe(200);
+    return expected;
+  });
+  expect(await runner.call("ai", { image: "test-worker", job: { mode: "subscription", kind: "triage" }, timeoutMs: 10000 })).toEqual(expected);
 });
 
 const categories = {

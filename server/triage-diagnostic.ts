@@ -1,6 +1,6 @@
 import OpenAI from "openai";
 import type { SourceCounts, TriageEvidence, TriageCode, TriageDiagnostic, TriageStage } from "../shared/triage-diagnostic.js";
-import { connectionCodes, triageReason, triageNextStep, triageReasons } from "../shared/triage-diagnostic.js";
+import { parseConnectionCode, triageReason, triageNextStep, triageReasons } from "../shared/triage-diagnostic.js";
 import { parseUpstreamFailure, upstreamFailureCategory } from "../shared/upstream-failure.js";
 import { RunnerConnectionError, RunnerResponseError } from "./observation.js";
 import { AppError } from "./policy.js";
@@ -41,7 +41,7 @@ export function modelFailure(error: unknown, worker?: { exitCode: number; oomKil
   }
   const upstream = error && typeof error === "object" && "upstreamFailure" in error
     ? parseUpstreamFailure(error.upstreamFailure) : undefined;
-  const connectionCode = error instanceof RunnerConnectionError ? connectionCodes.find(code => code === error.code) : undefined;
+  const connectionCode = error instanceof RunnerConnectionError ? parseConnectionCode(error.code) : runner?.connectionCode;
   const evidence: TriageEvidence = {
     ...(upstream && { upstreamKind: upstream.kind }), ...(upstream?.status !== undefined && { upstreamStatus: upstream.status }),
     ...(runner && Number.isInteger(runner.statusCode) && runner.statusCode >= 100 && runner.statusCode <= 599 && { runnerStatus: runner.statusCode }),
@@ -74,7 +74,7 @@ export function modelFailure(error: unknown, worker?: { exitCode: number; oomKil
     return fail("service_unavailable", status ?? 503);
   if (status === 401 || status === 403) return fail("model_config", status);
   if (runner) return fail("runner_error");
-  return error;
+  return worker ? new Error("Codex 需求辨識失敗") : error;
 }
 
 export async function recordTriageFailure(db: Database, line: Line, groupId: string, d: TriageDiagnostic) {

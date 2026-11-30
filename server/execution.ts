@@ -45,6 +45,7 @@ import { hash } from "./auth.js";
 import { AppError, classifyRisk, redact, taipeiDay } from "./policy.js";
 import { subscriptionLimited } from "./triage.js";
 import { recordWorkInference, recordWorkInferenceFailure } from "./inference-health.js";
+import { parseConnectionCode } from "../shared/triage-diagnostic.js";
 import { parseUpstreamFailure, taskRetryDelays, upstreamFailureText, type UpstreamFailure } from "../shared/upstream-failure.js";
 import {
   classifyFailure,
@@ -414,7 +415,7 @@ export class HttpRunner implements Runner {
     return this.response(r) as T;
   }
   private response(r: { status: number; body: string }) {
-    let data: { error?: string; upstreamFailure?: unknown; runnerFailure?: unknown };
+    let data: { error?: string; upstreamFailure?: unknown; runnerFailure?: unknown; connectionCode?: unknown };
     try {
       data = JSON.parse(r.body);
     } catch {
@@ -426,6 +427,7 @@ export class HttpRunner implements Runner {
         typeof data?.error === "string" ? data.error : "執行器連線失敗",
         parseUpstreamFailure(data?.upstreamFailure),
         data?.runnerFailure === "container" || data?.runnerFailure === "worker_image_missing" || data?.runnerFailure === "worker_image_invalid" ? data.runnerFailure : undefined,
+        parseConnectionCode(data?.connectionCode),
       );
     return data;
   }

@@ -480,7 +480,13 @@ export class CodexClassifier implements Classifier {
       throw modelFailure({ upstreamFailure: result.upstreamFailure }, { exitCode: result.exitCode, oomKilled: result.oomKilled,
         timedOut: result.exitCode === 124 && result.stdout?.trim() === '{"timedOut":true}' });
     }
-    return readClassification(result.stdout, input.messages, true);
+    try {
+      return readClassification(result.stdout, input.messages, true);
+    } catch (error) {
+      if (error instanceof TriageFailure) throw new TriageFailure(error.code, error.statusCode, error.message, error.missing,
+        { ...error.evidence, exitCode: 0 });
+      throw error;
+    }
   }
 }
 export const subscriptionLimited = (stderr: string) =>
