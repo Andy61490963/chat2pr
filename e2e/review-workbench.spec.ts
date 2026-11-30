@@ -816,3 +816,36 @@ test("375px 首屏看見三筆，標題至少佔列寬六成，可全頁審核�
   await expect(row(page, tasks[0].title)).toBeFocused();
   await expect(page).not.toHaveURL(/review=/);
 });
+
+test("管理者檢視新的來源正文並勾選確認後，才送出看到的來源版本", async ({
+  page,
+}) => {
+  const fixture = reviewWorkbenchFixture();
+  const task = fixture.tasks[0];
+  const detail = fixture.details.get(task.id)!;
+  const token = "3:" + "a".repeat(64);
+  detail.sources[0].reviewToken = token;
+  await openFixture(page, fixture);
+  await page.goto(`/?review=${task.id}`);
+  await panel(page).getByRole("button", { name: "修改這一題" }).click();
+  const form = panel(page).locator("#amend-task");
+  await expect(
+    form.getByText(fixture.reviewSource, { exact: true }),
+  ).toBeVisible();
+  const save = form.getByRole("button", { name: "儲存為新版本" });
+  await expect(save).toBeDisabled();
+  await form
+    .getByRole("checkbox", { name: "我已檢視上述來源，採用目前版本" })
+    .check();
+  const path = `/api/tasks/${task.id}/actions`;
+  await page.route("**" + path, (route) => route.fulfill({ json: task }));
+  const sent = page.waitForRequest(
+    (r) => new URL(r.url()).pathname === path && r.method() === "POST",
+  );
+  await save.click();
+  expect((await sent).postDataJSON()).toMatchObject({
+    action: "amend",
+    version: task.version,
+    sourceReview: [{ id: detail.sources[0].id, token }],
+  });
+});

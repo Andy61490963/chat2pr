@@ -99,3 +99,110 @@ describe("從同一則根訊息收成待挑選清單", () => {
     ).toBe(0);
   });
 });
+
+function permutations(seed: number) {
+  return function shuffle<T>(items: T[]) {
+    const out = [...items];
+    for (let i = out.length - 1; i > 0; i--) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const j = seed % (i + 1);
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+    return out;
+  };
+}
+
+const doc = (id: string, parent?: string) =>
+  ({
+    id,
+    type: "document",
+    text: "範例規格",
+    discord_message_id: parent,
+  }) as Message;
+const text = (id: string) => ({ id, type: "text" }) as Message;
+
+it("固定種子打亂訊息、項目與引用，清單成員及獨立任務數一致", () => {
+  const shuffle = permutations(301);
+  const cases = [
+    ...[2, 3].map((n) => ({
+      msgs: [text("p"), doc("a", "p"), doc("b", "p")],
+      refs: [
+        ...Array<string[]>(n).fill(["p", "b"]),
+        ...Array<string[]>(n).fill(["b"]),
+      ],
+      sizes: [2 * n],
+    })),
+    {
+      msgs: [{ ...text("p"), type: "image" }, doc("a", "p"), doc("b", "p")],
+      refs: [["a"], ["a"], ["b"], ["b"]],
+      sizes: [4],
+    },
+    {
+      msgs: [doc("a"), doc("b")],
+      refs: [["a"], ["a"], ["b"], ["b"]],
+      sizes: [],
+    },
+    {
+      msgs: [doc("a"), doc("b")],
+      refs: [["a"], ["a", "b"], ["b"], ["b"]],
+      sizes: [4],
+    },
+    {
+      msgs: [text("t"), doc("d")],
+      refs: [["t"], ["t"], ["t"], ["t", "d"]],
+      sizes: [4],
+    },
+    {
+      msgs: [doc("a"), doc("b")],
+      refs: [["a"], ["a"], ["a"], ["b"], ["b"], ["b"], ["b", "a"]],
+      sizes: [3, 4],
+    },
+  ];
+  for (const { msgs, refs, sizes } of cases) {
+    let baseline: [string, string][] | undefined;
+    for (let i = 0; i < 40; i++) {
+      const items = shuffle(refs.map((ids, j) => change(j, ...shuffle(ids))));
+      const result = pickRoots("auto", shuffle(msgs), items);
+      const membership = [...result]
+        .map(([d, root]): [string, string] => [d.title, root])
+        .sort();
+      const counts = [...new Set(result.values())]
+        .map((root) => membership.filter(([, r]) => r === root).length)
+        .sort();
+      expect(counts).toEqual(sizes);
+      expect(items.length - result.size).toBe(
+        refs.length - sizes.reduce((sum, n) => sum + n, 0),
+      );
+      expect(membership).toEqual(baseline ?? membership);
+      baseline = membership;
+    }
+  }
+});
+
+it("純文字依主分支的第一個新文字引用與回覆鏈分組，每輪都形成三張清單", () => {
+  const shuffle = permutations(136);
+  for (let i = 0; i < 32; i++) {
+    const msgs = shuffle(
+      ["a", "b", "c"].flatMap((id) => [
+        text(id),
+        { ...text(id + "回覆"), quoted_id: id },
+      ]),
+    );
+    const items = shuffle([
+      ...msgs.flatMap((m, j) => [
+        change(10 * j, m.id),
+        change(10 * j + 1, m.id),
+      ]),
+      ...Array.from({ length: 8 }, (_, j) =>
+        change(100 + j, ...shuffle(msgs.map((m) => m.id))),
+      ),
+      change(200, "背景"),
+    ]);
+    const result = pickRoots("auto", msgs, items);
+    expect(new Set(result.values()).size).toBe(3);
+    for (const item of items) {
+      const first = msgs.find((m) => m.id === item.sourceIds[0]);
+      expect(result.get(item)).toBe(first?.quoted_id ?? first?.id);
+    }
+  }
+});
