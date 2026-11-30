@@ -36,7 +36,7 @@ export function readDraft(
   raw: unknown,
   items: PlanItem[],
   prior: Record<string, string[]> = {},
-): DraftStep[] {
+) {
   if (typeof raw !== "string" || Buffer.byteLength(raw) > 64 * 1024)
     throw invalid("超過大小上限或缺少正文");
   let parsed: unknown;
@@ -52,7 +52,13 @@ export function readDraft(
     throw invalid("有重複的步驟識別");
   checkBatches(steps);
   const byId = new Map(items.map((i) => [i.id, i]));
-  return steps.map((step) => {
+  const risksByItem = Object.fromEntries(
+    items.map((item) => [
+      item.id,
+      unique([...item.risks, ...(prior[item.id] ?? [])]),
+    ]),
+  );
+  const validated = steps.map((step) => {
     const selected = unique(step.itemIds).map((id) => {
       const item = byId.get(id);
       if (!item) throw invalid("引用了不存在的來源項目");
@@ -67,18 +73,26 @@ export function readDraft(
       [step.title, step.summary, step.reason].join("\n"),
       [],
     );
+    for (const item of selected)
+      risksByItem[item.id] = unique([
+        ...risksByItem[item.id],
+        ...step.risks,
+        ...(risk ? [risk] : []),
+      ]);
     return {
       ...step,
       itemIds: selected.map((i) => i.id),
       covers: unique(step.covers),
       sourceIds: unique(selected.flatMap((i) => i.sourceIds)),
-      risks: unique([
-        ...step.risks,
-        ...(risk ? [risk] : []),
-        ...selected.flatMap((i) => [...i.risks, ...(prior[i.id] ?? [])]),
-      ]),
     };
   });
+  return {
+    risksByItem,
+    steps: validated.map((step) => ({
+      ...step,
+      risks: unique(step.itemIds.flatMap((id) => risksByItem[id])),
+    })),
+  };
 }
 
 export function coverage(

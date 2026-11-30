@@ -795,3 +795,43 @@ it("程序重啟回收失去執行鎖的規劃，保留原稿與一次人工重�
   expect(await work(retry.json(), ({ items }) => output(items), true)).toBe(1);
   expect((await get(p.id)).status).toBe("ready");
 });
+
+it("合併後重規劃拆步，既有風險仍屬原項目，模型新增的共同風險仍可查", async () => {
+  const list = await seed(2);
+  const p = await start(list.source);
+  await work(p, ({ items }) => {
+    const step = JSON.parse(output(items)).steps[0];
+    return JSON.stringify({
+      steps: [
+        {
+          ...step,
+          itemIds: items.map((i) => i.id),
+          covers: items.flatMap((i) => i.acceptance.map((a) => a.id)),
+          risks: ["共同的跨步核對"],
+        },
+      ],
+    });
+  });
+  const first = await get(p.id);
+  expect(first.steps[0].risks).toContain("另須確認舊單");
+  const retry = await action(first, {
+    action: "retry",
+    source: list.source,
+    target,
+  });
+  expect(retry.statusCode).toBe(200);
+  await work(retry.json(), ({ items }) => output(items));
+  const next = await get(p.id);
+  expect(
+    next.steps.find((s) => s.itemIds.includes(list.items[0].id))?.risks,
+  ).not.toContain("另須確認舊單");
+  expect(
+    next.steps.find((s) => s.itemIds.includes(list.items[1].id))?.risks,
+  ).toContain("另須確認舊單");
+  expect(next.steps.every((s) => s.risks.includes("共同的跨步核對"))).toBe(
+    true,
+  );
+  expect(next.items.every((i) => i.risks.includes("共同的跨步核對"))).toBe(
+    true,
+  );
+});

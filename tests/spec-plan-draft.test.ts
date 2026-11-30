@@ -28,7 +28,7 @@ function proposal(ids: string[], key = "step1", batch = 1) {
 
 it("合併二十四個來源為一步仍完整保留其條件、證據與風險", () => {
   const items = Array.from({ length: 24 }, (_, i) => item("項" + i));
-  const steps = readDraft(
+  const { steps } = readDraft(
     JSON.stringify({ steps: [proposal(items.map((i) => i.id))] }),
     items,
   );
@@ -39,7 +39,10 @@ it("合併二十四個來源為一步仍完整保留其條件、證據與風險"
 
 it("列出模型遺漏的項目、條件與來源缺口，即使人工排除也列出未涵蓋條件", () => {
   const items = [item("甲"), { ...item("乙"), missing: ["待補欄位"] }];
-  const steps = readDraft(JSON.stringify({ steps: [proposal(["甲"])] }), items);
+  const { steps } = readDraft(
+    JSON.stringify({ steps: [proposal(["甲"])] }),
+    items,
+  );
   expect(coverage(items, steps, {})).toEqual(
     expect.arrayContaining([
       "未安排項目：乙",
@@ -111,7 +114,7 @@ it.each(specifications)(
         reason: spec.reason,
       })),
     });
-    const steps = readDraft(raw, items, { [items[0].id]: ["前版風險"] });
+    const { steps } = readDraft(raw, items, { [items[0].id]: ["前版風險"] });
     expect(steps.map((s) => s.itemIds)).toEqual(items.map((i) => [i.id]));
     expect(steps.map((s) => s.sourceIds)).toEqual(
       items.map((i) => i.sourceIds),

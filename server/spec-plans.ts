@@ -97,7 +97,12 @@ function selectionKey(s: PlanSelection) {
 }
 function view(p: Stored, input: Inputs, invalidItems: string[]): SpecPlan {
   const invalid = new Set(invalidItems);
-  const items = input.items.filter((i) => !invalid.has(i.id));
+  const items = input.items
+    .filter((i) => !invalid.has(i.id))
+    .map((i) => ({
+      ...i,
+      risks: [...new Set([...i.risks, ...(p.prior_risks[i.id] ?? [])])].sort(),
+    }));
   const steps = p.draft_steps.filter(
     (s) => !s.itemIds.some((id) => invalid.has(id)),
   );
@@ -509,18 +514,14 @@ export class SpecPlans {
   }
   async deliver(task: Task, head: string, raw: unknown) {
     await this.withWork(task, head, async (c, p, input) => {
-      const steps = readDraft(raw, input.items, p.prior_risks);
+      const { steps, risksByItem } = readDraft(raw, input.items, p.prior_risks);
       const status = coverage(input.items, steps, {}).length
         ? "incomplete"
         : "ready";
-      for (const step of steps)
-        for (const id of step.itemIds)
-          p.prior_risks[id] = [
-            ...new Set([...(p.prior_risks[id] ?? []), ...step.risks]),
-          ];
+
       await c.query(
         "UPDATE spec_plans SET version=version+1,status=$2,draft_steps=$3,prior_risks=$4 WHERE id=$1",
-        [p.id, status, JSON.stringify(steps), JSON.stringify(p.prior_risks)],
+        [p.id, status, JSON.stringify(steps), JSON.stringify(risksByItem)],
       );
       await c.query(
         "UPDATE tasks SET status='answered',updated_at=now() WHERE id=$1",
