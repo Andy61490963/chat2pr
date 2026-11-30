@@ -36,3 +36,27 @@ it("僅在合法模型請求抵達故障階段才耗盡額度，重新裝入劇�
     expect(model.faultHits()).toBe(0);
   } finally { await model.close(); }
 });
+
+it("無關的需求和錯誤工具結果都不能換得成功答案", async () => {
+  const { lineQuerySteps } = await import("../scripts/acceptance/flows/basic.js");
+  for (const wrong of ["提示", "工具"]) {
+    const model = await startModelService(false);
+    const steps = lineQuerySteps("fixture");
+    const post = (input: unknown[]) => fetch(model.origin + "/backend-api/codex/responses", { method: "POST",
+      headers: { authorization: "Bearer " + modelToken, "chatgpt-account-id": modelAccount }, body: JSON.stringify({ input }) });
+    try {
+      model.script([steps[wrong === "提示" ? 1 : 2]]);
+      const res = await post(wrong === "提示" ? [{ role: "user", content: "無關問題" }] :
+        [{ type: "function_call_output", call_id: "call_2", output: "tickets.mjs: No such file" }]);
+      expect(res.status).toBe(422);
+      expect(await res.text()).not.toContain("No such file");
+    } finally { await model.close(); }
+  }
+});
+it("更換或結束劇本會揭露未用步驟與額外請求", async () => {
+  const model = await startModelService(false);
+  try {
+    model.script([{ kind: "text", text: "必要" }]);
+    expect(() => model.script([])).toThrow("未使用");
+  } finally { await model.close(); }
+});

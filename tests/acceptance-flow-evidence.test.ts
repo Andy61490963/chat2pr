@@ -53,3 +53,10 @@ it("失敗摘要指出步驟並保留四種線索，不會因截短而露出虛�
   for (const expected of ["等待合併通知", "answered", "已回答", "群組已收到", "[已遮蔽]"]) expect(detail).toContain(expected);
   expect(detail).not.toContain("ExampleKey");
 });
+
+it("未送達和已放棄的通知都會使結案失敗", () => {
+  for (const attempts of [0, 3]) {
+    const evidence = { ...clean, undelivered: [{ id: 42, kind: "group_answered", attempts, taskId: "範例任務" }] };
+    expect(checkFlowEvidence(evidence, [])).toHaveLength(1);
+  }
+});

@@ -1,31 +1,14 @@
 import { expect, it } from "vitest";
-import { classifyFlowFailure } from "../scripts/acceptance/flows/known-failures.js";
+import * as verdict from "../scripts/acceptance/flows/known-failures.js";
 
-const signatures = [{ number: 2, step: "步驟：等待合併：逾時", cause: "最近稽核：合併事件未投遞", issue: 266 }];
-const detail = "步驟：等待合併：逾時\n最近稽核：合併事件未投遞";
-
-it("只有同一情境、步驟與原因符合才辨識為已知失敗", () => {
-  expect(classifyFlowFailure(2, detail, signatures)).toBe(266);
-  expect(classifyFlowFailure(1, detail, signatures)).toBeUndefined();
-  expect(classifyFlowFailure(2, detail.replace("等待合併", "等待建單"), signatures)).toBeUndefined();
-  expect(classifyFlowFailure(2, detail.replace("未投遞", "已投遞"), signatures)).toBeUndefined();
+const signature = { number: 2, step: "等待合併", cause: "缺少合併通知", issue: 266 };
+it("已知失敗只加標籤，單獨或混有其他失敗都回傳非零", () => {
+  const failure = { step: signature.step, cause: signature.cause };
+  expect(verdict.classifyFlowFailure(2, failure, [signature])).toBe(266);
+  for (const results of [[false], [false, false], [false, true]]) expect(verdict.flowExitCode(results)).toBe(1);
+  expect(verdict.flowExitCode([true, true])).toBe(0);
 });
-
-it("已知缺陷同時出現另一個不變式失敗時仍屬新故障", () => {
-  expect(classifyFlowFailure(2, `${detail}\n輸出含虛構憑證`, signatures)).toBeUndefined();
-});
-
-it.each([
-  [13, "failed：看板缺少本次失敗原因", "設定問題（Codex 修改程式階段）：訂閱上游回應失敗（上游 HTTP 400）。"],
-  [13, "failed：看板缺少本次失敗原因", "設定問題（Codex 修改程式階段）：訂閱上游回應失敗（上游 HTTP 404）。"],
-  [12, "queued：預期 queued，任務已成為 failed", "設定問題（Codex 修改程式階段）：訂閱上游回應失敗（上游 HTTP 502）。"],
-  [10, "failed：看板缺少本次失敗原因", "專案問題（執行測試階段）：還沒修改前，目標分支本身就建置或測試失敗。"],
-  [12, "queued：預期 queued，任務已成為 failed", "暫時性問題（Codex 修改程式階段）：訂閱串流在完成前中斷（上游 HTTP 200）（已自動重試一次，仍然失敗）。"],
-  [13, "failed：永久錯誤仍被重試", "暫時性問題（Codex 修改程式階段）：訂閱上游回應失敗（上游 HTTP 404）（已自動重試一次，仍然失敗）。"],
-] as const)("情境 %i 已修正的診斷再現時須視為新失敗", (number, state, cause) => {
-  const receipt = `步驟：任務 00000000-0000-4000-8000-000000000001 進入 ${state}\n最近稽核：error ${cause}\n錯誤重點：虛構案例`;
-  expect(classifyFlowFailure(number, receipt)).toBeUndefined();
-  expect(classifyFlowFailure(number, receipt.replace(cause, "其他原因"))).toBeUndefined();
-  if (number !== 10) expect(classifyFlowFailure(number, receipt.replace(/HTTP \d+/, "HTTP 403"))).toBeUndefined();
-  expect(classifyFlowFailure(number, `${receipt}\n有 1 則過期通知仍可補送`)).toBeUndefined();
+it("群組用換行插入相同原因不能冒充已知故障", () => {
+  const failure = { step: signature.step, cause: "其他失敗", messages: ["收到\n缺少合併通知"] };
+  expect(verdict.classifyFlowFailure(2, failure, [signature])).toBeUndefined();
 });

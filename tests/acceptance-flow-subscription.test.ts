@@ -8,7 +8,8 @@ afterEach(() => vi.unstubAllGlobals());
 it("正式執行環境及非本機或保留埠的假上游一律拒絕", () => {
   expect(flowSubscriptionOrigin({})).toBeUndefined();
   const env = { AGENTFLOW_INSTANCE: "verify-example", ACCEPTANCE_MODEL_ORIGIN: "http://127.0.0.1:32322" };
-  expect(flowSubscriptionOrigin(env)).toBe(env.ACCEPTANCE_MODEL_ORIGIN);
+  expect(() => flowSubscriptionOrigin(env)).toThrow();
+  expect(flowSubscriptionOrigin({ ...env, ACCEPTANCE_FLOW_REAL: "0" })).toBe(env.ACCEPTANCE_MODEL_ORIGIN);
   expect(() => flowSubscriptionOrigin({ ...env, AGENTFLOW_INSTANCE: "production" })).toThrow();
   for (const origin of ["", "http://example.invalid:32322", "http://127.0.0.1:4314", "http://127.0.0.1:32322/path", "http://u@127.0.0.1:32322"]) expect(() => flowSubscriptionOrigin({ ...env, ACCEPTANCE_MODEL_ORIGIN: origin })).toThrow();
 });

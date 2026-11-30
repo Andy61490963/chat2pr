@@ -389,3 +389,22 @@ it("缺少驗收實例及正式環境拒絕啟用，換回正式實例後既有 
   expect(() => createAcceptanceFetch({})).toThrow();
   await expect(startChatProvider()).rejects.toThrow();
 });
+
+it("聊天平台拒收錯誤授權、未知目的地及超長訊息", async () => {
+  const chat = await chatFixture();
+  const send = (path: string, authorization: string, body: object) => fetch(chat.origin + path, {
+    method: "POST", headers: { authorization, "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const group = "C" + "1".repeat(32);
+  const channel = "100000000000000002";
+  const line = (to: string, text: string) => ({ to, messages: [{ type: "text", text }] });
+  for (const [path, authorization, body] of [
+    ["/v2/bot/message/push", "Bearer Wrong", line(group, "票")],
+    ["/v2/bot/message/push", "Bearer AcceptanceLineToken266", line("Missing", "票")],
+    ["/v2/bot/message/push", "Bearer AcceptanceLineToken266", line(group, "票".repeat(5001))],
+    ["/api/v10/channels/" + channel + "/messages", "Bot Wrong", { content: "票" }],
+    ["/api/v10/channels/999/messages", "Bot AcceptanceDiscord266", { content: "票" }],
+    ["/api/v10/channels/" + channel + "/messages", "Bot AcceptanceDiscord266", { content: "票".repeat(2001) }],
+  ] as const) expect((await send(path, authorization, body)).ok).toBe(false);
+  expect(chat.records).toHaveLength(0);
+});

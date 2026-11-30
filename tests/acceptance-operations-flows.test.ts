@@ -257,14 +257,14 @@ const activeEvents = [
   { kind: "container", phase: "code", containerId: "a".repeat(64), detail: null },
 ];
 
-function interruptedFixture(keepApproval = false) {
+function interruptedFixture(keepApproval = false, delay = 0) {
   const f = fixture("active");
   function stop(kind: string, text?: string) {
     const v = current(f),
       cancelled = kind === "cancel";
     const status = cancelled ? "cancelled" : "awaiting_approval";
     v.task.status = status;
-    Object.assign(v.runs[0], { completed_at: new Date().toISOString(), outcome: status });
+    Object.assign(v.runs[0], { completed_at: new Date(Date.now() + delay).toISOString(), outcome: status });
     v.history.push({ kind, detail: "" });
     if (!cancelled) {
       Object.assign(v.task, { version: 2, approved_version: keepApproval ? 1 : null });
@@ -340,7 +340,7 @@ it.each([true, false])("F16 只接受新程序且舊執行已回收（PID 有更
     return { instance, previousPid: 101, pid: replace ? 102 : 101 };
   });
   const attempt = runOperationsFlow(16, f.ctx, f.controls);
-  if (replace) expect((await attempt).runId).toBe(current(f).runs[0].id);
+  if (replace) await expect(attempt).rejects.toThrow("自動重試");
   else await expect(attempt).rejects.toThrow("同一個 runner");
 });
 
@@ -544,4 +544,9 @@ it.each([true, false])("準備專案時將自動設定選擇送到建立 API，�
     expect.objectContaining({ enabled: false, setup_mode: auto ? "auto" : "manual" }),
   );
   expect(admin).toHaveBeenCalledWith("POST", "/api/projects/" + project + "/validate");
+});
+
+it("F15 指令自行跑完才清理會超過期限", async () => {
+  const f = interruptedFixture(false, 120_000);
+  await expect(runOperationsFlow(15, f.ctx, f.controls)).rejects.toThrow("期限");
 });

@@ -212,3 +212,11 @@ it("注入缺少 PR 時仍可查驗已提交的分支；解除故障後重試沿
   state.omitPullRequest = false;
   expect(await github.pullState(project, pr.number)).toEqual({ state: "open", merged: false });
 });
+
+it("儲存庫內容與安裝權杖端點拒絕沒有授權的讀取及寫入", async () => {
+  await using peer = await serve();
+  const repo = "/repos/" + peer.fixture.repo;
+  for (const [method, path] of [["GET", repo], ["GET", repo + "/installation"], ["POST", "/app/installations/72001/access_tokens"], ["POST", repo + "/issues"]]) {
+    expect((await fetch(peer.origin + path, { method })).status).toBe(401);
+  }
+});
