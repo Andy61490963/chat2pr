@@ -967,3 +967,22 @@ it("從原本雙欄唯一鍵升級後保留已結束清單，同一來源只允�
     c.release();
   }
 });
+
+it("同層未引用的不可讀附件不會成為清單項目的來源或缺漏", async () => {
+  const other = {
+    ...attachment,
+    name: "不支援的範例.bin",
+    url: attachment.url.replace("/301/", "/308/"),
+  };
+  await discordDocument("讀取範例文件", [attachment, other]);
+  const parent = discordId("302");
+  const used = parent + ":document:301";
+  await processGroup(discordGroup, async () =>
+    titles.slice(0, 3).map((title) => request(title, parent, used)),
+  );
+  const [list] = (await state()).pickLists;
+  expect((await resolve(list)).statusCode).toBe(200);
+  const [task] = (await state()).tasks;
+  expect(task.source_ids).toEqual([parent, used]);
+  expect(task.missing).toEqual([]);
+});

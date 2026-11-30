@@ -1412,9 +1412,21 @@ export class Triage {
           );
       };
       for (const d of decisions) {
+        const pickRoot = pickByDecision.get(d);
+        let sourceIds = d.sourceIds;
+        if (pickRoot || d.relatedListItemId) {
+          const cited = citations.get(d) ?? d.sourceIds;
+          const selected = new Set([
+            ...cited, ...(d.contextSourceIds ?? []), ...(d.imageSourceIds ?? []),
+            ...messages.filter(m => cited.includes(m.id) && m.quoted_id).map(m => m.quoted_id),
+          ]);
+          const itemSources = d.sourceIds.filter(id => selected.has(id));
+          const textAncestor = pickRoot && !documentEvidence.size ? [pickRoot] : [];
+          sourceIds = [...new Set([...textAncestor, ...itemSources])];
+        }
         const unsupported = messages.filter(
           (m) =>
-            d.sourceIds.includes(m.id) &&
+            sourceIds.includes(m.id) &&
             (!["text", "image", "document"].includes(m.type) ||
               (m.type === "document" && !hasDocumentText(m)) ||
               (m.type === "image" && !m.image)),
@@ -1672,16 +1684,6 @@ export class Triage {
               sourceIds: [],
             },
           };
-        const pickRoot = pickByDecision.get(d);
-        const cited = citations.get(d) ?? d.sourceIds;
-        const itemSourceIds = d.sourceIds.filter((id) => {
-          if (!documentEvidence.has(id) || cited.includes(id) || d.contextSourceIds?.includes(id)) return true;
-          return messages.some((m) => cited.includes(m.id) && m.quoted_id === id);
-        });
-        const textAncestor = pickRoot && !documentEvidence.size ? [pickRoot] : [];
-        const sourceIds = pickRoot || d.relatedListItemId
-          ? [...new Set([...textAncestor, ...itemSourceIds])]
-          : d.sourceIds;
         const sourceText = sourceIds
           .map((id) => messages.find((m) => m.id === id)?.text ?? "")
           .join("\n");
