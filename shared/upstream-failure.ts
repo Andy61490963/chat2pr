@@ -14,6 +14,7 @@ const reasons = {
   usage_limit: "訂閱工作已達應用程式用量上限",
   request_limit: "訂閱請求超過用量限制",
   upstream_http: "訂閱上游回應失敗",
+  upstream_invalid_request: "訂閱上游不接受這次請求的內容或參數",
   connection: "無法連上訂閱服務",
   redirect: "訂閱上游要求重新導向",
   auth: "訂閱登入已失效或無法刷新，請重新登入 Codex",
@@ -40,6 +41,7 @@ export interface UpstreamFailure {
 
 const categories = {
   upstream_http: "http",
+  upstream_invalid_request: "config",
   connection: "transient",
   invalid_stream: "transient",
   stream_interrupted: "transient",
@@ -112,7 +114,9 @@ export function parseUpstreamFailure(value: unknown): UpstreamFailure | undefine
 export function upstreamFailureText(failure: UpstreamFailure): string {
   const safe = parseUpstreamFailure(failure);
   if (!safe) return "訂閱推論失敗";
-  return reasons[safe.kind] + (safe.status === undefined ? "" : `（上游 HTTP ${safe.status}）`);
+  const reason = safe.kind === "upstream_http" && safe.status !== undefined && safe.status >= 400 && safe.status < 500
+    ? "訂閱上游拒絕了這次請求" : reasons[safe.kind];
+  return reason + (safe.status === undefined ? "" : `（上游 HTTP ${safe.status}）`);
 }
 
 export function upstreamFailureDetail(failure: UpstreamFailure): string {
