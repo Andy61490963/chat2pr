@@ -109,11 +109,12 @@ prompt = await withSourceImages(
   job.images,
   triage ? "/tmp/triage/images" : "/tmp/source-images",
 );
-const { observeTurn } = await import("./observe.mjs");
-const output = await observeTurn(thread, prompt, options, (event) => {
+const { observeTurn, observeTriageTurn } = await import("./observe.mjs");
+const output = triage && job.diagnoseTriage === true ? await observeTriageTurn(thread, prompt, options) : await observeTurn(thread, prompt, options, (event) => {
   if (!triage)
     process.stderr.write(`AGENTFLOW_EVENT ${JSON.stringify(event)}\n`);
 });
+if (output.timedOut === true) process.exitCode = 124;
 if (job.query === true && !triage && !job.review) {
   const { images, warnings } = await collectReportImages();
   output.reportImages = images;

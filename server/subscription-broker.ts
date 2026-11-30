@@ -38,6 +38,7 @@ interface Run {
   capabilities: Set<string>;
 }
 interface Capability {
+  previousFailure?: UpstreamFailure;
   failure?: UpstreamFailure;
   inferenceCompleted: boolean;
   consecutiveFailures: number;
@@ -390,7 +391,10 @@ export class SubscriptionBroker {
         onRetry: input.onRetry,
         recordFailure(value) {
           // 並行請求被拒時，進行中的原請求仍可能回報真正的失敗原因。
-          if (!this.failure || this.failure.kind === "concurrent_request") this.failure = value;
+          if (this.phase === "triage") {
+            if (!this.failure || this.failure.kind === "phase_cancelled" ||
+                (this.failure.kind === "concurrent_request" && value.kind !== "phase_cancelled")) this.failure = value;
+          } else if (!this.failure || this.failure.kind === "concurrent_request") this.failure = value;
         },
       };
       this.capabilities.set(key, cap);
@@ -398,7 +402,12 @@ export class SubscriptionBroker {
         token,
         model,
         basePath: `/v1/${input.runId}/${phaseId}`,
-        failure: (): UpstreamFailure | undefined => cap.failure && { ...cap.failure },
+        failure: (): UpstreamFailure | undefined => {
+          // 取消的判讀保留最近一次上游拒絕；重試與撤銷仍只依目前請求的狀態。
+          const reason = cap.phase === "triage" && cap.failure?.kind === "phase_cancelled"
+            ? cap.previousFailure ?? cap.failure : cap.failure;
+          return reason && { ...reason };
+        },
         inferenceCompleted: () => cap.inferenceCompleted && !cap.failure,
         revoke: () => this.revokePhase(key),
       };
@@ -425,7 +434,8 @@ export class SubscriptionBroker {
     const cap = this.capabilities.get(key);
     if (!cap) return;
     clearTimeout(cap.timer);
-    if (reason) cap.failure = reason;
+    if (cap.phase === "triage" && reason?.kind === "phase_cancelled") cap.recordFailure(reason);
+    else if (reason) cap.failure = reason;
     else if (cap.controller) cap.recordFailure({ kind: "phase_cancelled" });
     cap.controller?.abort();
     this.runs.get(cap.runId)?.capabilities.delete(key);
@@ -563,6 +573,7 @@ export class SubscriptionBroker {
               controller.abort();
               if (incoming.successful) {
                 cap.failure = undefined;
+                cap.previousFailure = undefined;
                 cap.consecutiveFailures = 0;
                 return;
               }
@@ -573,6 +584,7 @@ export class SubscriptionBroker {
               this.revokeRun(run);
             },
           };
+          if (cap.phase === "triage") cap.previousFailure = cap.failure;
           cap.failure = undefined;
           cap.inferenceCompleted = false;
           this.incoming.set(req, incoming);
@@ -732,6 +744,7 @@ export class SubscriptionBroker {
                 body: serialized,
               },
             ).catch((error: unknown) => {
+              if (cap.phase === "triage" && controller.signal.aborted) throw phaseError();
               if (!this.options.upstreamFetch && error instanceof SubscriptionTransportError) {
                 upstreamStatus = error.upstreamStatus;
                 throw safeError(error.statusCode, error.message, error.kind);
@@ -918,7 +931,8 @@ export class SubscriptionBroker {
           if (publicError.kind === "stream_interrupted" && containsCredential(events, secrets, tail))
             publicError = protectedDataError();
           const failure = parseUpstreamFailure({ kind: publicError.kind, status: upstreamStatus });
-          if (controller.signal.aborted || cap.deadline <= this.now())
+          if (cap.phase === "triage" && controller.signal.aborted && error instanceof BrokerError && failure && failure.kind !== "phase_cancelled") cap.recordFailure(failure);
+          else if (controller.signal.aborted || cap.deadline <= this.now())
             cap.recordFailure({ kind: cap.deadline <= this.now() ? "phase_deadline" : "phase_cancelled" });
           else if (failure) cap.recordFailure(failure);
           throw publicError;

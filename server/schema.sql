@@ -153,6 +153,8 @@ ALTER TABLE service_health ADD COLUMN IF NOT EXISTS probe_info jsonb;
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS config_version integer NOT NULL DEFAULT 1;
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS triage_failures integer NOT NULL DEFAULT 0;
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS triage_error text;
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS triage_recent jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(triage_recent)='array' AND jsonb_array_length(triage_recent)<=3);
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS triage_last_stop jsonb;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pending_paths text[] NOT NULL DEFAULT '{}';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS approved_paths text[] NOT NULL DEFAULT '{}';
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS content_attempts integer NOT NULL DEFAULT 0;

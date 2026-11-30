@@ -154,6 +154,10 @@ export interface Group {
   last_pending_at: string | null;
 }
 export interface DashboardGroup extends Group {
+  /** 群組管理診斷僅提供給管理者。 */
+  triage_recent?: import("./triage-diagnostic.js").TriageDiagnostic[];
+  triage_last_stop?: import("./triage-diagnostic.js").TriageDiagnostic | null;
+  triage_pending?: number;
   created_at: string;
   /** LINE 取得的群組人數，未知時以推播估值計算。 */
   member_count?: number | null;
