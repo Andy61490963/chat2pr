@@ -7,6 +7,7 @@ const failure = {
   sources: { text: 9, image: 11, document: 4, other: 0 }, suppliedImages: 6, imageBytes: 1800000,
   documentTexts: 0, omittedByCount: 5, omittedByBytes: 0,
   missing: { text: 1, image: 1, document: 1, other: 0 },
+  raw: "虛構需求春季印表機 虛構機台藍圖 虛構模型輸出松果 ExampleToken310",
 };
 const stopped = { ...group, triage_failures: 3, triage_error: "需求辨識失敗", triage_pending: 24,
   triage_recent: [failure], triage_last_stop: failure };
@@ -30,10 +31,11 @@ for (const width of [375, 1440]) {
     const history = sheet.getByText("最近失敗紀錄", { exact: true });
     await history.press("Enter");
     await expect(sheet.getByText(failure.batchId, { exact: true }).last()).toBeVisible();
-    await expect(sheet.getByText(/文字 1、圖片 1、文件 1/)).toBeVisible();
+    await expect(sheet.locator("details[open]").getByText(/文字 1、圖片 1、文件 1/)).toBeVisible();
+    await expect(sheet).not.toContainText(/虛構需求春季印表機|虛構機台藍圖|虛構模型輸出松果|ExampleToken310/);
     expect(await sheet.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     const retry = sheet.getByRole("button", { name: "重新辨識", exact: true });
-    if (width === 375) expect(await retry.evaluate(el => el.offsetHeight)).toBeGreaterThanOrEqual(44);
+    if (width === 375) expect(await retry.evaluate(el => (el as HTMLElement).offsetHeight)).toBeGreaterThanOrEqual(44);
     await history.scrollIntoViewIfNeeded();
     await page.screenshot({ path: info.outputPath(`群組停止原因-${width}.png`) });
     expect(retries).toBe(0);

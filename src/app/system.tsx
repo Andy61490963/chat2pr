@@ -182,12 +182,14 @@ export function SystemView({
   const inference = state.health.find(row => row.name === "codex") ??
     (gate?.inferenceStatus ? gate : undefined);
   const inferenceState = healthStatus(inference);
+  const stoppedGroups = state.groups.filter(g => g.enabled && g.triage_failures >= 3);
+  const triage = state.health.find(row => row.name === "triage");
   const counts: Record<SystemTab, number> = {
     execution: Number(
       !state.settings.paused &&
         !state.diskDispatchPaused &&
         !!memoryHold(state),
-    ) + Number(subscription && inferenceState === "failed"),
+    ) + Number(subscription && inferenceState === "failed") + stoppedGroups.length,
     disk: diskAttentionCount({
       probeFailed: stale,
       services: services.map(({ condition }) => condition),
@@ -238,6 +240,13 @@ export function SystemView({
         hidden={tab !== "execution"}
         className="space-y-6"
       >
+        {stoppedGroups.length > 0 && <Card role="region" aria-labelledby="stopped-groups-title">
+          <CardHeader><CardTitle id="stopped-groups-title">群組停止判讀</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-sm">
+            <p>{triage && !triage.ok ? triage.detail : `${stoppedGroups.length} 個群組停止判讀。`}</p>
+            {admin && <p>請在群組頁查看最近失敗紀錄與上次停止的批次編號。</p>}
+          </CardContent>
+        </Card>}
         <CapacityCard request={request} />
         {subscription && (
           <Card role="region" aria-labelledby="codex-inference-title">
