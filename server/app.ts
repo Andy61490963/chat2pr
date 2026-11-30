@@ -37,6 +37,7 @@ import { HttpEmbedder, type Embedder } from "./embedder.js";
 import { validIndexPath } from "../shared/repo-scope.js";
 import { Database } from "./db.js";
 import { config, secrets, secretsPath, token } from "./config.js";
+import { registerRunnerAuth } from "./runner-auth.js";
 import { currentEntry } from "./tunnel-provider.js";
 import { registerAuth, requireAdmin, requireUser, hash } from "./auth.js";
 import { connectionSecretStatus } from "./connection-secrets-file.js";
@@ -196,6 +197,7 @@ export async function buildApp(
       level: "warn",
       redact: [
         "req.headers.authorization",
+        'req.headers["x-runner-key"]',
         "req.headers.cookie",
         "req.body",
         "req.rawBody",
@@ -308,6 +310,13 @@ export async function buildApp(
   app.get("/health", async () => {
     await db.query("SELECT 1");
     return { ok: true };
+  });
+  await app.register(async (internal) => {
+    registerRunnerAuth(internal);
+    internal.get("/internal/deploy/revision", async (_req, reply) => {
+      reply.header("cache-control", "no-store");
+      return { ok: true, revision: process.env.APP_REVISION };
+    });
   });
   app.get("/api/public/status", async () => {
     const s = secrets();

@@ -26,7 +26,7 @@ import { systemIssueText } from "../shared/checks.js";
  */
 
 /** 執行器接受的最低檢查映像版本；與 infra/check/Dockerfile 的 io.agentflow.check-rev 同步。 */
-export const CHECK_REV = "2026-11-14.1";
+export const CHECK_REV = "2026-11-30.1";
 export const defaultCheckImage = "line-agentflow-check:local";
 const forwardPort = 7000;
 const requestTimeoutMs = 45000;
