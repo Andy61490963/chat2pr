@@ -835,6 +835,21 @@ BEGIN
  RETURN NEW;
 END $$;
 CREATE OR REPLACE TRIGGER spec_plan_notice BEFORE INSERT ON notifications FOR EACH ROW EXECUTE FUNCTION skip_spec_plan_notice();
+
+CREATE OR REPLACE FUNCTION erase_plan_source() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.revoked OR NEW.received_at<=message_retention_cutoff() THEN
+  UPDATE spec_plans p SET
+   draft_steps=(SELECT coalesce(jsonb_agg(step ORDER BY n),'[]') FROM jsonb_array_elements(p.draft_steps) WITH ORDINALITY s(step,n)
+                WHERE NOT (step->'sourceIds' ? NEW.id)),
+   exclusions=p.exclusions-ARRAY(SELECT key FROM jsonb_each(p.snapshot) WHERE value->'sourceIds' ? NEW.id),
+   prior_risks=p.prior_risks-ARRAY(SELECT key FROM jsonb_each(p.snapshot) WHERE value->'sourceIds' ? NEW.id)
+  WHERE p.group_id=NEW.group_id AND EXISTS(SELECT 1 FROM jsonb_each(p.snapshot) WHERE value->'sourceIds' ? NEW.id);
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER erase_spec_plan_source AFTER UPDATE OF revoked,received_at,text ON messages
+ FOR EACH ROW EXECUTE FUNCTION erase_plan_source();
 ALTER TABLE pick_lists DROP CONSTRAINT IF EXISTS pick_lists_group_id_root_id_key;
 CREATE INDEX IF NOT EXISTS pending_pick_lists ON pick_lists(group_id,created_at) WHERE closed_at IS NULL;
 

@@ -50,6 +50,9 @@ const action = z.discriminatedUnion("action", [
     action: z.literal("edit"),
     version,
     order: z.array(z.strictObject({ key: z.string(), batch: version })).max(20),
+    excluded: z
+      .record(id, z.string().trim().min(1, "排除來源項目請填原因").max(500))
+      .optional(),
     removed: z.record(
       z.string(),
       z.string().trim().min(1, "移除步驟請填原因").max(500),
@@ -172,6 +175,8 @@ export class SpecPlans {
   }
   private async current(c: DbClient, prior: Stored, head: string | null) {
     const bound = await this.lockTarget(c, prior.group_id, targetOf(prior));
+    // 撤回交易先鎖訊息再清除草稿衍生文字，這裡也先鎖來源。
+    const input = await planSources(c, prior.group_id, prior.selection);
     const p = (
       await c.query<Stored>("SELECT * FROM spec_plans WHERE id=$1 FOR UPDATE", [
         prior.id,
@@ -180,10 +185,12 @@ export class SpecPlans {
     if (
       p.project_id !== prior.project_id ||
       p.branch !== prior.branch ||
-      p.base_sha !== prior.base_sha
+      p.base_sha !== prior.base_sha ||
+      p.binding_version !== prior.binding_version ||
+      p.config_version !== prior.config_version ||
+      p.work_id !== prior.work_id
     )
       throw conflict("規格計畫已更新，請重新開啟。");
-    const input = await planSources(c, p.group_id, p.selection);
     const invalid = [
       ...new Set([
         ...input.invalidItems,
@@ -407,6 +414,14 @@ export class SpecPlans {
           for (const item of s.itemIds)
             if (!p.draft_steps.some((k) => k.itemIds.includes(item)))
               p.exclusions[item] = redact(a.removed[s.key]);
+        for (const [item, reason] of Object.entries(a.excluded ?? {})) {
+          if (
+            !input.snapshot[item] ||
+            p.draft_steps.some((step) => step.itemIds.includes(item))
+          )
+            throw new AppError(400, "只能排除這份草稿中未安排的來源項目。");
+          p.exclusions[item] = redact(reason);
+        }
         p.status = coverage(input.items, p.draft_steps, p.exclusions).length
           ? "incomplete"
           : "ready";

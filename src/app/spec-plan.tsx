@@ -138,8 +138,9 @@ function Steps({
   const [removed, setRemoved] = useState<Record<string, string>>({});
   const [removing, setRemoving] = useState("");
   const [reason, setReason] = useState("");
+  const [excluded, setExcluded] = useState<Record<string, string>>({});
   const editable = plan.status === "ready" || plan.status === "incomplete";
-  const changed = steps !== plan.steps;
+  const changed = steps !== plan.steps || Object.keys(excluded).length > 0;
   function move(n: number, offset: number) {
     const next = [...steps];
     // 交換位置時保留該位置的批次，跨批的順序仍然連續。
@@ -243,6 +244,25 @@ function Steps({
           </li>
         ))}
       </ol>
+      {editable &&
+        plan.items
+          .filter(
+            (i) =>
+              !plan.exclusions[i.id] &&
+              !plan.steps.some((s) => s.itemIds.includes(i.id)),
+          )
+          .map((i) => (
+            <label key={i.id}>
+              排除「{i.title}」的原因
+              <Input
+                value={excluded[i.id] ?? ""}
+                maxLength={500}
+                onChange={(e) =>
+                  setExcluded({ ...excluded, [i.id]: e.target.value })
+                }
+              />
+            </label>
+          ))}
       {editable && changed && (
         <Button
           className={touch}
@@ -252,6 +272,9 @@ function Steps({
               action: "edit",
               order: steps.map(({ key, batch }) => ({ key, batch })),
               removed,
+              excluded: Object.fromEntries(
+                Object.entries(excluded).filter(([, reason]) => reason.trim()),
+              ),
             })
           }
         >

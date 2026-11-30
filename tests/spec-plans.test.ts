@@ -417,3 +417,177 @@ it("兩人同時調整只接受目前版本，移除要填原因且稽核可追�
     await db.query("SELECT id FROM audit WHERE kind='spec_plan_edit'"),
   ).toHaveLength(2);
 });
+
+it("模型漏掉的項目可由管理者寫明排除原因，每條尚未對應的驗收仍列出", async () => {
+  const list = await seed(3),
+    p = await start(list.source);
+  await work(p, (input) => output(input.items.slice(0, 2)));
+  const draft = await get(p.id);
+  const omitted = draft.items.find((i) => i.title === "示範項目2")!;
+  expect(draft.gaps).toContain("未安排項目：" + omitted.title);
+  const edit = {
+    action: "edit",
+    order: draft.steps.map(({ key, batch }) => ({ key, batch })),
+    removed: {},
+  };
+  expect(
+    (await action(draft, { ...edit, excluded: { [omitted.id]: " " } }))
+      .statusCode,
+  ).toBe(400);
+  const r = await action(draft, {
+    ...edit,
+    excluded: { [omitted.id]: "由示範報表另案處理" },
+  });
+  expect(r.statusCode, r.body).toBe(200);
+  expect(r.json().exclusions[omitted.id]).toBe("由示範報表另案處理");
+  expect(r.json().gaps).not.toContain("未安排項目：" + omitted.title);
+  expect(r.json().gaps).toContain("未對應驗收：" + omitted.acceptance[0].text);
+});
+
+it.each(["捨棄", "重新規劃"])(
+  "模型執行時管理者%s，舊工作不會覆蓋新版本",
+  async (kind) => {
+    const list = await seed(3),
+      p = await start(list.source);
+    let status = 0;
+    await work(p, async (input) => {
+      const r = await action(
+        p,
+        kind === "捨棄"
+          ? { action: "discard" }
+          : { action: "retry", source: list.source, target },
+      );
+      status = r.statusCode;
+      return output(input.items);
+    });
+    expect(status).toBe(200);
+    const now = await get(p.id);
+    expect(now.status).toBe(kind === "捨棄" ? "discarded" : "planning");
+    expect(now.steps).toHaveLength(0);
+    expect(
+      await db.query("SELECT id FROM audit WHERE kind='spec_plan_draft'"),
+    ).toHaveLength(0);
+  },
+);
+
+it("專案未綁定、設定版本過期或缺少管理權限時不建立規劃工作", async () => {
+  const list = await seed(3);
+  const payload = { groupId: "group-a", source: list.source, target };
+  expect(
+    (await app.inject({ method: "POST", url: "/api/spec-plans", payload }))
+      .statusCode,
+  ).toBe(401);
+  expect(
+    (
+      await post("/api/spec-plans", {
+        ...payload,
+        target: { ...target, bindingVersion: 999 },
+      })
+    ).statusCode,
+  ).toBe(409);
+  expect(
+    (
+      await post("/api/spec-plans", {
+        ...payload,
+        target: { ...target, configVersion: 999 },
+      })
+    ).statusCode,
+  ).toBe(409);
+  await db.query("DELETE FROM group_projects WHERE group_id='group-a'");
+  expect((await create(list.source)).statusCode).toBe(409);
+  expect(await db.query("SELECT id FROM tasks")).toHaveLength(0);
+});
+
+it.each(["核准", "修改", "結束", "到期", "專案設定", "群組綁定"])(
+  "草稿會隨來源%s失效並保留未受影響的任務",
+  async (kind) => {
+    const list = await seed(3);
+    await post("/api/pick-lists/" + list.id + "/resolve", {
+      version: 1,
+      itemIds: list.items.map((i) => i.id),
+    });
+    const tasks = await db.query<{
+      id: string;
+      version: number;
+      title: string;
+    }>("SELECT id,version,title FROM tasks WHERE mode='change' ORDER BY title");
+    const p = await start({
+      kind: "tasks",
+      tasks: tasks.map(({ id, version }) => ({ id, version })),
+    });
+    if (kind === "到期")
+      await db.query(
+        "UPDATE messages SET received_at=now()-interval '40 days' WHERE id='extra'",
+      );
+    if (kind === "專案設定")
+      await db.query(
+        "UPDATE projects SET config_version=config_version+1 WHERE id=$1",
+        [target.projectId],
+      );
+    if (kind === "群組綁定")
+      await db.query("DELETE FROM group_projects WHERE group_id='group-a'");
+    if (kind === "核准")
+      await db.query(
+        "UPDATE tasks SET approved_version=version,status='queued' WHERE id=$1",
+        [tasks[1].id],
+      );
+    if (kind === "修改")
+      await db.query("UPDATE tasks SET version=version+1 WHERE id=$1", [
+        tasks[1].id,
+      ]);
+    if (kind === "結束")
+      await db.query("UPDATE tasks SET status='rejected' WHERE id=$1", [
+        tasks[1].id,
+      ]);
+    const stale = await get(p.id);
+    expect(stale.status).toBe("stale");
+    if (!["群組綁定", "專案設定"].includes(kind))
+      expect(stale.invalidItems).toEqual([tasks[1].id]);
+    expect(
+      await db.query("SELECT item_id FROM spec_plan_claims WHERE plan_id=$1", [
+        p.id,
+      ]),
+    ).toEqual([]);
+  },
+);
+
+it("規劃遵守每日預算，等待時不呼叫模型", async () => {
+  const list = await seed(3),
+    p = await start(list.source);
+  await db.query(
+    `UPDATE settings SET value=value||'{"daily_budget":0}'::jsonb`,
+  );
+  const calls = await work(p, (input) => output(input.items));
+  expect(calls).toBe(0);
+  expect(
+    await db.one("SELECT status FROM tasks WHERE spec_plan_id=$1", [p.id]),
+  ).toEqual({ status: "budget_wait" });
+  expect(await db.query("SELECT id FROM runs")).toHaveLength(0);
+});
+
+it.each(["撤回", "到期"])(
+  "%s會清除引用該文件的草稿內容，其他項目的草稿仍在",
+  async (kind) => {
+    const list = await seed(3),
+      p = await start(list.source);
+    await work(p, (i) => output(i.items));
+    const before = await get(p.id);
+    expect(before.steps).toHaveLength(3);
+    await db.query(
+      kind === "撤回"
+        ? "UPDATE messages SET revoked=true WHERE id='extra'"
+        : "UPDATE messages SET received_at=now()-interval '40 days' WHERE id='extra'",
+    );
+    const stored = await db.one<{
+      draft_steps: SpecPlan["steps"];
+      prior_risks: Record<string, string[]>;
+    }>("SELECT draft_steps,prior_risks FROM spec_plans WHERE id=$1", [p.id]);
+    expect(stored.draft_steps.map((s) => s.title)).toEqual(
+      before.steps
+        .filter((s) => !s.sourceIds.includes("extra"))
+        .map((s) => s.title),
+    );
+    expect(stored.prior_risks).not.toHaveProperty(list.items[1].id);
+    expect((await get(p.id)).status).toBe("stale");
+  },
+);
