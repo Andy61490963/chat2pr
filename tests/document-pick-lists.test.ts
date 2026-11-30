@@ -2006,3 +2006,19 @@ it.each(["文字", "文件"])(
     );
   },
 );
+
+it("文件下載中只在目前可修改任務時提示重開確認", async () => {
+  const list = await documentList();
+  expect((await resolve(list)).statusCode).toBe(200);
+  const [task] = (await state()).tasks;
+  await db.query("UPDATE messages SET text=NULL WHERE id='spec'");
+  for (const status of ["merged", "ready", "running", "answered", "awaiting_approval"]) {
+    await db.query("UPDATE tasks SET status=$2 WHERE id=$1",[task.id,status]);
+    const detail = (await app.inject({url:"/api/tasks/"+task.id,headers})).json();
+    const expected = ["answered","awaiting_approval"].includes(status)
+      ? "系統正在讀取文件，請稍後重新開啟任務，再確認來源。"
+      : "系統正在讀取文件。";
+    expect.soft(detail.sources[0].reviewHint,status).toBe(expected);
+    await expect(validateTaskSources(db,task.id,task.version)).rejects.toThrow(expected);
+  }
+});
