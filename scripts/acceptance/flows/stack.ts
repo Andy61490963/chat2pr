@@ -206,7 +206,8 @@ async function checkDatabase(url: string) {
       return;
     } catch (error) {
       const code = error instanceof Error && "code" in error ? error.code : undefined;
-      if (Date.now() >= deadline || !["ECONNREFUSED", "ECONNRESET", "57P03"].includes(String(code)))
+      const disconnected = error instanceof Error && error.message === "Connection terminated unexpectedly";
+      if (Date.now() >= deadline || !(disconnected || ["ECONNREFUSED", "ECONNRESET", "57P03"].includes(String(code))))
         throw error;
     } finally {
       await db.end();

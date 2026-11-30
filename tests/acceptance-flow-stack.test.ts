@@ -286,6 +286,13 @@ describe.skipIf(process.platform !== "win32")("隔離流程生命週期", () => 
     expect(resources.map(r => r.name)).toEqual(["其他實例"]);
   });
 
+  it("隔離資料庫首次連線在就緒前中斷時重新連線並核對資料庫名稱", async () => {
+    host.database.mockRejectedValueOnce(new Error("Connection terminated unexpectedly"));
+    const stack = await startFlowStack(input);
+    try {
+      expect(host.database).toHaveBeenCalledTimes(2);
+    } finally { await stack.close(); }
+  });
   it("DB 身分或 runner 健康檢查失敗時回收部分啟動的 stack", async () => {
     host.database.mockResolvedValueOnce({ rows: [{ name: "other_test" }] });
     await expect(startFlowStack(input)).rejects.toThrow("資料庫名稱不符");

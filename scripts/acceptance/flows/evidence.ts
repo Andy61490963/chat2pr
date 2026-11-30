@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Database } from "../../../server/db.js";
 import { deliveryState, type DeliveryRow } from "../../../shared/group-delivery.js";
 import { lineQuotaBlocked, staleNotification } from "../../../server/line-quota.js";
+import { linePrivateDigestMinutes, lineServiceOutageMinutes } from "../../../shared/line-private.js";
 import { redact } from "../../../server/policy.js";
 
 export async function waitForWorkDisposal(read: () => Promise<string[]>, timeout = 25_000, interval = 500) {
@@ -29,7 +30,7 @@ export interface FlowEvidence {
   stranded: number;
   stale: number;
   leaks: number;
-  undelivered: readonly { id: string; kind: string; attempts: number; taskId: string | null; quota?: boolean }[];
+  undelivered: readonly { id: string; kind: string; attempts: number; taskId: string | null; quota?: boolean; eligibleAt?: number; service?: string }[];
   resources: readonly string[];
   states: readonly string[];
   audit: readonly string[];
@@ -44,13 +45,21 @@ export function queueDiagnosis(input: unknown) {
   return "派工診斷：" + ([...new Set(state.data.queued.map(row => reasons.get(row.code) ?? "原因未辨識"))].join("、") || "容量頁沒有排隊項目");
 }
 
-export async function settleFlowEvidence(read: () => Promise<FlowEvidence>, timeout = 25_000, interval = 500) {
-  const deadline = performance.now() + timeout;
+export async function settleFlowEvidence(read: () => Promise<FlowEvidence>, timeout = 25_000, interval = 500, paired = false) {
+  const start = Date.now();
+  const deadline = start + timeout;
+  const latest = start + (lineServiceOutageMinutes + linePrivateDigestMinutes) * 60_000;
   for (;;) {
     const evidence = await read();
-    const remaining = deadline - performance.now();
-    if (evidence.leaks || !(evidence.stale || evidence.undelivered.length || evidence.resources.length) || remaining <= 0) return evidence;
-    await delay(Math.min(interval, remaining));
+    const pending = evidence.undelivered;
+    if (evidence.leaks || pending.some(n => n.attempts >= 3) || !(evidence.stale || pending.length || evidence.resources.length)) return evidence;
+    // 已配對的管理者私訊有中斷確認及摘要節流時間。服務健康每十秒更新一次；群組或未排程的漏送仍用原期限。
+    const scheduled = paired && !evidence.stale && !evidence.stranded && !evidence.resources.length && pending.every(n => n.eligibleAt !== undefined);
+    const eligibleAt = scheduled ? Math.min(latest, Math.max(...pending.map(n => n.eligibleAt! + (n.service ? 10_000 : 0)))) : start;
+    const now = Date.now();
+    const remaining = Math.max(deadline, eligibleAt + timeout) - now;
+    if (remaining <= 0) return evidence;
+    await delay(Math.min(remaining, Math.max(interval, Math.min(10_000, eligibleAt - now))));
   }
 }
 
@@ -65,12 +74,22 @@ export async function readFlowEvidence(db: Database, messages: readonly string[]
               UNION ALL SELECT detail FROM run_events UNION ALL SELECT text FROM notifications UNION ALL SELECT last_error FROM notifications) output
               WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) AS needle WHERE needle<>'' AND strpos(output.text,needle)>0)) AS leaks`, [[...canaries]]);
   const tail = async (sql: string) => (await db.query<{ text: string }>(sql)).map(row => row.text);
-  const pending = await db.query<DeliveryRow & { id: string; kind: string; taskId: string | null; platform: "line" | "discord" | null }>(
-    `SELECT n.id,n.kind,n.attempts,n.task_id AS "taskId",n.sent_at,n.last_error,n.line_reply_policy,g.platform
-       FROM notifications n LEFT JOIN groups g ON g.id=n.group_id WHERE n.sent_at IS NULL ORDER BY n.created_at,n.id`);
+  const pending = await db.query<DeliveryRow & { id: string; kind: string; taskId: string | null; platform: "line" | "discord" | null; eligible_at: Date | null; service: string | null }>(
+    `SELECT n.id,n.kind,n.attempts,n.task_id AS "taskId",n.sent_at,n.last_error,n.line_reply_policy,g.platform,
+            CASE WHEN n.group_id IS NULL THEN greatest(
+              (SELECT max(sent_at) FROM notifications WHERE group_id IS NULL AND line_digest_id IS NOT NULL
+                 AND last_error IS NULL) + $1::int * interval '1 minute',
+              CASE WHEN n.kind='service_down' THEN h.outage_started_at + $2::int * interval '1 minute' END
+            ) END AS eligible_at, h.name AS service
+       FROM notifications n LEFT JOIN groups g ON g.id=n.group_id
+       LEFT JOIN service_health h ON n.kind='service_down' AND h.name=split_part(n.dedupe_key,':',2)
+         AND h.outage_started_at=n.line_outage_started_at
+       WHERE n.sent_at IS NULL ORDER BY n.created_at,n.id`, [linePrivateDigestMinutes, lineServiceOutageMinutes]);
   const quotaBlocked = pending.some(n => n.platform === "line") && await lineQuotaBlocked(db);
   const undelivered = pending.map(n => ({
     id: n.id, kind: n.kind, taskId: n.taskId, attempts: n.attempts,
+    eligibleAt: n.eligible_at?.getTime(),
+    service: n.service && ["line", "github", "codex", "codex_inference", "openai", "runner", "tunnel", "host_resources"].includes(n.service) ? n.service : undefined,
     quota: n.platform === "line" && deliveryState(n, { quotaBlocked, platform: n.platform }).reason === "quota",
   }));
   return { ...counts, leaks: counts.leaks + Number(publications.some(text => canaries.some(key => key && text.includes(key)))),
@@ -88,7 +107,7 @@ export function expectedQuotaHold(number: number, taskId: string | undefined, n:
 export function checkFlowEvidence(evidence: FlowEvidence, canaries: readonly string[]) {
   const violations: string[] = [];
   if (evidence.stranded) violations.push(`有 ${evidence.stranded} 個任務沒有執行或排定重試`);
-  for (const n of evidence.undelivered) violations.push((n.attempts >= 3 ? "已放棄" : "未送出") + "通知 " + n.kind + " " + n.id + "（已嘗試 " + n.attempts + " 次）");
+  for (const n of evidence.undelivered) violations.push((n.attempts >= 3 ? "已放棄" : "未送出") + "通知 " + n.kind + (n.service ? "（" + n.service + "）" : "") + " " + n.id + "（已嘗試 " + n.attempts + " 次）");
   if (evidence.stale) violations.push(`有 ${evidence.stale} 則過期通知仍可補送`);
   if (evidence.resources.length) violations.push(`有 ${evidence.resources.length} 個工作資源未釋放`);
   if (evidence.leaks || evidence.messages.some(text => canaries.some(key => key && text.includes(key)))) violations.push("輸出含虛構憑證");

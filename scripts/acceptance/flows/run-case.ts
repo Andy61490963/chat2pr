@@ -86,7 +86,7 @@ async function main() {
     const orphans = await waitForWorkDisposal(async () => [...await resources(instance)].filter(item => !baseline.has(item) && !retained.has(item)));
     if (orphans.length) throw new Error("結案後仍有未登記的工作資源");
     await dispose(runs);
-    const evidence = await settleFlowEvidence(capture);
+    const evidence = await settleFlowEvidence(capture, 25_000, 500, true);
     if (checkFlowEvidence(evidence, input.canaries).length) throw new Error("結案不變式未通過");
     const { groupMessages, timings, ...references } = { timings: [] as string[], ...result };
     return { passed: true, references, detail: [...timings, ...quotaIds.map(id => "月額度情境待送通知 " + id), formatFlowFailure("完成", { ...evidence, messages: groupMessages }, input.canaries)].join("\n") };
