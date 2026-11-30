@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 import {
   mockDashboard,
   meetingPickList,
+  task,
   project,
   group,
 } from "./dashboard-fixture";
@@ -13,16 +14,14 @@ for (const width of [1440, 375]) {
   }, info) => {
     await page.setViewportSize({ width, height: 900 });
     const list = meetingPickList;
-    const items = list.items
-      .slice(0, 2)
-      .map((i) => ({
-        ...i,
-        summary: i.title,
-        sourceIds: ["範例文件"],
-        risks: i.riskReasons,
-        missing: [],
-        acceptance: [{ id: i.id + "/1", text: "可核對" + i.title }],
-      }));
+    const items = list.items.slice(0, 2).map((i) => ({
+      ...i,
+      summary: i.title,
+      sourceIds: ["範例文件"],
+      risks: i.riskReasons,
+      missing: [],
+      acceptance: [{ id: i.id + "/1", text: "可核對" + i.title }],
+    }));
     let plan: SpecPlan = {
       id: "exampleplan",
       version: 1,
@@ -167,3 +166,108 @@ for (const width of [1440, 375]) {
     expect(plan.status).toBe("discarded");
   });
 }
+
+test("從收件匣選取兩張未核准任務，核對版次與缺漏後可填排除原因", async ({
+  page,
+}) => {
+  const tasks = [
+    { ...task, mode: "change" as const, source_ids: ["範例文件"] },
+    {
+      ...task,
+      mode: "change" as const,
+      id: "11111111-1111-4111-8111-111111111112",
+      title: "核對範例欄位",
+      version: 3,
+      source_ids: ["範例文件"],
+    },
+  ];
+  const items = tasks.map((t) => ({
+    id: t.id,
+    title: t.title,
+    summary: t.summary,
+    sourceIds: t.source_ids,
+    risks: [],
+    missing: [],
+    acceptance: [],
+  }));
+  const source = {
+    kind: "tasks" as const,
+    tasks: tasks.map(({ id, version }) => ({ id, version })),
+  };
+  const target = {
+    projectId: project.id,
+    branch: "main",
+    configVersion: project.config_version,
+    bindingVersion: group.binding_version!,
+  };
+  let plan: SpecPlan = {
+    id: "taskplan",
+    groupId: group.id,
+    version: 2,
+    status: "incomplete",
+    selection: source,
+    target,
+    baseSha: "a".repeat(40),
+    items,
+    steps: [
+      {
+        key: "s1",
+        title: items[0].title,
+        summary: items[0].summary,
+        reason: "依排程順序",
+        batch: 1,
+        itemIds: [items[0].id],
+        sourceIds: items[0].sourceIds,
+        covers: [],
+        risks: [],
+      },
+    ],
+    gaps: ["未安排項目：" + items[1].title],
+    exclusions: {},
+    invalidItems: [],
+    detail: "",
+  };
+  await mockDashboard(page, { state: { tasks, pickLists: [] } });
+  await page.route("**/api/spec-plans", async (r) => {
+    const body = r.request().postDataJSON();
+    expect(body.source.tasks).toHaveLength(2);
+    expect(body.source.tasks).toEqual(expect.arrayContaining(source.tasks));
+    expect(body.target).toEqual(target);
+    await r.fulfill({ json: plan });
+  });
+  await page.route("**/api/spec-plans/taskplan", async (r) => {
+    const body = r.request().postDataJSON();
+    expect(body).toMatchObject({
+      action: "edit",
+      version: 2,
+      excluded: { [items[1].id]: "已另行核對" },
+    });
+    plan = {
+      ...plan,
+      status: "ready",
+      version: 3,
+      gaps: [],
+      exclusions: body.excluded,
+    };
+    await r.fulfill({ json: plan });
+  });
+  await page.goto("/");
+  const checks = page
+    .getByRole("list", { name: "待決策佇列" })
+    .getByRole("checkbox");
+  await checks.first().check();
+  await page.getByRole("button", { name: "全選本頁" }).click();
+  await page.getByRole("button", { name: "整理選取的任務成計畫" }).click();
+  const dialog = page.getByRole("dialog", { name: "規格計畫草稿" });
+  await dialog
+    .getByRole("button", { name: "確認專案與分支，開始規劃" })
+    .click();
+  await expect(dialog.getByText("不完整", { exact: true })).toBeVisible();
+  await dialog
+    .getByLabel("排除「" + items[1].title + "」的原因")
+    .fill("已另行核對");
+  await dialog.getByRole("button", { name: "儲存調整" }).click();
+  await expect(
+    dialog.getByText("已排除「" + items[1].title + "」：已另行核對"),
+  ).toBeVisible();
+});
