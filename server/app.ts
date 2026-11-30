@@ -571,7 +571,7 @@ export async function buildApp(
         by_status: Partial<Record<TaskStatus, number>>;
         merged_week: number;
       }>(
-        `SELECT (SELECT count(*)::int FROM tasks WHERE spec_plan_id IS NULL) AS tasks,(SELECT count(*)::int FROM audit WHERE $1::boolean OR task_id IS NOT NULL) AS activity,
+        `SELECT (SELECT count(*)::int FROM tasks WHERE spec_plan_id IS NULL) AS tasks,(SELECT count(*)::int FROM audit a LEFT JOIN tasks t ON t.id=a.task_id WHERE $1::boolean OR (a.task_id IS NOT NULL AND t.spec_plan_id IS NULL)) AS activity,
            coalesce((SELECT jsonb_object_agg(status,n) FROM (SELECT status,count(*)::int AS n FROM tasks WHERE spec_plan_id IS NULL GROUP BY status) s),'{}') AS by_status,
            (SELECT count(*)::int FROM tasks WHERE status='merged'
              AND updated_at >= $2::timestamptz AND updated_at < $3::timestamptz) AS merged_week`,
@@ -622,7 +622,7 @@ export async function buildApp(
       systemHealth(db),
       // 無任務的管理稽核可能含私訊內容；分頁資料與上方總數必須使用相同條件。
       db.query(
-        "SELECT a.*,t.title AS task_title,t.mode AS task_mode FROM audit a LEFT JOIN tasks t ON t.id=a.task_id WHERE $2::boolean OR a.task_id IS NOT NULL ORDER BY a.id DESC LIMIT $1",
+        "SELECT a.*,t.title AS task_title,t.mode AS task_mode FROM audit a LEFT JOIN tasks t ON t.id=a.task_id WHERE $2::boolean OR (a.task_id IS NOT NULL AND t.spec_plan_id IS NULL) ORDER BY a.id DESC LIMIT $1",
         [limits.activity, admin],
       ),
       db.query("SELECT * FROM group_memories ORDER BY created_at"),

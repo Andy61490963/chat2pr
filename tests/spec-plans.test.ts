@@ -1093,3 +1093,51 @@ it("改用另一分支建立時也核對原草稿的基底，釋放已過期的�
   expect(created.json().id).not.toBe(original.id);
   expect(await get(original.id)).toMatchObject({ status: "stale" });
 });
+
+it("有效的一般成員登入也不能讀寫規劃，活動不出現規劃工作但實際用量照計", async () => {
+  const list = await seed(1),
+    p = await start(list.source);
+  await work(p, ({ items }) => output(items));
+  const job = await db.one<{ id: string }>(
+    "SELECT id FROM tasks WHERE spec_plan_id=$1",
+    [p.id],
+  );
+  await db.query(
+    "INSERT INTO members(github_id,login,role) VALUES('202303','範例成員','member')",
+  );
+  const token = "sampleMember303";
+  await db.query(
+    "INSERT INTO sessions(id_hash,user_id,csrf,expires_at) VALUES($1,'202303','sampleCsrf303',now()+interval '1 hour')",
+    [sha(token)],
+  );
+  const member = {
+    cookie: "af_session=" + token,
+    "x-csrf-token": "sampleCsrf303",
+    origin: headers.origin,
+  };
+  const state = await app.inject({
+    url: "/api/state?activity=80",
+    headers: member,
+  });
+  expect(state.statusCode).toBe(200);
+  expect(state.json().specPlans).toEqual([]);
+  expect(state.json().usage.runs_today).toBe(1);
+  expect(state.body).not.toContain(job.id);
+  expect(state.json().totals.activity).toBe(state.json().activity.length);
+  for (const req of [
+    { method: "GET" as const, url: "/api/spec-plans/" + p.id },
+    {
+      method: "POST" as const,
+      url: "/api/spec-plans/" + p.id,
+      payload: { action: "discard", version: p.version },
+    },
+    {
+      method: "POST" as const,
+      url: "/api/spec-plans",
+      payload: { groupId: "group-a", source: list.source, target },
+    },
+  ])
+    expect((await app.inject({ ...req, headers: member })).statusCode).toBe(
+      403,
+    );
+});
