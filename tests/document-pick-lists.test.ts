@@ -1672,3 +1672,16 @@ it("同標題與摘要各自採用兩份 Discord 附件時，驗收、重送與�
   expect(task.acceptance).toEqual(["核對乙標題"]);
   expect(await taskDocuments(db,task)).toEqual([{name:"乙規格.txt",text:content}]);
 });
+
+it("到期文件的處理提示與各狀態的取消或拒絕權限一致",async()=>{
+  const [list]=[await documentList()];
+  expect((await resolve(list)).statusCode).toBe(200);
+  const [task]=(await state()).tasks;
+  await db.query("UPDATE messages SET received_at=message_retention_cutoff() WHERE id='spec'");
+  for (const status of ["merged","ready","closed","answered","rejected","cancelled","awaiting_approval","queued","running","reviewing","budget_wait","failed"]) {
+    await db.query("UPDATE tasks SET status=$2 WHERE id=$1",[task.id,status]);
+    const detail=(await app.inject({url:"/api/tasks/"+task.id,headers})).json();
+    const canEnd=["awaiting_approval","queued","running","reviewing","budget_wait","failed"].includes(status);
+    expect.soft(detail.sources[0].reviewHint,status).toBe(canEnd ? "來源訊息已到期，請結束這題，從新版文件重新提出。" : "來源訊息已到期。");
+  }
+});

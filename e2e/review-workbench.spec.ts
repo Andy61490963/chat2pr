@@ -904,3 +904,16 @@ test("文件永久失效時，來源提示說明結束這題並重新提出", as
     form.getByRole("button", { name: "儲存為新版本" }),
   ).toBeDisabled();
 });
+
+test("已合併任務的到期文件只顯示來源狀態",async({page})=>{
+  const fixture=reviewWorkbenchFixture();
+  const task=fixture.tasks[0];
+  task.status="merged";
+  const detail=fixture.details.get(task.id)!;
+  detail.task.status="merged";
+  Object.assign(detail.sources[0],{type:"document",text:null,availability:"expired",revoked:true,reviewHint:"來源訊息已到期。"});
+  await openFixture(page,fixture);
+  await page.goto("/tasks?task="+task.id);
+  await expect(page.getByRole("region",{name:"來源原文"}).getByText("來源訊息已到期。",{exact:true})).toBeVisible();
+  await expect(page.getByText(/請結束這題/)).toHaveCount(0);
+});
