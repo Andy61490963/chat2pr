@@ -1,5 +1,6 @@
 import { quickApproval } from "../src/app/review-queue-list.js";
 import type { State } from "../src/app/shared.js";
+import { revokePickSource } from "../server/pick-lists.js";
 import { taskDocuments } from "../server/chat-document.js";
 import { readFile } from "node:fs/promises";
 import { recordContextEvidence } from "../server/task-context.js";
@@ -1349,7 +1350,7 @@ it("一個區域連到兩張開啟清單時，既有項目留在原單，新項�
     });
   const initial = titles
     .slice(0, 6)
-    .map((title, i) => request(title, i < 3 ? "a" : "b"));
+    .map((title, i) => request(i === 3 ? titles[0] : title, i < 3 ? "a" : "b"));
   const defer = { ...request("稍後補充", "a", "b"), kind: "defer" as const };
   await processGroup("group-a", async () => [...initial, defer]);
   const before = (await state()).pickLists;
@@ -1646,4 +1647,28 @@ it("純文字三項沿用逐項風險，追加一項及指定項目補充仍檢�
   await lineDocument();
   await processGroup("group-a",async()=>[{...request("補充規格","spec"),relatedListItemId:list.items[0].id}]);
   expect((await state()).pickLists[0].items.map(i=>i.riskReasons)).toEqual([[sensitiveReason],[],[],[sensitiveReason]]);
+});
+
+it("同標題與摘要各自採用兩份 Discord 附件時，驗收、重送與撤回都依各自來源", async () => {
+  const second = {...attachment,name:"乙規格.txt",url:attachment.url.replace("/301/", "/305/")};
+  await discordDocument("附件清單", [attachment,second]);
+  const parent=discordId("302");
+  const [a,b]=["301","305"].map(id=>parent+":document:"+id);
+  const rows = [a,b].map((id,i)=>({...request("更新標題",id),acceptance:[i ? "核對乙標題" : "核對甲標題"]}));
+  const batch = [...rows,request("更新欄位",a,b),request("更新說明",b)];
+  const hold = {...request("稍後補充",parent,a,b),kind:"defer" as const};
+  await processGroup(discordGroup,async()=>[...batch,hold]);
+  const [list]=(await state()).pickLists;
+  expect(list.items).toHaveLength(4);
+  await processGroup(discordGroup,async()=>[...batch.map(d=>({...d,sourceIds:[...d.sourceIds].reverse()})),hold]);
+  expect((await state()).pickLists).toEqual([list]);
+  const stored=await db.one<{items: Task[]}>("SELECT items FROM pick_lists WHERE id=$1",[list.id]);
+  expect(stored!.items.slice(0,2).map(i=>[i.source_ids,i.acceptance])).toEqual([[[a],["核對甲標題"]],[[b],["核對乙標題"]]]);
+  await db.transaction(c=>revokePickSource(c,discordGroup,a));
+  const [after]=(await state()).pickLists;
+  expect(after.items.map(i=>i.title)).toEqual(["更新標題","更新說明"]);
+  expect((await resolve(after)).json()).toEqual({created:1});
+  const [task]=(await state()).tasks;
+  expect(task.acceptance).toEqual(["核對乙標題"]);
+  expect(await taskDocuments(db,task)).toEqual([{name:"乙規格.txt",text:content}]);
 });
