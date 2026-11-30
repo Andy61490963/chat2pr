@@ -43,6 +43,8 @@ export interface TriageDiagnostic {
   stage: TriageStage;
   code: TriageCode;
   sources: SourceCounts;
+  sourceImagesWithBytes: number;
+  sourceImageBytes: number;
   suppliedImages: number;
   imageBytes: number;
   documentTexts: number;

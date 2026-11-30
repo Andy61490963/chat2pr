@@ -505,6 +505,7 @@ function BatchDetails({ d }: { d: TriageDiagnostic }) {
       <p>{date(d.at)}，{triageStages[d.stage]}，耗時 {(d.elapsedMs / 1000).toLocaleString("zh-TW")} 秒</p>
       <p>{triageReasons[d.code]}</p>
       <p>待判讀來源：{sourceCounts(d.sources)}</p>
+      <p>已取得 {d.sourceImagesWithBytes} 張來源圖檔，共 {d.sourceImageBytes.toLocaleString("zh-TW")} 位元組。</p>
       <p>本批備妥 {d.suppliedImages} 張圖片，共 {d.imageBytes.toLocaleString("zh-TW")} 位元組，取得 {d.documentTexts} 份文件正文。</p>
       {(d.omittedByCount > 0 || d.omittedByBytes > 0) && (
         <p>受張數上限省略 {d.omittedByCount} 張，受容量上限省略 {d.omittedByBytes} 張。</p>

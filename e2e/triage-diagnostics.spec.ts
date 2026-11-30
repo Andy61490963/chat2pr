@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import { group, mockDashboard } from "./dashboard-fixture";
 
 const failure = {
+  sourceImagesWithBytes: 11, sourceImageBytes: 3300000,
   at: "2026-11-30T04:09:00Z", batchId: "12345678-1234-4123-8123-123456789abc",
   elapsedMs: 120300, stage: "validate", code: "missing_sources",
   sources: { text: 9, image: 11, document: 4, other: 0 }, suppliedImages: 6, imageBytes: 1800000,
@@ -33,6 +34,7 @@ for (const width of [375, 1440]) {
     await expect(sheet.getByText(failure.batchId, { exact: true }).last()).toBeVisible();
     await expect(sheet.locator("details[open]").getByText(/文字 1、圖片 1、文件 1/)).toBeVisible();
     await expect(sheet).not.toContainText(/虛構需求春季印表機|虛構機台藍圖|虛構模型輸出松果|ExampleToken310/);
+    await expect(sheet.locator("details[open]")).toContainText("3,300,000 位元組");
     expect(await sheet.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     const retry = sheet.getByRole("button", { name: "重新辨識", exact: true });
     if (width === 375) expect(await retry.evaluate(el => (el as HTMLElement).offsetHeight)).toBeGreaterThanOrEqual(44);

@@ -527,7 +527,10 @@ export class Triage {
     const batchId = randomUUID();
     const started = performance.now();
     let stage: TriageStage = "collect";
-    const counts = { sources: countSources([]), suppliedImages: 0, imageBytes: 0, documentTexts: 0, omittedByCount: 0, omittedByBytes: 0 };
+    const counts = {
+      sources: countSources([]), sourceImagesWithBytes: 0, sourceImageBytes: 0,
+      suppliedImages: 0, imageBytes: 0, documentTexts: 0, omittedByCount: 0, omittedByBytes: 0,
+    };
     // 每群組使用資料庫鎖，任務重送不會同時判讀相同訊息。
     const lock = await this.db.pool.connect();
     try {
@@ -572,6 +575,12 @@ export class Triage {
       );
       const { roots: messages, attachments } = documentBatch(pending, referenced);
       counts.sources = countSources(messages);
+      for (const m of messages) {
+        if (m.type === "image" && m.image) {
+          counts.sourceImagesWithBytes++;
+          counts.sourceImageBytes += m.image.length;
+        }
+      }
       messages.push(
         ...attachments.map((m) => ({
           ...m,
@@ -585,7 +594,7 @@ export class Triage {
         if (message.type !== "document") continue;
         if (++documentCount > documentsPerTask) {
           message.text = null;
-            message.document_error = "同一需求最多讀取四份文件，請拆分需求";
+          message.document_error = "同一需求最多讀取四份文件，請拆分需求";
         } else {
           await loadChatDocument(this.db, this.line, message);
           if (!message.text && !message.document_error) return;
@@ -745,6 +754,10 @@ export class Triage {
               if (!updated.length) throw new AppError(409, "圖片已撤回");
               message.image = image.data;
               message.image_mime = image.mime;
+              if (!message.contextOnly) {
+                counts.sourceImagesWithBytes++;
+                counts.sourceImageBytes += image.data.length;
+              }
             } catch {
               message.text = "圖片無法讀取，必須人工確認";
             }
