@@ -1710,3 +1710,25 @@ it.each(["文字","圖片"])("%s來源撤回或到期後，缺漏與修改錯誤
   expect(ended.sources[0].reviewHint).toBe("來源訊息已撤回。");
   expect(ended.task.missing.join("")).not.toContain("請結束這題");
 });
+
+it.each(["建立清單","加入不同文件根的清單"])("%s時回覆鏈的指令根只收到清單回覆",async(mode)=>{
+  await db.query("UPDATE groups SET reply_mode='results' WHERE id='group-a'");
+  if(mode==="加入不同文件根的清單"){
+    await lineDocument();
+    await lineMessage({id:"mid",type:"text",text:"範例項目"});
+    await processGroup("group-a",async()=>[request(titles[0],"spec","mid"),request(titles[1],"spec"),request(titles[2],"spec"),{...request("稍後補充","mid"),kind:"defer"}]);
+    await db.query("UPDATE messages SET received_at=message_retention_cutoff() WHERE id='spec'");
+  }
+  await lineMessage({id:"root",type:"text",text:"/任務 整理範例清單"});
+  if(mode==="建立清單") await lineMessage({id:"mid",type:"text",text:"範例項目",quotedMessageId:"root"});
+  else await db.query("UPDATE messages SET quoted_id='root' WHERE id='mid'");
+  await lineMessage({id:"leaf",type:"text",text:"補充說明",quotedMessageId:"mid"});
+  await processGroup("group-a",async()=>[
+    ...titles.slice(4,7).map(t=>request(t,"leaf")),
+    ...["root","mid"].map(id=>({...request("略過",id),kind:"ignore" as const})),
+  ]);
+  const {tasks,pickLists}=await state();
+  expect(tasks).toHaveLength(0);
+  expect(pickLists.map(l=>l.items.length)).toEqual([mode==="建立清單"?3:6]);
+  expect(await db.query("SELECT text FROM notifications WHERE group_id='group-a' ORDER BY created_at")).toEqual([{text:"收到 3 項待辦，管理者挑選後才會開始處理。"}]);
+});
