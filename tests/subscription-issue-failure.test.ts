@@ -6,6 +6,7 @@ import { HttpRunner, RunInferenceDiagnostics, type PhaseResult } from "../server
 import { db, fixture as seed, reset, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { CodexClassifier, ModeClassifier, Triage } from "../server/triage.js";
+import { triageReason } from "../shared/triage-diagnostic.js";
 import { modelFailure } from "../server/triage-diagnostic.js";
 import { WorkerImageError } from "../server/containers.js";
 import { Budget } from "../server/budget.js";
@@ -168,6 +169,9 @@ it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理�
     expect(reading).toMatchObject({ ok: false, detail: expect.stringContaining("1 個群組停止判讀") });
     if (c.kind) expect(reading.detail).toContain(upstreamFailureText({ kind: c.kind, status: c.status }));
     const notices = await db.query("SELECT text FROM notifications WHERE kind='triage'");
+    expect(notices).toHaveLength(1);
+    expect(reading.detail).toContain(triageReason(groups[0].triage_last_stop));
+    expect(notices[0].text).toContain(triageReason(groups[0].triage_last_stop));
     expect(JSON.stringify([saved, groups, alerts, health, notices])).not.toContain(privateData);
   } finally {
     if (c.limit && prior !== undefined) subscriptionLimits[c.limit] = prior;
@@ -189,6 +193,15 @@ it("其他一次性推論成功時不新增完成訊號", async () => {
     return expected;
   });
   expect(await runner.call("ai", { image: "test-worker", job: { mode: "subscription", kind: "triage" }, timeoutMs: 10000 })).toEqual(expected);
+});
+
+it("連線取消只說明已觀察到的中止，工作有更具體原因時優先顯示", () => {
+  expect(triageReason({ code: "upstream_failure", upstreamKind: "phase_cancelled", exitCode: 1 }))
+    .toContain("連線取消前的失敗原因未確認");
+  expect(modelFailure({ upstreamFailure: { kind: "phase_cancelled" } }, { exitCode: 124, timedOut: true }))
+    .toMatchObject({ code: "timeout", evidence: { upstreamKind: "phase_cancelled", exitCode: 124 } });
+  expect(modelFailure({ upstreamFailure: { kind: "phase_cancelled" } }, { exitCode: 137, timedOut: false, oomKilled: true }))
+    .toMatchObject({ code: "worker_oom" });
 });
 
 const categories = {

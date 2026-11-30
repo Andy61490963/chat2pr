@@ -1335,7 +1335,12 @@ export class Triage {
           "AGENTS.md 包含本次要求記住的專案規範，保留其他既有規範",
         ];
       }
-      if (!Decision.safeParse(d).success) throw new TriageFailure("invalid_output");
+      const validation = Decision.safeParse(d);
+      if (!validation.success) {
+        const codes = new Set(validation.error.issues.map(issue => issue.code));
+        throw new TriageFailure("invalid_output", 422, undefined, undefined, { outputProblem: "fields",
+          schemaIssues: [...codes].map(code => ({ field: "decisions", code })) });
+      }
       adjustments.set(d, clarifyDecision(d));
       if (d.sourceIds.some((id) => !allowed.has(id)))
         throw new TriageFailure("invalid_reference", 422, "AI 引用了不屬於此批次的來源");

@@ -345,6 +345,14 @@ it.each([
   expect((await state()).groups[0]).toMatchObject({ triage_pending: 1, triage_recent: [{ stage: "images", code }] });
 });
 
+it("寫入前發現決定欄位不符時只留下決定與固定驗證代碼", async () => {
+  await ingest([{ type: "text", id: "txt", text: privateText }]);
+  await expect(service({ classify: async () => [{ ...ignore(["txt"]), acceptance: exception as unknown as string[] }] }).process(group)).rejects.toThrow();
+  const d = (await state()).groups[0].triage_recent[0];
+  expect(d).toMatchObject({ stage: "validate", code: "invalid_output", outputProblem: "fields", schemaIssues: [{ field: "decisions", code: "invalid_type" }] });
+  safe(d);
+});
+
 it("模型引用本批以外的來源時保留無效引用代碼", async () => {
   await ingest([{ type: "text", id: "txt", text: privateText }]);
   await expect(service({ classify: async () => [ignore(["txt", exception])] }).process(group)).rejects.toThrow("來源");

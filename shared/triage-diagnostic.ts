@@ -80,6 +80,7 @@ export function triageReason(d: { code: TriageCode } & TriageEvidence) {
   const reason = d.upstreamKind && !(d.upstreamKind === "phase_cancelled" && (d.code === "timeout" || d.code === "worker_oom"))
     ? upstreamFailureText({ kind: d.upstreamKind, status: d.upstreamStatus }) : triageReasons[d.code];
   return [d.outputProblem ? outputProblems[d.outputProblem] : reason,
+    d.upstreamKind === "phase_cancelled" && d.code === "upstream_failure" && "連線取消前的失敗原因未確認",
     d.observations && `圖片觀察漏掉 ${d.observations.missing} 筆、多出 ${d.observations.extra} 筆、重複 ${d.observations.duplicate} 筆`,
     ...(d.schemaIssues ?? []).map(i => `${i.field === "decisions" ? "判讀決定" : i.field === "imageObservations" ? "圖片觀察" : "回覆"}：${schemaCodes[i.code]}`),
     d.decisionCount !== undefined && d.decisionLimit !== undefined && `共 ${d.decisionCount} 個決定，上限 ${d.decisionLimit} 個`,

@@ -60,10 +60,11 @@ for (const width of [375, 1440]) {
   test(`鍵盤檢視訂閱拒絕、圖片差異與輸出欄位（${width}px）`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 900 });
     await page.emulateMedia({ reducedMotion: "reduce" });
-    const upstream = { ...failure, stage: "model", code: "upstream_failure", upstreamKind: "upstream_invalid_request",
-      upstreamStatus: 400, runnerStatus: 502, exitCode: 1, oomKilled: false, connectionCode: "ECONNRESET" };
-    const observations = { ...failure, code: "image_observations", observations: { missing: 0, extra: 5, duplicate: 0 }, retrievalOmittedByCount: 3 };
-    const invalid = { ...failure, code: "invalid_output", outputProblem: "fields", schemaIssues: [{ field: "decisions", code: "too_big" }],
+    const { missing, ...batch } = failure;
+    const upstream = { ...batch, stage: "model", code: "upstream_failure", upstreamKind: "upstream_invalid_request",
+      upstreamStatus: 400, exitCode: 1, oomKilled: false };
+    const observations = { ...batch, code: "image_observations", observations: { missing: 0, extra: 5, duplicate: 0 }, retrievalOmittedByCount: 3 };
+    const invalid = { ...batch, code: "invalid_output", outputProblem: "fields", schemaIssues: [{ field: "decisions", code: "too_big" }],
       decisionCount: 24, decisionLimit: 20 };
     await mockDashboard(page, { state: { groups: [{ ...stopped, triage_last_stop: upstream, triage_recent: [upstream,
       { ...observations, batchId: "example2" }, { ...invalid, batchId: "example3" }] }] } });
@@ -73,7 +74,7 @@ for (const width of [375, 1440]) {
     await expect(sheet.getByText(/訂閱上游不接受.*上游 HTTP 400/).first()).toBeVisible();
     await sheet.getByText("最近失敗紀錄", { exact: true }).press("Enter");
     const details = sheet.locator("details[open]");
-    for (const item of ["執行器 HTTP 502", "工作結束碼 1", "記憶體不足終止：否", "連線代碼 ECONNRESET",
+    for (const item of ["工作結束碼 1", "記憶體不足終止：否",
       "圖片觀察漏掉 0 筆、多出 5 筆、重複 0 筆", "來源圖片受張數上限省略 5 張", "檢索圖片受張數上限省略 3 張",
       "判讀決定：超過上限", "共 24 個決定，上限 20 個"]) await expect(details).toContainText(item);
     await expect(sheet).not.toContainText(/ExampleToken310|虛構模型輸出/);
@@ -82,6 +83,15 @@ for (const width of [375, 1440]) {
     await page.screenshot({ path: info.outputPath(`判讀失敗明細-${width}.png`) });
   });
 }
+
+test("引擎離線時顯示執行器狀態與連線代碼", async ({ page }) => {
+  const { missing, ...batch } = failure;
+  const engine = { ...batch, stage: "model", code: "service_unavailable", runnerStatus: 500, connectionCode: "ENOENT" };
+  await mockDashboard(page, { state: { groups: [{ ...stopped, triage_last_stop: engine, triage_recent: [engine] }] } });
+  await page.goto("/groups");
+  await page.getByRole("button", { name: new RegExp(group.name) }).press("Enter");
+  await expect(page.getByRole("dialog").getByText(/執行器 HTTP 500，連線代碼 ENOENT/).first()).toBeVisible();
+});
 
 test("舊群組停止時說明當時沒有保留原因，不顯示猜測", async ({ page }) => {
   await mockDashboard(page, { state: { groups: [{ ...stopped, triage_recent: [], triage_last_stop: null }] } });
