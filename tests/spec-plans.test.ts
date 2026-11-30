@@ -1,6 +1,9 @@
 import { randomUUID, createHash } from "node:crypto";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buildApp } from "../server/app.js";
+import sharp from "sharp";
+import { AppError } from "../server/policy.js";
+import type { TaskImage } from "../server/image-context.js";
 import { GitHub } from "../server/github.js";
 import { Execution, type Runner } from "../server/execution.js";
 import { Line } from "../server/line.js";
@@ -39,14 +42,23 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await app.close();
+  await db.query(
+    "DELETE FROM service_health WHERE name='codex_subscription_gate'",
+  );
   vi.restoreAllMocks();
 });
 afterAll(() => db.close());
 
-async function seed(count = 14) {
-  const body =
-    "唯有文件提供的藍格識別。資料遷移應先備份。" +
-    specifications[2].instruction;
+async function seed(count = 14, spec?: (typeof specifications)[number]) {
+  const body = spec
+    ? [
+        spec.name,
+        ...spec.items,
+        spec.reason,
+        ...("instruction" in spec ? [spec.missing, spec.instruction] : []),
+      ].join("\n")
+    : "唯有文件提供的藍格識別。資料遷移應先備份。" +
+      specifications[2].instruction;
   const second = "第二附件專有的橙色欄位";
   await db.query(
     `INSERT INTO messages(id,group_id,type,text,document_name) VALUES
@@ -56,10 +68,16 @@ async function seed(count = 14) {
   );
   const items = Array.from({ length: count }, (_, n) => ({
     id: randomUUID(),
-    title: "示範項目" + n,
+    title: spec?.items[n] ?? "示範項目" + n,
     summary: "處理欄位" + n,
     acceptance: ["驗證欄位" + n],
-    missing: n === 2 ? ["需要日期格式"] : [],
+    missing: spec
+      ? "missing" in spec && n === 0
+        ? [spec.missing]
+        : []
+      : n === 2
+        ? ["需要日期格式"]
+        : [],
     risk_reasons: n === 1 ? ["另須確認舊單"] : [],
     source_ids: n === 1 ? ["spec", "extra", "note"] : ["spec"],
     project_id: target.projectId,
@@ -126,6 +144,7 @@ async function work(
   plan: SpecPlan,
   model: (input: {
     items: PlanItem[];
+    images: TaskImage[];
     sources: {
       id: string;
       name: string | null;
@@ -157,6 +176,7 @@ async function work(
           specPlan: boolean;
           open: boolean;
           packages: boolean;
+          images: TaskImage[];
         };
       };
       if (path === "phase") {
@@ -172,7 +192,10 @@ async function work(
         return {
           exitCode: 0,
           stdout: JSON.stringify({
-            final: await model(JSON.parse(b.job.prompt)),
+            final: await model({
+              ...JSON.parse(b.job.prompt),
+              images: b.job.images,
+            }),
           }),
           stderr: "",
         } as T;
@@ -835,3 +858,162 @@ it("合併後重規劃拆步，既有風險仍屬原項目，模型新增的共�
     true,
   );
 });
+
+it("清單與既有任務規劃都收到相同原圖、來源機制與內容雜湊", async () => {
+  const list = await seed(2);
+  const bytes = await sharp({
+    create: { width: 2, height: 2, channels: 3, background: "red" },
+  })
+    .png()
+    .toBuffer();
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  await db.query(
+    "INSERT INTO messages(id,group_id,type,image,image_mime) VALUES('picture','group-a','image',$1,'image/png')",
+    [bytes],
+  );
+  const items = list.items.map((i, n) =>
+    n
+      ? {
+          ...i,
+          source_ids: [...i.source_ids, "picture"],
+          images: [{ id: "picture", hash, origin: "rag" }],
+        }
+      : i,
+  );
+  await db.query("UPDATE pick_lists SET items=$1 WHERE id=$2", [
+    JSON.stringify(items),
+    list.id,
+  ]);
+  const verify = async (source: PlanSelection) => {
+    const p = await start(source);
+    let received: TaskImage[] = [];
+    await work(p, (input) => {
+      received = input.images;
+      return output(input.items);
+    });
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      id: "picture",
+      origin: "rag",
+      sha256: hash,
+    });
+    expect(
+      createHash("sha256")
+        .update(Buffer.from(received[0].data, "base64"))
+        .digest("hex"),
+    ).toBe(received[0].modelSha256);
+    const ready = await get(p.id);
+    expect(ready.status).toBe("ready");
+    expect((await action(ready, { action: "discard" })).statusCode).toBe(200);
+    return received;
+  };
+  const first = await verify(list.source);
+  expect(
+    (
+      await post("/api/pick-lists/" + list.id + "/resolve", {
+        version: 1,
+        itemIds: items.map((i) => i.id),
+      })
+    ).statusCode,
+  ).toBe(200);
+  const tasks = await db.query<{ id: string; version: number }>(
+    "SELECT id,version FROM tasks WHERE mode='change'",
+  );
+  expect(await verify({ kind: "tasks", tasks })).toEqual(first);
+});
+
+it.each(["次數", "額度"])(
+  "訂閱%s不足只保留排隊的規劃，不發起推論",
+  async (limit) => {
+    const p = await start((await seed(1)).source);
+    await db.query("UPDATE settings SET value=value||$1::jsonb", [
+      JSON.stringify({
+        ai_mode: "subscription",
+        daily_runs: limit === "次數" ? 0 : 10,
+      }),
+    ]);
+    await db.query(
+      "INSERT INTO service_health(name,ok,detail,checked_at) VALUES('codex_subscription_gate',$1,$2,now()) ON CONFLICT(name) DO UPDATE SET ok=excluded.ok,detail=excluded.detail,checked_at=excluded.checked_at",
+      [
+        limit === "次數",
+        limit === "次數" ? "可使用" : "已用到 chat2pr 可用的上限",
+      ],
+    );
+    expect(
+      await work(p, () => {
+        throw Error("不應呼叫模型");
+      }),
+    ).toBe(0);
+    expect(
+      await db.one(
+        "SELECT status,last_error FROM tasks WHERE spec_plan_id=$1",
+        [p.id],
+      ),
+    ).toMatchObject({
+      status: "budget_wait",
+      last_error: expect.stringContaining(
+        limit === "次數" ? "今日執行次數" : "上限",
+      ),
+    });
+    expect(await db.query("SELECT id FROM runs")).toHaveLength(0);
+  },
+);
+
+it("規劃逾時只留下可重試原因，群組判讀與原清單維持可用", async () => {
+  const p = await start((await seed(2)).source);
+  await work(p, () => {
+    throw new AppError(408, "虛構的逾時內容");
+  });
+  expect(await get(p.id)).toMatchObject({
+    status: "failed",
+    detail: "規劃超過時間限制，請重新規劃。",
+    steps: [],
+  });
+  expect(
+    await db.one(
+      "SELECT enabled,triage_failures FROM groups WHERE id='group-a'",
+    ),
+  ).toEqual({ enabled: true, triage_failures: 0 });
+  expect(await db.one("SELECT closed_at FROM pick_lists")).toEqual({
+    closed_at: null,
+  });
+});
+
+it.each(specifications)(
+  "$name 從文件正文到草稿保留必要順序、排程理由與待補資訊",
+  async (spec) => {
+    const list = await seed(spec.items.length, spec);
+    const p = await start(list.source);
+    let promptText = "";
+    await work(p, ({ items, sources }) => {
+      promptText = sources.find((s) => s.id === "spec")?.text ?? "";
+      const ranked = [...items].sort(
+        (a, b) => promptText.indexOf(a.title) - promptText.indexOf(b.title),
+      );
+      const steps = JSON.parse(output(ranked)).steps.map(
+        (s: { reason: string }) => ({ ...s, reason: spec.reason }),
+      );
+      return JSON.stringify({ steps });
+    });
+    expect(promptText).toContain(spec.name);
+    const done = await get(p.id);
+    expect(done.steps.map((s) => s.title)).toEqual([...spec.items]);
+    expect(done.steps.every((s) => s.reason === spec.reason)).toBe(true);
+    expect(done.steps.flatMap((s) => s.covers).sort()).toEqual(
+      done.items.flatMap((i) => i.acceptance.map((a) => a.id)).sort(),
+    );
+    if ("instruction" in spec) {
+      expect(promptText).toContain(spec.instruction);
+      expect(done.gaps).toContain(spec.missing);
+      expect(
+        done.steps.some((s) => s.risks.includes("涉及敏感功能，必須人工審核")),
+      ).toBe(true);
+      expect(done.status).toBe("incomplete");
+    } else {
+      expect(done.status).toBe("ready");
+    }
+    expect(
+      await db.query("SELECT id FROM tasks WHERE mode='change'"),
+    ).toHaveLength(0);
+  },
+);

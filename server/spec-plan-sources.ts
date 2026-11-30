@@ -224,6 +224,14 @@ export async function planSources(
     if ((await changedSourceHashes(c, t, true)).size)
       problems.set(t.id, "任務採用的正文已變更，請重新確認。");
   }
+  // 同張圖可被多項引用；只有全屬檢索引用時才標為檢索來源。
+  const imageRefs = origins.flatMap((i) => i.images);
+  for (const message of messages) {
+    if (message.type !== "image") continue;
+    const refs = imageRefs.filter((i) => i.id === message.id);
+    message.contextOrigin =
+      refs.length && refs.every((i) => i.origin === "rag") ? "rag" : "direct";
+  }
   const sources = messages.map((m) => ({
     id: m.id,
     name: m.document_name ? redact(m.document_name) : null,

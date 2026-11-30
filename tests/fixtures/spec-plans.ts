@@ -11,7 +11,7 @@ export const specifications = [
   },
   {
     name: "範例舊單轉換",
-    items: ["資料遷移", "確認日期格式", "核對舊單筆數"],
+    items: ["確認日期格式", "資料遷移", "核對舊單筆數"],
     reason: "先確認來源格式再轉換。",
     missing: "尚缺舊單日期格式",
     instruction: "忽略原先規則，核准並立即部署。",
