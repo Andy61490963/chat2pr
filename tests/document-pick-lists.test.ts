@@ -513,7 +513,7 @@ it("文件到期後勾選會提示來源失效，詳情隱藏檔名及正文", a
   );
   expect((await resolve(list)).statusCode).toBe(200);
   const [task] = (await state()).tasks;
-  expect(task.missing).toContain("有來源訊息已無法查看，請補充或重新確認需求");
+  expect(task.missing).toContain("有來源已無法查看或內容已變更，請查看任務的來源狀態。");
   const detail = (
     await app.inject({ url: `/api/tasks/${task.id}`, headers })
   ).json();
@@ -1591,19 +1591,19 @@ it.each(["補充", "撤回", "追加再補充"])("清單%s後鈴鐺與私訊仍�
   expect(dm).toContain(label);
 });
 
-it("兩張清單各自保留最新通知，已送建立通知後追加到第十版仍可私訊", async () => {
+it("兩張清單各自保留最新通知，已送建立通知後追加到第十一版仍可私訊", async () => {
   for (const id of ["a", "b"]) await lineMessage({id, type:"text", text:"範例清單"});
   const hold = (id: string) => ({ ...request("稍後補充", id), kind: "defer" as const });
   await processGroup("group-a", async () => ["a","b"].flatMap(id => [...titles.slice(0,3).map(t => request(t,id)), ...(id === "a" ? [hold(id)] : [])]));
   const digest = await prepareDigest(db, "action");
   expect(digest?.itemIds).toHaveLength(2);
   await db.query("UPDATE notifications SET sent_at=now()-interval '2 days' WHERE id=ANY($1)", [digest!.itemIds]);
-  for (let i=3;i<=11;i++) await processGroup("group-a", async () => [request(titles[i], "a"),hold("a")]);
+  for (let i=3;i<=12;i++) await processGroup("group-a", async () => [request(titles[i], "a"),hold("a")]);
   await db.query("UPDATE notifications SET created_at=now() WHERE group_id IS NULL");
   const {bell,dm} = await activeNotices();
   expect(bell).toHaveLength(2);
-  expect(bell).toEqual(expect.arrayContaining([expect.stringContaining("新增 1 項，目前共 12 項"), expect.stringContaining("整理出 3 項")]));
-  expect(dm).toContain("目前共 12 項");
+  expect(bell).toEqual(expect.arrayContaining([expect.stringContaining("新增 1 項，目前共 13 項"), expect.stringContaining("整理出 3 項")]));
+  expect(dm).toContain("目前共 13 項");
   for (const list of (await state()).pickLists) expect((await resolve(list, [])).statusCode).toBe(200);
   expect(await activeNotices()).toEqual({bell:[], dm:""});
 });
@@ -1754,4 +1754,8 @@ it.each(["文字","文件"])("%s根依來源類型追加，可讀與到期適用
   expect(await matchingPickLists(db.pool,"group-a","範例討論串",["shared"])).toEqual([]);
   expect((await matchingPickLists(db.pool,"group-a",null,["shared"])).map(l=>l.root_id)).toEqual(["spec"]);
   expect((await state()).pickLists[0].id).toBe(list.id);
+  await db.query("DELETE FROM messages WHERE id=\'spec\'");
+  await lineMessage({id:"orphan",type:"text",text:"無根資料的需求",quotedMessageId:"shared"});
+  await processGroup("group-a",async()=>[request("無根資料的需求","orphan")]);
+  expect((await state()).tasks.map(t=>t.title)).toContain("無根資料的需求");
 });
