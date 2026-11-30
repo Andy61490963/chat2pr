@@ -153,6 +153,7 @@ async function work(
     }[];
   }) => Promise<string> | string,
   twice = false,
+  diagnostics?: string,
 ) {
   const { id } = await db.one<{ id: string }>(
     "SELECT id FROM tasks WHERE spec_plan_id=$1 ORDER BY created_at DESC LIMIT 1",
@@ -197,7 +198,19 @@ async function work(
               images: b.job.images,
             }),
           }),
-          stderr: "",
+          stderr: diagnostics ?? "",
+          observations: diagnostics
+            ? [
+                {
+                  seq: 1,
+                  at: new Date().toISOString(),
+                  phase: "code",
+                  kind: "phase_end",
+                  exitCode: 0,
+                  detail: diagnostics,
+                },
+              ]
+            : [],
         } as T;
       }
       return {} as T;
@@ -1017,3 +1030,14 @@ it.each(specifications)(
     ).toHaveLength(0);
   },
 );
+
+it("失敗的規劃輸出與執行器原文都不進稽核或階段事件", async () => {
+  const p = await start((await seed(1)).source);
+  const raw = "範例規劃原文僅供本次讀取";
+  await work(p, () => raw, false, raw);
+  expect(await get(p.id)).toMatchObject({ status: "failed", steps: [] });
+  const records = await db.query(
+    "SELECT detail FROM run_events UNION ALL SELECT detail FROM audit",
+  );
+  expect(JSON.stringify(records)).not.toContain(raw);
+});

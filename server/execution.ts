@@ -1138,7 +1138,13 @@ export class Execution {
         task.approved_version !== task.version
       )
         return;
-      if (task.spec_plan_id) planWork = task;
+      if (task.spec_plan_id) {
+        planWork = task;
+        // 規劃原文只進結構驗證，工作事件只保留階段與退出碼。
+        scrubEvents = events => events
+          .filter(e => e.kind === "phase_end" || e.kind === "phase_start")
+          .map(({seq, at, phase, kind, exitCode}) => ({seq, at, phase, kind, exitCode}));
+      }
       // 暫時性錯誤的自動重試要等退避時間過了才派，時間以資料庫為準。
       const backoff = await this.db.one<{ waiting: boolean }>(
         "SELECT COALESCE(retry_at>now(),false) AS waiting FROM tasks WHERE id=$1",

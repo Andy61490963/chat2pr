@@ -498,8 +498,11 @@ app.post("/phase", async (req, reply) => {
     // 下載來源白名單；只在這個階段會經過套件出口時同步到 egress。
     egress: Domains.optional(),
   }).parse(req.body);
-  const observe = (e: Parameters<ObservationBuffer["add"]>[2]) =>
-    observations.add(b.runId, b.phase, e);
+  const planning = b.phase === "code" && b.job?.specPlan === true;
+  const observe = (e: Parameters<ObservationBuffer["add"]>[2]) => {
+    if (planning && e.kind !== "phase_start" && e.kind !== "phase_end") return;
+    observations.add(b.runId, b.phase, planning ? { kind: e.kind, exitCode: e.exitCode } : e);
+  };
   if (b.phase === "install" || (b.phase === "code" && b.job?.packages === true))
     await syncEgress(b.egress, observe);
   const ai = b.phase === "code" || b.phase === "review";
@@ -563,7 +566,7 @@ app.post("/phase", async (req, reply) => {
                 : "none",
           ai ? JSON.stringify(job) : undefined,
           Math.min(remaining, reviewDeadline?.remaining() ?? remaining),
-          b.phase === "review" || (b.phase === "code" && b.job?.specPlan === true),
+          b.phase === "review" || planning,
           true,
           observe,
           {
@@ -572,6 +575,7 @@ app.post("/phase", async (req, reply) => {
               ? { output: "collect" as const }
               : {}),
             ...(b.phase === "install" ? { nugetFeed: true } : {}),
+            ...(planning ? { sensitive: true } : {}),
             onRejectedWorkerEvent: (kind, reason) =>
               observations.rejectWorkerEvent(b.runId, b.phase, kind, reason),
             ...(b.env?.length && b.phase !== "collect" ? { env: b.env } : {}),
