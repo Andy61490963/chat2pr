@@ -77,9 +77,10 @@ export interface TriageEvidence {
   connectionCode?: typeof connectionCodes[number];
 }
 export function triageReason(d: { code: TriageCode } & TriageEvidence) {
-  const reason = d.upstreamKind && !(d.upstreamKind === "phase_cancelled" && (d.code === "timeout" || d.code === "worker_oom"))
-    ? upstreamFailureText({ kind: d.upstreamKind, status: d.upstreamStatus }) : triageReasons[d.code];
-  return [d.outputProblem ? outputProblems[d.outputProblem] : reason,
+  const upstream = d.upstreamKind && upstreamFailureText({ kind: d.upstreamKind, status: d.upstreamStatus });
+  const local = d.code === "worker_oom" || (d.code === "timeout" && d.upstreamKind === "phase_cancelled");
+  const reason = local ? triageReasons[d.code] : upstream ?? triageReasons[d.code];
+  return [d.outputProblem ? outputProblems[d.outputProblem] : reason, local && upstream,
     d.upstreamKind === "phase_cancelled" && d.code === "upstream_failure" && "連線取消前的失敗原因未確認",
     d.observations && `圖片觀察漏掉 ${d.observations.missing} 筆、多出 ${d.observations.extra} 筆、重複 ${d.observations.duplicate} 筆`,
     ...(d.schemaIssues ?? []).map(i => `${i.field === "decisions" ? "判讀決定" : i.field === "imageObservations" ? "圖片觀察" : "回覆"}：${schemaCodes[i.code]}`),

@@ -115,6 +115,8 @@ const cases: Case[] = [
     reply: () => eventStream({ type: "response.completed", response: { usage: { input_tokens: 2, output_tokens: subscriptionLimits.outputTokens + 1 } } }) },
   { name: "讀取登入失敗", code: "model_config", kind: "auth", runnerStatus: 503, authError: true },
   { name: "工作自行逾時", code: "timeout", exitCode: 124, output: JSON.stringify({ timedOut: true }) },
+  { name: "上游先回五百而容器隨後記憶體不足", code: "worker_oom", kind: "upstream_http", status: 500,
+    exitCode: 137, oomKilled: true, reply: () => new Response(null, { status: 500 }) },
   { name: "容器記憶體不足", code: "worker_oom", exitCode: 137, oomKilled: true },
   { name: "只有結束碼", code: "worker_exit", exitCode: 1 },
   ...[400, 404, 409, 429, 500].map(runnerStatus => ({
@@ -169,6 +171,7 @@ it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理�
     expect(Number(saved.delay)).toBeLessThanOrEqual(60);
     expect(groups[0]).toMatchObject({ triage_failures: 3, triage_pending: 1, triage_recent: [saved.triage_last_stop], triage_last_stop: saved.triage_last_stop });
     expect(reading).toMatchObject({ ok: false, detail: expect.stringContaining("1 個群組停止判讀") });
+    if (c.oomKilled) expect(triageReason(groups[0].triage_last_stop)).toMatch(/^判讀容器因記憶體不足終止/);
     if (c.kind) expect(reading.detail).toContain(upstreamFailureText({ kind: c.kind, status: c.status }));
     const notices = await db.query("SELECT text FROM notifications WHERE kind='triage'");
     expect(notices).toHaveLength(1);

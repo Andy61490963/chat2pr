@@ -50,10 +50,8 @@ export function modelFailure(error: unknown, worker?: { exitCode: number; oomKil
     ...(connectionCode && { connectionCode }),
   };
   const fail = (code: keyof typeof stages, http = status ?? 422) => new TriageFailure(code, http, undefined, undefined, evidence);
-  if (!upstream || upstream.kind === "phase_cancelled") {
-    if (worker?.timedOut) return fail("timeout", 408);
-    if (evidence.oomKilled) return fail("worker_oom");
-  }
+  if (evidence.oomKilled) return fail("worker_oom");
+  if (worker?.timedOut && (!upstream || upstream.kind === "phase_cancelled")) return fail("timeout", 408);
   if (upstream) {
     if (upstream.kind === "phase_deadline") return fail("timeout", 408);
     if (upstreamFailureCategory(upstream) === "transient") return fail("service_unavailable", 503);
