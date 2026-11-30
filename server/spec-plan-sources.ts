@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { PlanItem, PlanSelection } from "../shared/spec-plan.js";
 import type { Message, Task } from "../shared/types.js";
 import type { DbClient } from "./db.js";
-import type { PickItem } from "./pick-lists.js";
+import { sourceComponents, type PickItem } from "./pick-lists.js";
 import { classifyRisk, redact } from "./policy.js";
 import {
   changedSourceHashes,
@@ -35,24 +35,21 @@ export type SourceSnapshot = Record<
 const distinct = (values: string[]) => [...new Set(values)].sort();
 
 function connected(items: Origin[], messages: LiveMessage[]) {
-  if (!items.length) return false;
-  const reached = new Set(items[0].source_ids);
-  const edges = [
-    ...items.map((i) => i.source_ids),
-    ...messages.map((m) =>
-      [m.id, m.discord_message_id, m.quoted_id].filter(
-        (id): id is string => !!id,
-      ),
-    ),
-  ];
-  let size;
-  do {
-    size = reached.size;
-    for (const edge of edges)
-      if (edge.some((id) => reached.has(id)))
-        for (const id of edge) reached.add(id);
-  } while (size !== reached.size);
-  return items.every((i) => i.source_ids.some((id) => reached.has(id)));
+  if (
+    !items.length ||
+    new Set(items.map((i) => i.discord_thread_id ?? null)).size !== 1
+  )
+    return false;
+  const components = sourceComponents(
+    messages,
+    items.map((i) => ({ sourceIds: i.source_ids })),
+    messages,
+  );
+  const root = components.get(items[0].source_ids[0]);
+  return (
+    !!root &&
+    items.every((i) => i.source_ids.some((id) => components.get(id) === root))
+  );
 }
 
 export async function planSources(

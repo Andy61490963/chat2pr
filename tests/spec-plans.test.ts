@@ -1041,3 +1041,34 @@ it("失敗的規劃輸出與執行器原文都不進稽核或階段事件", asyn
   );
   expect(JSON.stringify(records)).not.toContain(raw);
 });
+
+it("不同規格同時回覆缺席的訊息，不能當成同一規格建立草稿", async () => {
+  await db.query(
+    "INSERT INTO messages(id,group_id,type,text,quoted_id) VALUES('alpha','group-a','text','範例甲規格','absent'),('beta','group-a','text','範例乙規格','absent')",
+  );
+  const tasks = await db.query<{ id: string; version: number }>(
+    "INSERT INTO tasks(group_id,title,summary,mode,source_ids,dedupe_key) VALUES ('group-a','示範甲','甲','change',ARRAY['alpha'],'alpha'),('group-a','示範乙','乙','change',ARRAY['beta'],'beta') RETURNING id,version",
+  );
+  expect((await create({ kind: "tasks", tasks })).statusCode).toBe(409);
+  expect(await db.query("SELECT id FROM spec_plans")).toEqual([]);
+});
+it("兩人同時選取部分重疊的任務，只有一份草稿能占用共同項目", async () => {
+  const list = await seed(3);
+  await post("/api/pick-lists/" + list.id + "/resolve", {
+    version: 1,
+    itemIds: list.items.map((i) => i.id),
+  });
+  const tasks = await db.query<{ id: string; version: number }>(
+    "SELECT id,version FROM tasks WHERE mode='change' ORDER BY id",
+  );
+  expect(tasks).toHaveLength(3);
+  const results = await Promise.all([
+    create({ kind: "tasks", tasks: tasks.slice(0, 2) }),
+    create({ kind: "tasks", tasks: tasks.slice(1) }),
+  ]);
+  expect(results.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+  expect(await db.query("SELECT id FROM spec_plans")).toHaveLength(1);
+  expect(await db.query("SELECT item_id FROM spec_plan_claims")).toHaveLength(
+    2,
+  );
+});

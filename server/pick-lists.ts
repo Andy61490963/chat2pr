@@ -74,12 +74,19 @@ function documentComponents(messages: Message[], changes: TriageDecision[]) {
   const documents = messages.filter(
     (m) => cited.has(m.id) && hasDocumentText(m),
   );
-  const components = new Map<string, string>();
-  if (!documents.length) return components;
-
   const sources = messages.filter(
     (m) => cited.has(m.id) || (!m.contextOnly && m.type !== "document"),
   );
+  return sourceComponents(sources, changes, documents);
+}
+
+export function sourceComponents(
+  sources: Message[],
+  changes: { sourceIds: string[] }[],
+  roots: Message[],
+) {
+  const components = new Map<string, string>();
+  if (!roots.length) return components;
   const edges = new Map(sources.map((m) => [m.id, new Set<string>()]));
   function connect(a: string, b: string) {
     edges.get(a)!.add(b);
@@ -101,7 +108,7 @@ function documentComponents(messages: Message[], changes: TriageDecision[]) {
     for (const id of ids.slice(1)) connect(ids[0], id);
   }
   // 先完成所有連線，再用最小文件 ID 標示區域。改標籤不會改變成員。
-  for (const root of documents.map((m) => m.id).sort()) {
+  for (const root of roots.map((m) => m.id).sort()) {
     const stack = [root];
     while (stack.length) {
       const id = stack.pop()!;
