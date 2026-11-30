@@ -104,7 +104,7 @@ const subscriptionQuotaCodes = new Set([
   "rate_limit_exceeded",
 ]);
 
-async function modelNotFound(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
+async function rejectedRequestKind(status: number, body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<UpstreamFailure["kind"]> {
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let bytes = 0;
@@ -113,13 +113,15 @@ async function modelNotFound(body: ReadableStream<Uint8Array>, signal: AbortSign
       const { value, done } = await interruptible(reader.read(), signal);
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > 8192) return false;
+      if (bytes > 8192) return "upstream_http";
       chunks.push(value);
     }
     const error = JSON.parse(Buffer.concat(chunks).toString("utf8"))?.error;
-    return (error?.code ?? error?.message) === "model_not_found";
+    if (status === 404 && (error?.code ?? error?.message) === "model_not_found") return "model_unavailable";
+    if (error?.code === "invalid_request_error" || error?.type === "invalid_request_error") return "upstream_invalid_request";
+    return "upstream_http";
   } catch {
-    return false;
+    return "upstream_http";
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
@@ -769,9 +771,8 @@ export class SubscriptionBroker {
             else if (upstreamStatus !== undefined && upstreamStatus >= 300 && upstreamStatus < 400)
               fallbackKind = "redirect";
             else fallbackKind = response?.ok ? "missing_body" : "upstream_http";
-            if (response?.status === 404 && response.body) {
-              if (await modelNotFound(response.body, controller.signal))
-                fallbackKind = "model_unavailable";
+            if (fallbackKind === "upstream_http" && response?.body && response.status >= 400 && response.status < 500) {
+              fallbackKind = await rejectedRequestKind(response.status, response.body, controller.signal);
             } else await response?.body?.cancel();
             throw safeError(
               status,
