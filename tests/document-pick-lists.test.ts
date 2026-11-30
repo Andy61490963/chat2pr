@@ -1292,7 +1292,7 @@ it("追加到二十五項後核對版本與清單成員，一次挑選全部項�
   expect(final.pickLists).toHaveLength(0);
 });
 
-it("追加通知只記新增數，重送不重複，私訊排除舊版與已結束清單", async () => {
+it("追加通知記錄新增數與目前總數，重送不重複，私訊排除舊版與已結束清單", async () => {
   await db.query("UPDATE groups SET reply_mode='results' WHERE id='group-a'");
   await lineDocument();
   const batch = (from: number, to: number) => [
@@ -1311,8 +1311,8 @@ it("追加通知只記新增數，重送不重複，私訊排除舊版與已結�
   );
   expect(rows.map((n) => n.text)).toEqual([
     expect.stringContaining("3 項待辦"),
-    expect.stringContaining("新增 2 項"),
-    expect.stringContaining("新增 3 項"),
+    expect.stringContaining("新增 2 項，目前共 5 項"),
+    expect.stringContaining("新增 3 項，目前共 8 項"),
   ]);
   expect(
     await db.query(
@@ -1544,4 +1544,52 @@ it("Discord 重新編號並重排附件、項目與引用後，各項保留同�
       );
     }
   }
+});
+
+async function activeNotices() {
+  const alerts = (await state()).alerts.filter(a => !a.task_id && a.kind === "approval" && a.disposition === "action");
+  const digest = await prepareDigest(db, "action");
+  return { bell: alerts.map(a => a.text), dm: digest?.text ?? "" };
+}
+
+it.each(["補充", "撤回", "追加再補充"])("清單%s後鈴鐺與私訊仍取最新通知", async (event) => {
+  await lineMessage({ id: "101", type: "text", text: "範例清單" });
+  await lineMessage({ id: "102", type: "text", text: "補充說明" });
+  const first = titles.slice(0, 3).map(t => request(t, "101"));
+  await processGroup("group-a", async () => [
+    ...first,
+    ...(event === "撤回" ? [request(titles[3], "101", "102")] : []),
+    { ...request("稍後補充", "101"), kind: "defer" },
+  ]);
+  if (event === "撤回") {
+    await lineEvent({ type: "unsend", webhookEventId: "withdraw", unsend: {messageId: "102"} });
+  } else {
+    if (event === "追加再補充")
+      await processGroup("group-a", async () => [...titles.slice(3, 5).map(t => request(t, "101")), { ...request("稍後補充", "101"), kind: "defer" }]);
+    const [list] = (await state()).pickLists;
+    await processGroup("group-a", async () => [{ ...request("補充色彩", "101"), relatedListItemId: list.items[0].id }]);
+  }
+  const [list] = (await state()).pickLists;
+  expect(list.items).toHaveLength(event === "追加再補充" ? 5 : 3);
+  const { bell, dm } = await activeNotices();
+  const label = event === "追加再補充" ? "新增 2 項，目前共 5 項" : event === "撤回" ? "整理出 4 項" : "整理出 3 項";
+  expect.soft(bell).toEqual([expect.stringContaining(label)]);
+  expect(dm).toContain(label);
+});
+
+it("兩張清單各自保留最新通知，已送建立通知後追加到第十版仍可私訊", async () => {
+  for (const id of ["a", "b"]) await lineMessage({id, type:"text", text:"範例清單"});
+  const hold = (id: string) => ({ ...request("稍後補充", id), kind: "defer" as const });
+  await processGroup("group-a", async () => ["a","b"].flatMap(id => [...titles.slice(0,3).map(t => request(t,id)), hold(id)]));
+  const digest = await prepareDigest(db, "action");
+  expect(digest?.itemIds).toHaveLength(2);
+  await db.query("UPDATE notifications SET sent_at=now()-interval '2 days' WHERE id=ANY($1)", [digest!.itemIds]);
+  for (let i=3;i<=11;i++) await processGroup("group-a", async () => [request(titles[i], "a"),hold("a")]);
+  await db.query("UPDATE notifications SET created_at=now() WHERE group_id IS NULL");
+  const {bell,dm} = await activeNotices();
+  expect(bell).toHaveLength(2);
+  expect(bell).toEqual(expect.arrayContaining([expect.stringContaining("新增 1 項，目前共 12 項"), expect.stringContaining("整理出 3 項")]));
+  expect(dm).toContain("目前共 12 項");
+  for (const list of (await state()).pickLists) expect((await resolve(list, [])).statusCode).toBe(200);
+  expect(await activeNotices()).toEqual({bell:[], dm:""});
 });
