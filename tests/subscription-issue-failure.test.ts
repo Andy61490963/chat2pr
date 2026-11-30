@@ -15,14 +15,16 @@ import { Line } from "../server/line.js";
 import { subscriptionGateName } from "../server/subscription-gate.js";
 import { runTriageJob } from "../server/jobs.js";
 import { subscriptionLimits } from "../server/subscription-broker.js";
-import { upstreamFailureText, type UpstreamFailure } from "../shared/upstream-failure.js";
+import { classifyFailure } from "../server/failure.js";
+import type { AddressInfo } from "node:net";
+import { taskRetryDelays, upstreamFailureText, type UpstreamFailure } from "../shared/upstream-failure.js";
 import { AppError } from "../server/policy.js";
 import type { SubscriptionIdentity } from "../server/subscription-broker.js";
 
 const fixture = vi.hoisted(() => ({
   runner: undefined as FastifyInstance | undefined,
   broker: undefined as FastifyInstance | undefined,
-  upstream: vi.fn<() => Promise<Response>>(),
+  upstream: vi.fn<typeof fetch>(),
   key: "SyntheticRunner123456789012345678901234",
   credentials: vi.fn<() => Promise<SubscriptionIdentity>>(),
   container: vi.fn(),
@@ -222,6 +224,54 @@ it.each(Object.entries(categories))("上游種類 %s 保留原分類與固定說
   expect(failure).toMatchObject({ code, evidence: { upstreamKind: kind } });
   expect(failure).not.toHaveProperty("evidence.upstreamStatus");
   expect(JSON.stringify(failure)).not.toContain(privateData);
+});
+
+it.each(["code", "review", "triage"])("%s 並行遭拒後原連線中止，開發與審查不記健康失敗、不補測也不重試", async phase => {
+  const broker = fixture.broker!;
+  if (!broker.server.listening)
+    await new Promise<void>(resolve => broker.server.listen(0, "127.0.0.1", resolve));
+  const port = (broker.server.address() as AddressInfo).port;
+  let start!: () => void, abort!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const aborted = new Promise<void>(resolve => { abort = resolve; });
+  fixture.credentials.mockResolvedValue(identity);
+  fixture.upstream.mockImplementation(async (_url, options) => new Promise((_resolve, reject) => {
+    options!.signal!.addEventListener("abort", () => { reject(new Error("虛構中止")); abort(); }, { once: true });
+    start();
+  }));
+  fixture.container.mockImplementation(async (_id, _image, _cmd, _net, input: string) => {
+    const job = JSON.parse(input);
+    const url = `http://127.0.0.1:${port}${new URL(job.proxyUrl).pathname}/responses`;
+    const options = { method: "POST", headers: { authorization: `Bearer ${job.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: job.model, input: [], stream: true, store: false }) };
+    const client = new AbortController();
+    const first = fetch(url, { ...options, signal: client.signal });
+    try {
+      await started;
+      const second = await fetch(url, options);
+      await second.text();
+      expect(second.status).toBe(429);
+    } finally { client.abort(); }
+    await expect(first).rejects.toThrow();
+    await aborted;
+    await new Promise(resolve => setImmediate(resolve));
+    return { exitCode: 1, stderr: "虛構失敗", stdout: "" };
+  });
+  if (phase === "triage") {
+    const request = { image: "test-worker", timeoutMs: 10000, job: { mode: "subscription", kind: "triage", diagnoseTriage: true } };
+    expect((await runner.call<PhaseResult>("ai", request)).upstreamFailure).toEqual({ kind: "concurrent_request" });
+    return;
+  }
+  const health = vi.fn(), probe = vi.fn(), recover = vi.fn();
+  const diagnostics = new RunInferenceDiagnostics();
+  const result = await diagnostics.phase(true, phase, runner.call<PhaseResult>("phase", work(phase)), async () => {}, recover, health);
+  diagnostics.finish(probe);
+  expect(result.upstreamFailure).toEqual({ kind: "phase_cancelled" });
+  expect(health).not.toHaveBeenCalled();
+  expect(probe).not.toHaveBeenCalled();
+  expect(recover).not.toHaveBeenCalled();
+  const failure = classifyFailure(result.stderr, phase, "task", undefined, diagnostics.failure);
+  expect(taskRetryDelays(failure.category, diagnostics.failure)).toEqual([]);
 });
 
 const current = async () => {};

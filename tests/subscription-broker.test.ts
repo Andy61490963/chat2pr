@@ -50,6 +50,7 @@ async function fixture(
   options: ConstructorParameters<typeof SubscriptionBroker>[0] = {
     credentials: async () => identity,
   },
+  phase = "code",
 ) {
   let calls = 0;
   const app = Fastify();
@@ -76,7 +77,7 @@ async function fixture(
   const runId = randomUUID();
   const lease = await broker.issue({
     runId,
-    phase: "code",
+    phase,
     deadline: Date.now() + 10000,
   });
   const send = (
@@ -204,11 +205,11 @@ describe("訂閱主憑證隔離與有限階段能力", () => {
     });
   });
 
-  it("撤銷已拒絕的推論保留具體上游原因", async () => {
-    const f = await fixture({ credentials: async () => identity, upstreamFetch: async () => new Response(null, { status: 502 }) });
+  it.each(["triage", "code", "review"])("%s 撤銷已拒絕的推論只有判讀保留具體上游原因", async phase => {
+    const f = await fixture({ credentials: async () => identity, upstreamFetch: async () => new Response(null, { status: 500 }) }, phase);
     expect((await f.send()).statusCode).toBe(502);
     f.broker.revoke(f.runId);
-    expect(f.lease.failure()).toEqual({ kind: "upstream_http", status: 502 });
+    expect(f.lease.failure()).toEqual(phase === "triage" ? { kind: "upstream_http", status: 500 } : { kind: "phase_cancelled" });
   });
 
   it("第五次連續失敗保留最後原因並撤銷，先前成功會重設連續次數", async () => {
@@ -340,20 +341,17 @@ describe("訂閱主憑證隔離與有限階段能力", () => {
     expect(sample.lease.failure()).toEqual({ kind: "quota_unavailable", status: 401 });
   });
 
-  it("判讀重送在連線取消時保留前一個已確認的上游失敗，不增加重送", async () => {
+  it.each(["code", "review", "triage"])("%s 重送被取消時只有判讀使用上一筆失敗，不增加重送", async phase => {
     let calls = 0;
     const f = await fixture({ credentials: async () => identity, upstreamFetch: async () => {
       if (++calls === 1) return new Response(null, { status: 502 });
       f.broker.revoke(f.runId);
       throw new Error("虛構的取消訊息");
-    } });
-    f.lease.revoke();
-    const lease = await f.broker.issue({ runId: f.runId, phase: "triage", deadline: Date.now() + 10000 });
-    const send = () => f.send({}, `${lease.basePath}/responses`, lease.token);
-    expect((await send()).statusCode).toBe(502);
-    expect((await send()).statusCode).not.toBe(200);
-    expect(lease.failure()).toEqual({ kind: "upstream_http", status: 502 });
-    expect((await send()).statusCode).toBe(403);
+    } }, phase);
+    expect((await f.send()).statusCode).toBe(502);
+    expect((await f.send()).statusCode).toBe(phase === "triage" ? 408 : 502);
+    expect(f.lease.failure()).toEqual(phase === "triage" ? { kind: "upstream_http", status: 502 } : { kind: "phase_cancelled" });
+    expect((await f.send()).statusCode).toBe(403);
     expect(calls).toBe(2);
   });
 
@@ -907,6 +905,25 @@ it.each([
   const response = await f.send();
   expect(response.body).not.toContain(identity.accessToken);
   expect(f.lease.failure()).toEqual({ kind, status: 200 });
+});
+
+it.each(["code", "review", "triage"])("%s 讀取上游拒絕本文時斷線，只有判讀保留上游狀態", async phase => {
+  let reading!: () => void;
+  const started = new Promise<void>(resolve => { reading = resolve; });
+  const f = await fixture({ credentials: async () => identity, upstreamFetch: async () => new Response(
+    new ReadableStream({ pull() { reading(); } }, { highWaterMark: 0 }), { status: 400 }) }, phase);
+  const origin = await f.app.listen({ host: "127.0.0.1", port: 0 });
+  const client = new AbortController();
+  const request = fetch(`${origin}${f.lease.basePath}/responses`, {
+    method: "POST", signal: client.signal, headers: { authorization: `Bearer ${f.lease.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "model-test", input: [], stream: true, store: false }),
+  });
+  try {
+    await started;
+    client.abort();
+    await expect(request).rejects.toThrow();
+    await expect.poll(() => f.lease.failure()).toEqual(phase === "triage" ? { kind: "upstream_http", status: 400 } : { kind: "phase_cancelled" });
+  } finally { client.abort(); f.app.server.closeAllConnections(); }
 });
 
 it("工作用戶端在等待上游時斷線，代理只記錄階段連線已取消", async () => {

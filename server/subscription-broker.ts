@@ -281,6 +281,7 @@ export class SubscriptionBroker {
       controller: AbortController;
       received: number;
       successful: boolean;
+      previousFailure?: UpstreamFailure;
       cleanup: () => void;
     }
   >();
@@ -390,7 +391,10 @@ export class SubscriptionBroker {
         onRetry: input.onRetry,
         recordFailure(value) {
           // 並行請求被拒時，進行中的原請求仍可能回報真正的失敗原因。
-          if (!this.failure || this.failure.kind === "phase_cancelled" || (this.failure.kind === "concurrent_request" && value.kind !== "phase_cancelled")) this.failure = value;
+          if (this.phase === "triage") {
+            if (!this.failure || this.failure.kind === "phase_cancelled" ||
+                (this.failure.kind === "concurrent_request" && value.kind !== "phase_cancelled")) this.failure = value;
+          } else if (!this.failure || this.failure.kind === "concurrent_request") this.failure = value;
         },
       };
       this.capabilities.set(key, cap);
@@ -430,7 +434,7 @@ export class SubscriptionBroker {
     const cap = this.capabilities.get(key);
     if (!cap) return;
     clearTimeout(cap.timer);
-    if (reason?.kind === "phase_cancelled") cap.recordFailure(reason);
+    if (cap.phase === "triage" && reason?.kind === "phase_cancelled") cap.recordFailure(reason);
     else if (reason) cap.failure = reason;
     else if (cap.controller) cap.recordFailure({ kind: "phase_cancelled" });
     cap.controller?.abort();
@@ -559,6 +563,7 @@ export class SubscriptionBroker {
             controller,
             received: 0,
             successful: false,
+            previousFailure: cap.failure,
             cleanup: () => {
               if (!this.incoming.delete(req)) return;
               controller.signal.removeEventListener("abort", closeBody);
@@ -579,7 +584,7 @@ export class SubscriptionBroker {
               this.revokeRun(run);
             },
           };
-          cap.previousFailure = cap.failure;
+          if (cap.phase === "triage") cap.previousFailure = cap.failure;
           cap.failure = undefined;
           cap.inferenceCompleted = false;
           this.incoming.set(req, incoming);
@@ -716,10 +721,10 @@ export class SubscriptionBroker {
           for (let attempt = 0; attempt < 2; attempt++) {
             if (controller.signal.aborted || cap.deadline <= this.now())
               throw phaseError();
-            if (attempt === 0 && cap.previousFailure)
+            if (attempt === 0 && state.previousFailure)
               cap.onRetry?.({
                 kind: "upstream_retry",
-                detail: `上游暫時失敗，已讓 Codex 重試（第 ${cap.consecutiveFailures} 次）：${upstreamFailureDetail(cap.previousFailure)}`,
+                detail: `上游暫時失敗，已讓 Codex 重試（第 ${cap.consecutiveFailures} 次）：${upstreamFailureDetail(state.previousFailure)}`,
               });
             upstreamStatus = undefined;
             fallbackKind = "connection";
@@ -739,7 +744,7 @@ export class SubscriptionBroker {
                 body: serialized,
               },
             ).catch((error: unknown) => {
-              if (controller.signal.aborted) throw phaseError();
+              if (cap.phase === "triage" && controller.signal.aborted) throw phaseError();
               if (!this.options.upstreamFetch && error instanceof SubscriptionTransportError) {
                 upstreamStatus = error.upstreamStatus;
                 throw safeError(error.statusCode, error.message, error.kind);
@@ -926,7 +931,7 @@ export class SubscriptionBroker {
           if (publicError.kind === "stream_interrupted" && containsCredential(events, secrets, tail))
             publicError = protectedDataError();
           const failure = parseUpstreamFailure({ kind: publicError.kind, status: upstreamStatus });
-          if (controller.signal.aborted && error instanceof BrokerError && failure && failure.kind !== "phase_cancelled") cap.recordFailure(failure);
+          if (cap.phase === "triage" && controller.signal.aborted && error instanceof BrokerError && failure && failure.kind !== "phase_cancelled") cap.recordFailure(failure);
           else if (controller.signal.aborted || cap.deadline <= this.now())
             cap.recordFailure({ kind: cap.deadline <= this.now() ? "phase_deadline" : "phase_cancelled" });
           else if (failure) cap.recordFailure(failure);
