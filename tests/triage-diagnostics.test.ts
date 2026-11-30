@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import sharp from "sharp";
+import { createHmac } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { db, fixture, reset, session, testUrl } from "./helpers.js";
 import { buildApp } from "../server/app.js";
@@ -15,7 +16,7 @@ import { systemHealth } from "../server/inference-health.js";
 
 vi.mock("../server/config.js", async (original) => ({
   ...(await original<typeof import("../server/config.js")>()),
-  secrets: () => ({ lineToken: "ExampleToken310", openaiKey: "ExampleToken310" }),
+  secrets: () => ({ lineSecret: "ExampleSecret310", lineToken: "ExampleToken310", openaiKey: "ExampleToken310" }),
 }));
 
 const line = new Line(db);
@@ -46,8 +47,15 @@ afterAll(() => db.close());
 
 const service = (classifier: Classifier) => new Triage(db, classifier, github, line, new Budget(db));
 async function ingest(messages: { id: string; type: string; text?: string; fileName?: string; fileSize?: number }[], id = group) {
-  await line.ingest({ events: messages.map(message => ({ type: "message", webhookEventId: message.id,
-    source: { type: "group", groupId: id }, message })) });
+  const payload = JSON.stringify({ events: messages.map(message => ({
+    type: "message", webhookEventId: message.id, source: { type: "group", groupId: id }, message,
+  })) });
+  const response = await app.inject({
+    method: "POST", url: "/webhooks/line", payload,
+    headers: { "content-type": "application/json",
+      "x-line-signature": createHmac("sha256", "ExampleSecret310").update(payload).digest("base64") },
+  });
+  expect(response.statusCode).toBe(200);
 }
 async function state() {
   const result = await app.inject({ url: "/api/state", headers });
