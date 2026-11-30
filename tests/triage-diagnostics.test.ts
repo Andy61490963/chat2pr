@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import sharp from "sharp";
+import type { PoolClient } from "pg";
 import { createHmac } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { db, fixture, reset, session, testUrl } from "./helpers.js";
@@ -76,6 +77,23 @@ const ignore = (sourceIds: string[]) => ({
   routing: { status: "uncertain" as const, basis: "none" as const, reason: "沒有指定專案", evidence: [] },
   imageSourceIds: [], imageReferenceResolution: "none" as const,
 });
+it("群組解鎖失敗會丟棄持鎖連線並保留判讀原錯誤", async () => {
+  await ingest([{ type: "text", id: "txt", text: privateText }]);
+  let lock!: PoolClient;
+  db.pool.once("acquire", client => { lock = client; });
+  const removed = vi.fn();
+  db.pool.on("remove", removed);
+  const failure = new Error(exception);
+  try {
+    await expect(service({ classify: async () => {
+      vi.spyOn(lock, "query").mockRejectedValueOnce(new Error("解除群組鎖失敗"));
+      throw failure;
+    } }).process(group)).rejects.toBe(failure);
+    await expect.poll(() => removed.mock.calls.some(([client]) => client === lock)).toBe(true);
+    expect(await db.one("SELECT triage_failures FROM groups WHERE id=$1", [group])).toEqual({ triage_failures: 1 });
+  } finally { db.pool.off("remove", removed); }
+});
+
 const complete: Classifier = { classify: async ({ messages }) => [ignore(messages.map(m => m.id))] };
 
 async function mixedBatch() {

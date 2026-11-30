@@ -100,12 +100,12 @@ export class ContainerDeadline {
     }
   }
 }
-/** 執行器接受的最低工作映像版本；與 worker/Dockerfile 的 io.agentflow.worker-rev 同步。 */
 export class WorkerImageError extends AppError {
   constructor(readonly imageFailure: "worker_image_missing" | "worker_image_invalid", status: number, message: string) {
     super(status, message);
   }
 }
+/** 執行器接受的最低工作映像版本；與 worker/Dockerfile 的 io.agentflow.worker-rev 同步。 */
 export const WORKER_REV = "2026-11-30.1";
 /** 完全存取時唯一允許傳進工作容器的環境變數：專案登記的資料庫連線與 SSH 主機。 */
 export const FULL_ACCESS_ENV = /^AGENTFLOW_(DB_[A-Z]+|SSH_HOSTS)=/;

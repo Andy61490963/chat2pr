@@ -205,6 +205,31 @@ describe("訂閱主憑證隔離與有限階段能力", () => {
     });
   });
 
+  it("判讀撤銷進行中的請求後，已收到的上游拒絕優先於取消", async () => {
+    let reading!: () => void;
+    const started = new Promise<void>(resolve => { reading = resolve; });
+    const f = await fixture({ credentials: async () => identity, upstreamFetch: async () => new Response(
+      new ReadableStream({ pull() { reading(); } }, { highWaterMark: 0 }), { status: 400 }) }, "triage");
+    const pending = f.send().then(response => response.statusCode);
+    await started;
+    f.broker.revoke(f.runId);
+    expect(f.lease.failure()).toEqual({ kind: "phase_cancelled" });
+    expect(await pending).toBe(502);
+    expect(f.lease.failure()).toEqual({ kind: "upstream_http", status: 400 });
+  });
+
+  it("判讀重送成功後撤銷，先前的失敗原因已清除", async () => {
+    let attempts = 0;
+    const f = await fixture({ credentials: async () => identity, upstreamFetch: async () =>
+      ++attempts === 1 ? new Response(null, { status: 500 }) : sse([event()]) }, "triage");
+    expect((await f.send()).statusCode).toBe(502);
+    expect(f.lease.failure()).toEqual({ kind: "upstream_http", status: 500 });
+    expect((await f.send()).statusCode).toBe(200);
+    expect(f.lease.failure()).toBeUndefined();
+    f.broker.revoke(f.runId);
+    expect(f.lease.failure()).toEqual({ kind: "phase_cancelled" });
+  });
+
   it.each(["triage", "code", "review"])("%s 撤銷已拒絕的推論只有判讀保留具體上游原因", async phase => {
     const f = await fixture({ credentials: async () => identity, upstreamFetch: async () => new Response(null, { status: 500 }) }, phase);
     expect((await f.send()).statusCode).toBe(502);
@@ -596,14 +621,14 @@ describe("訂閱主憑證隔離與有限階段能力", () => {
     expect(f.broker.usage(f.runId)?.revoked).toBe(true);
     expect(f.calls()).toBe(0);
   });
-  it.each([true, false])("並行請求被拒後，以原請求的結果更新診斷（成功：%s）", async (success) => {
+  it.each([["code", true], ["code", false], ["triage", true], ["triage", false]] as const)("%s 並行請求被拒後，以原請求的結果更新診斷（成功：%s）", async (phase, success) => {
     let started!: () => void;
     const ready = new Promise<void>((resolve) => { started = resolve; });
     let finish!: (r: Response) => void;
     const f = await fixture({
       credentials: async () => identity,
       upstreamFetch: () => new Promise((resolve) => { finish = resolve; started(); }),
-    });
+    }, phase);
     const pending = f.send().then((r) => r);
     await ready;
     try {

@@ -119,6 +119,9 @@ const cases: Case[] = [
   { name: "上游先回五百而容器隨後記憶體不足", code: "worker_oom", kind: "upstream_http", status: 500,
     exitCode: 137, oomKilled: true, reply: () => new Response(null, { status: 500 }) },
   { name: "容器記憶體不足", code: "worker_oom", exitCode: 137, oomKilled: true },
+  { name: "結束碼 124 缺少逾時輸出", code: "worker_exit", exitCode: 124, output: "" },
+  { name: "結束碼 124 的逾時輸出含其他欄位", code: "worker_exit", exitCode: 124, output: JSON.stringify({ timedOut: true, other: privateData }) },
+  { name: "逾時輸出搭配一般結束碼", code: "worker_exit", exitCode: 1, output: JSON.stringify({ timedOut: true }) },
   { name: "只有結束碼", code: "worker_exit", exitCode: 1 },
   ...[400, 404, 409, 429, 500].map(runnerStatus => ({
     name: ({ 400: "映像過舊", 404: "映像不存在", 409: "引擎衝突", 429: "引擎限流", 500: "引擎離線" } as Record<number,string>)[runnerStatus],
@@ -163,6 +166,7 @@ it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理�
       if (c.containerError) throw Object.assign(new Error(privateData), { statusCode: c.runnerStatus === 500 ? undefined : c.runnerStatus, code: c.connectionCode });
       const job = JSON.parse(input);
       expect(job.timeoutMs).toBe(290000);
+      expect(job.diagnoseTriage).toBe(true);
       if (c.reply || c.limit) await fixture.broker!.inject({ method: "POST", url: new URL(job.proxyUrl).pathname + "/responses",
         headers: { authorization: `Bearer ${job.token}` }, payload: { model: job.model, input: [], stream: true, store: false } });
       return { exitCode: c.exitCode, stdout: c.output ?? privateData, stderr: privateData,
@@ -209,6 +213,18 @@ it.each([
   fixture.container.mockRejectedValue(Object.assign(new Error("虛構衝突"), { statusCode: 409 }));
   await expect(runner.call("ai", { image: "test-worker", timeoutMs: 10000, job }))
     .rejects.toMatchObject({ statusCode: 409, runnerFailure: undefined });
+});
+
+it.each([["ECONNRESET", "ECONNRESET"], [privateData, undefined]])("應用程式只接收白名單內的執行器連線代碼（%s）", async (input, expected) => {
+  const appRunner = new HttpRunner(() => fixture.key, async () => ({
+    status: 500, body: JSON.stringify({ runnerFailure: "container", connectionCode: input }),
+  }));
+  const error = await appRunner.call("ai", {}).catch(e => e);
+  expect(error).toHaveProperty("connectionCode", expected);
+  const diagnostic = modelFailure(error);
+  expect(diagnostic).toMatchObject({ code: "service_unavailable", evidence: { runnerStatus: 500 } });
+  if (expected) expect(diagnostic).toHaveProperty("evidence.connectionCode", expected);
+  else expect(diagnostic).not.toHaveProperty("evidence.connectionCode");
 });
 
 it.each([409, 429])("判讀簽發階段的 %i 保留原本控制流程", async status => {
