@@ -38,6 +38,7 @@ interface Run {
   capabilities: Set<string>;
 }
 interface Capability {
+  previousFailure?: UpstreamFailure;
   failure?: UpstreamFailure;
   inferenceCompleted: boolean;
   consecutiveFailures: number;
@@ -280,7 +281,6 @@ export class SubscriptionBroker {
       controller: AbortController;
       received: number;
       successful: boolean;
-      previousFailure?: UpstreamFailure;
       cleanup: () => void;
     }
   >();
@@ -398,7 +398,12 @@ export class SubscriptionBroker {
         token,
         model,
         basePath: `/v1/${input.runId}/${phaseId}`,
-        failure: (): UpstreamFailure | undefined => cap.failure && { ...cap.failure },
+        failure: (): UpstreamFailure | undefined => {
+          // 取消的判讀保留最近一次上游拒絕；重試與撤銷仍只依目前請求的狀態。
+          const reason = cap.phase === "triage" && cap.failure?.kind === "phase_cancelled"
+            ? cap.previousFailure ?? cap.failure : cap.failure;
+          return reason && { ...reason };
+        },
         inferenceCompleted: () => cap.inferenceCompleted && !cap.failure,
         revoke: () => this.revokePhase(key),
       };
@@ -554,7 +559,6 @@ export class SubscriptionBroker {
             controller,
             received: 0,
             successful: false,
-            previousFailure: cap.failure,
             cleanup: () => {
               if (!this.incoming.delete(req)) return;
               controller.signal.removeEventListener("abort", closeBody);
@@ -564,6 +568,7 @@ export class SubscriptionBroker {
               controller.abort();
               if (incoming.successful) {
                 cap.failure = undefined;
+                cap.previousFailure = undefined;
                 cap.consecutiveFailures = 0;
                 return;
               }
@@ -574,6 +579,7 @@ export class SubscriptionBroker {
               this.revokeRun(run);
             },
           };
+          cap.previousFailure = cap.failure;
           cap.failure = undefined;
           cap.inferenceCompleted = false;
           this.incoming.set(req, incoming);
@@ -710,10 +716,10 @@ export class SubscriptionBroker {
           for (let attempt = 0; attempt < 2; attempt++) {
             if (controller.signal.aborted || cap.deadline <= this.now())
               throw phaseError();
-            if (attempt === 0 && state.previousFailure)
+            if (attempt === 0 && cap.previousFailure)
               cap.onRetry?.({
                 kind: "upstream_retry",
-                detail: `上游暫時失敗，已讓 Codex 重試（第 ${cap.consecutiveFailures} 次）：${upstreamFailureDetail(state.previousFailure)}`,
+                detail: `上游暫時失敗，已讓 Codex 重試（第 ${cap.consecutiveFailures} 次）：${upstreamFailureDetail(cap.previousFailure)}`,
               });
             upstreamStatus = undefined;
             fallbackKind = "connection";

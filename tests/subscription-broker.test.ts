@@ -340,6 +340,23 @@ describe("訂閱主憑證隔離與有限階段能力", () => {
     expect(sample.lease.failure()).toEqual({ kind: "quota_unavailable", status: 401 });
   });
 
+  it("判讀重送在連線取消時保留前一個已確認的上游失敗，不增加重送", async () => {
+    let calls = 0;
+    const f = await fixture({ credentials: async () => identity, upstreamFetch: async () => {
+      if (++calls === 1) return new Response(null, { status: 502 });
+      f.broker.revoke(f.runId);
+      throw new Error("虛構的取消訊息");
+    } });
+    f.lease.revoke();
+    const lease = await f.broker.issue({ runId: f.runId, phase: "triage", deadline: Date.now() + 10000 });
+    const send = () => f.send({}, `${lease.basePath}/responses`, lease.token);
+    expect((await send()).statusCode).toBe(502);
+    expect((await send()).statusCode).not.toBe(200);
+    expect(lease.failure()).toEqual({ kind: "upstream_http", status: 502 });
+    expect((await send()).statusCode).toBe(403);
+    expect(calls).toBe(2);
+  });
+
   it("撤銷正在推論的授權時記為階段取消，不猜測上游狀態", async () => {
     const sample = await fixture({
       credentials: async () => identity,
