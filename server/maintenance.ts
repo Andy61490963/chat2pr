@@ -19,6 +19,7 @@ export const backupTables = [
   "groups",
   "group_projects",
   "pick_lists",
+  "spec_plans",
   "group_memories",
   "project_knowledge",
   "tasks",
@@ -109,6 +110,14 @@ export async function backup(db: Database) {
     await c.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
     const data: Record<string, unknown> = {};
     for (const table of backupTables) {
+      // 原文不在備份內，還原的草稿必須重新確認來源。保留識別供查詢工作與稽核關聯。
+      if (table === "spec_plans") {
+        data[table] = (await c.query(`SELECT id,group_id,project_id,branch,base_sha,config_version,binding_version,version+1 AS version,
+          selection,snapshot,created_at,CASE WHEN status='discarded' THEN status ELSE 'stale' END AS status,
+          '由備份還原，請重新提供規格並規劃。' AS detail,'[]'::jsonb AS draft_steps,'{}'::jsonb AS exclusions,'{}'::jsonb AS prior_risks
+          FROM spec_plans`)).rows;
+        continue;
+      }
       data[table] = (await c.query(`SELECT * FROM ${table}`)).rows;
       // 退避只屬於目前執行中的判讀；還原備份不應帶回舊的重試期限，備份格式維持相容。
       if (table === "groups")
@@ -128,7 +137,7 @@ export async function backup(db: Database) {
       iv,
     );
   const encrypted = Buffer.concat([
-    cipher.update(JSON.stringify({ version: 5, tables: snapshot }), "utf8"),
+    cipher.update(JSON.stringify({ version: 6, tables: snapshot }), "utf8"),
     cipher.final(),
   ]);
   const name = `agentflow-${new Date().toISOString().slice(0, 10)}.afbackup`;

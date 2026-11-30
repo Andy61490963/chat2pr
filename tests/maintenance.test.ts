@@ -89,10 +89,15 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
       image: null,
       user_id: null,
     });
+    const plan = await db.one<{ id: string }>(
+      `INSERT INTO spec_plans(group_id,project_id,branch,base_sha,config_version,binding_version,selection,snapshot,status,draft_steps,exclusions,prior_risks)
+       VALUES('group-a',$1,'main','abcdef',1,1,'{"kind":"tasks","tasks":[]}','{}','ready','[{"title":"不保留的草稿引文"}]','{"例":"人工引文"}','{"例":["風險引文"]}') RETURNING id`, [project]);
     const file = join(dir, "backups", await backup(db));
     expect((await readFile(file)).toString()).not.toContain("保留的驗收摘要");
     const decoded = await decodeBackup(file);
-    expect(decoded.version).toBe(5);
+    expect(decoded.version).toBe(6);
+    expect(decoded.tables.spec_plans).toEqual([expect.objectContaining({ id: plan.id, status: "stale", draft_steps: [], exclusions: {}, prior_risks: {} })]);
+    expect(JSON.stringify(decoded.tables)).not.toContain("引文");
     // 第 5 版納入待挑選清單。
     expect(decoded.tables.pick_lists).toEqual([]);
     expect(decoded.tables.tasks[0].question).toEqual(question);
@@ -127,6 +132,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
     };
     await emptyDestination();
     await restore(file);
+    expect(await db.one("SELECT status FROM spec_plans WHERE id=$1", [plan.id])).toEqual({status: "stale"});
     expect(await db.one("SELECT question,assumptions FROM tasks")).toEqual({
       question,
       assumptions: ["保留原有欄位順序"],
