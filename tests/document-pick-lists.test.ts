@@ -745,8 +745,16 @@ it.each(["直接文件", "向量文字"])(
       documents:
         mechanism === "vector" ? [] : [{ ...attachment, name: "新版範例.txt" }],
     });
+    if (mechanism === "direct") {
+      const waiting = await detail();
+      const hint = "系統正在讀取文件，請稍後重新開啟任務，再確認來源。";
+      expect(waiting.sources[0].reviewHint).toBe(hint);
+      expect((await amend(waiting.task.version)).json().error).toBe(hint);
+      await expect(validateTaskSources(db,task.id,waiting.task.version)).rejects.toThrow(hint);
+    }
     await processGroup(discordGroup, classify);
     const after = await detail();
+    expect(after.sources[0].reviewHint).toBeNull();
     expect(after.task.version).toBeGreaterThan(before.task.version);
     await expect(
       validateTaskSources(db, task.id, after.task.version),
@@ -896,7 +904,7 @@ it.each(["仍開啟", "已結束"])(
   },
 );
 
-it.each(["撤回", "到期", "沒有正文", "讀取失敗"])(
+it.each(["撤回", "到期", "等待下載", "空白正文", "讀取失敗"])(
   "來源%s時即使送出先前畫面的確認也不能升版",
   async (kind) => {
     const list = await documentList();
@@ -911,7 +919,8 @@ it.each(["撤回", "到期", "沒有正文", "讀取失敗"])(
     const invalid = {
       撤回: "revoked=true",
       到期: "received_at=message_retention_cutoff()",
-      沒有正文: "text=null",
+      等待下載: "text=null",
+      空白正文: "text='  '",
       讀取失敗: "document_error='無法讀取'",
     };
     await db.query(
@@ -930,9 +939,11 @@ it.each(["撤回", "到期", "沒有正文", "讀取失敗"])(
       },
     });
     expect(res.statusCode).toBe(409);
-    expect(res.body).toContain("結束這題，從新版文件重新提出");
+    const hint = kind === "等待下載" ? "系統正在讀取文件，請稍後重新開啟任務，再確認來源。" : "結束這題，從新版文件重新提出";
+    expect(res.body).toContain(hint);
     const updatedDetail = (await app.inject({url: `/api/tasks/${task.id}`, headers})).json();
-    expect(updatedDetail.sources[0].reviewHint).toContain("結束這題，從新版文件重新提出");
+    expect(updatedDetail.sources[0].reviewHint).toContain(hint);
+    await expect(validateTaskSources(db, task.id, task.version)).rejects.toThrow(hint);
     if (kind === "撤回" || kind === "到期") {
       expect(res.body).toContain("來源訊息已"+kind);
       await expect(validateTaskSources(db,task.id,task.version)).rejects.toThrow("來源訊息已"+kind);
