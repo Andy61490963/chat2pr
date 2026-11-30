@@ -187,6 +187,12 @@ export class ObservationBuffer {
   }
 }
 
+export class RunnerConnectionError extends Error {
+  constructor(readonly code: string, operation: string) {
+    super(`${operation}連線失敗（${code}）；請檢查執行器、網路及逾時紀錄`);
+  }
+}
+
 export function connectionFailure(e: unknown, operation: string): Error {
   const error = e as { cause?: { code?: unknown }; name?: unknown };
   const code =
@@ -196,7 +202,5 @@ export function connectionFailure(e: unknown, operation: string): Error {
       : error?.name === "TimeoutError"
         ? "TIMEOUT"
         : "FETCH_FAILED";
-  return new Error(
-    `${operation}連線失敗（${code}）；請檢查執行器、網路及逾時紀錄`,
-  );
+  return new RunnerConnectionError(code, operation);
 }

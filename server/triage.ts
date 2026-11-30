@@ -198,7 +198,7 @@ async function prepareModelImage(message: Message) {
     return await modelImageContent(message.image!, message.image_mime!);
   } catch (error) {
     if (error instanceof AppError && [413, 422].includes(error.statusCode))
-      throw new TriageFailure(error.statusCode === 413 ? "image_size" : "image_format", error.statusCode);
+      throw new TriageFailure(error.statusCode === 413 ? "image_file_size" : "image_format", error.statusCode);
     throw error;
   }
 }
@@ -359,6 +359,10 @@ export class OpenAIClassifier implements Classifier {
             schema: z.toJSONSchema(classifierSchema(input.messages)),
           },
         },
+      }).catch(error => {
+        if (error instanceof OpenAI.APIError && error.status && [400, 401, 403, 404, 429].includes(error.status))
+          attempted = false;
+        throw modelFailure(error);
       });
       if (response.usage) {
         await this.budget.charge(
@@ -371,14 +375,6 @@ export class OpenAIClassifier implements Classifier {
         settled = true;
       }
       return readClassification(response.output_text, input.messages);
-    } catch (e) {
-      if (
-        e instanceof OpenAI.APIError &&
-        e.status &&
-        [400, 401, 403, 404, 429].includes(e.status)
-      )
-        attempted = false;
-      throw modelFailure(e);
     } finally {
       if (attempted && !settled)
         await this.budget.charge(reservation, input.model, inputUpper, 0, 6000);

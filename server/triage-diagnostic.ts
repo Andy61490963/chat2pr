@@ -2,6 +2,7 @@ import OpenAI from "openai";
 import type { SourceCounts, TriageCode, TriageDiagnostic, TriageStage } from "../shared/triage-diagnostic.js";
 import { triageNextStep, triageReasons } from "../shared/triage-diagnostic.js";
 import { parseUpstreamFailure, upstreamFailureCategory } from "../shared/upstream-failure.js";
+import { RunnerConnectionError } from "./observation.js";
 import { AppError } from "./policy.js";
 import { pendingTriageCount } from "./triage-window.js";
 import type { Database } from "./db.js";
@@ -9,7 +10,7 @@ import type { Line } from "./line.js";
 
 const stages = {
   missing_sources: "validate", image_observations: "validate", invalid_output: "validate", invalid_reference: "validate",
-  timeout: "model", service_unavailable: "model", image_count: "model", image_size: "images", image_format: "images",
+  timeout: "model", service_unavailable: "model", image_count: "model", image_size: "model", image_file_size: "images", image_format: "images",
   model_config: "model", input_budget: "budget",
 } as const satisfies Record<Exclude<TriageCode, "unknown">, TriageStage>;
 
@@ -38,6 +39,11 @@ export function modelFailure(error: unknown): unknown {
     if (upstreamFailureCategory(upstream) === "transient") return new TriageFailure("service_unavailable", 503);
     if (["auth", "model_unavailable", "model_denied"].includes(upstream.kind)) return new TriageFailure("model_config", 403);
     return error;
+  }
+  if (error instanceof RunnerConnectionError) {
+    if (["TIMEOUT", "ETIMEDOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(error.code)) return new TriageFailure("timeout", 408);
+    if (["ECONNRESET", "ECONNREFUSED", "EPIPE", "EAI_AGAIN", "ENOTFOUND"].includes(error.code))
+      return new TriageFailure("service_unavailable", 503);
   }
   if (error instanceof OpenAI.APIError) {
     if (error.code === "image_too_large") return new TriageFailure("image_size", status);
