@@ -147,6 +147,10 @@ export const discordGroupReplyLabels = {
     results: "補問與結果會回到頻道",
   },
 } as const;
+export const planStatusLabels: Record<import("./spec-plan.js").PlanStatus, string> = {
+  planning: "規劃中", ready: "可檢查", incomplete: "不完整", stale: "已過期", failed: "規劃失敗", discarded: "已捨棄",
+};
+
 export const statusLabels: Record<TaskStatus, string> = {
   awaiting_approval: "待審核",
   queued: "待執行",

@@ -31,7 +31,8 @@ export interface DraftStep {
   risks: string[];
 }
 
-export type PlanStatus = "planning" | "ready" | "incomplete" | "stale" | "failed" | "discarded";
+export type PlanStatus =
+  "planning" | "ready" | "incomplete" | "stale" | "failed" | "discarded";
 
 export interface SpecPlan {
   id: string;

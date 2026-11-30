@@ -5,17 +5,22 @@ import { AppError, classifyRisk, redact } from "./policy.js";
 const prose = z.string().trim().min(1).max(2000).transform(redact);
 const proposal = z.strictObject({
   key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-  title: prose, summary: prose, reason: prose,
+  title: prose,
+  summary: prose,
+  reason: prose,
   batch: z.number().int().min(1).max(20),
   itemIds: z.array(z.string()).min(1),
-  covers: z.array(z.string()), risks: z.array(prose),
+  covers: z.array(z.string()),
+  risks: z.array(prose),
 });
 const result = z.strictObject({ steps: z.array(proposal).min(1).max(20) });
 const unique = (values: string[]) => [...new Set(values)].sort();
-const invalid = (why: string) => new AppError(422, "規劃結果" + why + "，請重新規劃。");
+const invalid = (why: string) =>
+  new AppError(422, "規劃結果" + why + "，請重新規劃。");
 
 export function checkBatches(steps: Pick<DraftStep, "batch">[]) {
-  let last = 0, count = 0;
+  let last = 0,
+    count = 0;
   for (const { batch } of steps) {
     if (batch !== last) {
       if (batch !== last + 1 || (last > 0 && count < 2))
@@ -27,38 +32,69 @@ export function checkBatches(steps: Pick<DraftStep, "batch">[]) {
   }
 }
 
-export function readDraft(raw: unknown, items: PlanItem[], prior: Record<string, string[]> = {}): DraftStep[] {
-  if (typeof raw !== "string" || Buffer.byteLength(raw) > 64 * 1024) throw invalid("超過大小上限或缺少正文");
+export function readDraft(
+  raw: unknown,
+  items: PlanItem[],
+  prior: Record<string, string[]> = {},
+): DraftStep[] {
+  if (typeof raw !== "string" || Buffer.byteLength(raw) > 64 * 1024)
+    throw invalid("超過大小上限或缺少正文");
   let parsed: unknown;
-  try { parsed = JSON.parse(raw); } catch { throw invalid("格式不完整"); }
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw invalid("格式不完整");
+  }
   const checked = result.safeParse(parsed);
   if (!checked.success) throw invalid("格式不符，請確認最多二十步且欄位完整");
   const { steps } = checked.data;
-  if (new Set(steps.map(s => s.key)).size !== steps.length) throw invalid("有重複的步驟識別");
+  if (new Set(steps.map((s) => s.key)).size !== steps.length)
+    throw invalid("有重複的步驟識別");
   checkBatches(steps);
-  const byId = new Map(items.map(i => [i.id, i]));
-  return steps.map(step => {
-    const selected = unique(step.itemIds).map(id => {
+  const byId = new Map(items.map((i) => [i.id, i]));
+  return steps.map((step) => {
+    const selected = unique(step.itemIds).map((id) => {
       const item = byId.get(id);
       if (!item) throw invalid("引用了不存在的來源項目");
       return item;
     });
-    const allowed = new Set(selected.flatMap(i => i.acceptance.map(a => a.id)));
-    if (step.covers.some(id => !allowed.has(id))) throw invalid("引用了其他項目的驗收條件");
-    const risk = classifyRisk([step.title, step.summary, step.reason].join("\n"), []);
-    return { ...step, itemIds: selected.map(i => i.id), covers: unique(step.covers),
-      sourceIds: unique(selected.flatMap(i => i.sourceIds)),
-      risks: unique([...step.risks, ...(risk ? [risk] : []), ...selected.flatMap(i => [...i.risks, ...(prior[i.id] ?? [])])]),
+    const allowed = new Set(
+      selected.flatMap((i) => i.acceptance.map((a) => a.id)),
+    );
+    if (step.covers.some((id) => !allowed.has(id)))
+      throw invalid("引用了其他項目的驗收條件");
+    const risk = classifyRisk(
+      [step.title, step.summary, step.reason].join("\n"),
+      [],
+    );
+    return {
+      ...step,
+      itemIds: selected.map((i) => i.id),
+      covers: unique(step.covers),
+      sourceIds: unique(selected.flatMap((i) => i.sourceIds)),
+      risks: unique([
+        ...step.risks,
+        ...(risk ? [risk] : []),
+        ...selected.flatMap((i) => [...i.risks, ...(prior[i.id] ?? [])]),
+      ]),
     };
   });
 }
 
-export function coverage(items: PlanItem[], steps: DraftStep[], exclusions: Record<string, string>) {
-  const assigned = new Set(steps.flatMap(s => s.itemIds));
-  const covered = new Set(steps.flatMap(s => s.covers));
-  return items.flatMap(i => [
-    ...(!assigned.has(i.id) && !exclusions[i.id] ? ["未安排項目：" + i.title] : []),
-    ...i.acceptance.filter(a => !covered.has(a.id)).map(a => "未對應驗收：" + a.text),
+export function coverage(
+  items: PlanItem[],
+  steps: DraftStep[],
+  exclusions: Record<string, string>,
+) {
+  const assigned = new Set(steps.flatMap((s) => s.itemIds));
+  const covered = new Set(steps.flatMap((s) => s.covers));
+  return items.flatMap((i) => [
+    ...(!assigned.has(i.id) && !exclusions[i.id]
+      ? ["未安排項目：" + i.title]
+      : []),
+    ...i.acceptance
+      .filter((a) => !covered.has(a.id))
+      .map((a) => "未對應驗收：" + a.text),
     ...i.missing,
   ]);
 }

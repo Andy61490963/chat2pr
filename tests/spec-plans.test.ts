@@ -6,7 +6,12 @@ import { Execution, type Runner } from "../server/execution.js";
 import { Line } from "../server/line.js";
 import { Budget } from "../server/budget.js";
 import { db, fixture, reset, session } from "./helpers.js";
-import type { PlanItem, PlanSelection, PlanTarget, SpecPlan } from "../shared/spec-plan.js";
+import type {
+  PlanItem,
+  PlanSelection,
+  PlanTarget,
+  SpecPlan,
+} from "../shared/spec-plan.js";
 import { specifications } from "./fixtures/spec-plans.js";
 
 let app: Awaited<ReturnType<typeof buildApp>>;
@@ -17,191 +22,398 @@ const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 beforeEach(async () => {
   await reset();
   const projectId = await fixture();
-  const versions = await db.one<{bindingVersion: number;configVersion: number}>(`SELECT g.binding_version AS "bindingVersion",p.config_version AS "configVersion" FROM groups g, projects p WHERE g.id='group-a' AND p.id=$1`, [projectId]);
+  const versions = await db.one<{
+    bindingVersion: number;
+    configVersion: number;
+  }>(
+    `SELECT g.binding_version AS "bindingVersion",p.config_version AS "configVersion" FROM groups g, projects p WHERE g.id='group-a' AND p.id=$1`,
+    [projectId],
+  );
   target = { ...versions, projectId, branch: "main" };
   head = "a".repeat(40);
   vi.spyOn(GitHub.prototype, "base").mockImplementation(async () => head);
   app = await buildApp(db);
   headers = await session();
 });
-afterEach(async () => { await app.close(); vi.restoreAllMocks(); });
+afterEach(async () => {
+  await app.close();
+  vi.restoreAllMocks();
+});
 afterAll(() => db.close());
 
 async function seed(count = 14) {
-  const body = "唯有文件提供的藍格識別。資料遷移應先備份。" + specifications[2].instruction;
+  const body =
+    "唯有文件提供的藍格識別。資料遷移應先備份。" +
+    specifications[2].instruction;
   const second = "第二附件專有的橙色欄位";
-  await db.query(`INSERT INTO messages(id,group_id,type,text,document_name) VALUES
+  await db.query(
+    `INSERT INTO messages(id,group_id,type,text,document_name) VALUES
     ('spec','group-a','document',$1,'示範規格.txt'),('extra','group-a','document',$2,'附錄.txt'),
-    ('note','group-a','text','補充月底結算',NULL)`, [body, second]);
-  const items = Array.from({length: count}, (_,n) => ({
-    id: randomUUID(), title: "示範項目" + n, summary: "處理欄位" + n, acceptance: ["驗證欄位" + n],
-    missing: n === 2 ? ["需要日期格式"] : [], risk_reasons: n === 1 ? ["另須確認舊單"] : [],
-    source_ids: n === 1 ? ["spec","extra","note"] : ["spec"],
-    project_id: target.projectId, target_branch: "main", project_routing: { bindingVersion: target.bindingVersion },
-    configVersion: target.configVersion, discord_thread_id: null, branch_selection: null, images: [],
-    suggestions: [], assumptions: [], question: null, routingEvidence: [],
-    evidence: [{ mechanism:"direct",source_kind:"message",source_id:"spec",source_hash:sha(body) },
-      ...(n === 1 ? [{ mechanism:"direct",source_kind:"message",source_id:"extra",source_hash:sha(second) }] : [])],
+    ('note','group-a','text','補充月底結算',NULL)`,
+    [body, second],
+  );
+  const items = Array.from({ length: count }, (_, n) => ({
+    id: randomUUID(),
+    title: "示範項目" + n,
+    summary: "處理欄位" + n,
+    acceptance: ["驗證欄位" + n],
+    missing: n === 2 ? ["需要日期格式"] : [],
+    risk_reasons: n === 1 ? ["另須確認舊單"] : [],
+    source_ids: n === 1 ? ["spec", "extra", "note"] : ["spec"],
+    project_id: target.projectId,
+    target_branch: "main",
+    project_routing: { bindingVersion: target.bindingVersion },
+    configVersion: target.configVersion,
+    discord_thread_id: null,
+    branch_selection: null,
+    images: [],
+    suggestions: [],
+    assumptions: [],
+    question: null,
+    routingEvidence: [],
+    evidence: [
+      {
+        mechanism: "direct",
+        source_kind: "message",
+        source_id: "spec",
+        source_hash: sha(body),
+      },
+      ...(n === 1
+        ? [
+            {
+              mechanism: "direct",
+              source_kind: "message",
+              source_id: "extra",
+              source_hash: sha(second),
+            },
+          ]
+        : []),
+    ],
   }));
-  const {id} = await db.one<{id:string}>("INSERT INTO pick_lists(group_id,root_id,items) VALUES('group-a','spec',$1) RETURNING id",[JSON.stringify(items)]);
-  return { id, items, body, second, source: {kind:"list",id,version:1} as const };
+  const { id } = await db.one<{ id: string }>(
+    "INSERT INTO pick_lists(group_id,root_id,items) VALUES('group-a','spec',$1) RETURNING id",
+    [JSON.stringify(items)],
+  );
+  return {
+    id,
+    items,
+    body,
+    second,
+    source: { kind: "list", id, version: 1 } as const,
+  };
 }
-function post(url:string, payload:object) { return app.inject({method:"POST",url,headers,payload}); }
-function create(source:PlanSelection) { return post("/api/spec-plans", {groupId:"group-a",target,source}); }
-async function start(source:PlanSelection) {
+function post(url: string, payload: object) {
+  return app.inject({ method: "POST", url, headers, payload });
+}
+function create(source: PlanSelection) {
+  return post("/api/spec-plans", { groupId: "group-a", target, source });
+}
+async function start(source: PlanSelection) {
   const r = await create(source);
   expect(r.statusCode, r.body).toBe(200);
   return r.json<SpecPlan>();
 }
-async function get(id:string) {
-  const r = await app.inject({url:"/api/spec-plans/"+id,headers});
+async function get(id: string) {
+  const r = await app.inject({ url: "/api/spec-plans/" + id, headers });
   expect(r.statusCode, r.body).toBe(200);
   return r.json<SpecPlan>();
 }
-const action = (plan:SpecPlan, change:object) => post("/api/spec-plans/"+plan.id, {version:plan.version,...change});
-async function work(plan:SpecPlan, model:(input:{items:PlanItem[];sources:{id:string;name:string|null;text:string|null;token:string}[]})=>Promise<string>|string, twice=false) {
-  const {id} = await db.one<{id:string}>("SELECT id FROM tasks WHERE spec_plan_id=$1 ORDER BY created_at DESC LIMIT 1",[plan.id]);
+const action = (plan: SpecPlan, change: object) =>
+  post("/api/spec-plans/" + plan.id, { version: plan.version, ...change });
+async function work(
+  plan: SpecPlan,
+  model: (input: {
+    items: PlanItem[];
+    sources: {
+      id: string;
+      name: string | null;
+      text: string | null;
+      token: string;
+    }[];
+  }) => Promise<string> | string,
+  twice = false,
+) {
+  const { id } = await db.one<{ id: string }>(
+    "SELECT id FROM tasks WHERE spec_plan_id=$1 ORDER BY created_at DESC LIMIT 1",
+    [plan.id],
+  );
   const github = new GitHub();
   github.archive = async () => new Blob(["範例基底"]).stream();
-  const issue = vi.spyOn(github,"ensureIssue").mockRejectedValue(new Error("不應建立遠端需求"));
+  const issue = vi
+    .spyOn(github, "ensureIssue")
+    .mockRejectedValue(new Error("不應建立遠端需求"));
   let calls = 0;
-  const runner:Runner = { async upload(){}, async call<T>(path:string, value:unknown):Promise<T>{
-    const b = value as {phase:string;open?:boolean;job:{prompt:string;query:boolean;specPlan:boolean;open:boolean;packages:boolean}};
-    if(path==="phase"){
-      expect(b.phase).toBe("code");
-      expect(b.open).toBe(false);
-      expect(b.job).toMatchObject({query:true,specPlan:true,open:false,packages:false});
-      calls++;
-      return {exitCode:0,stdout:JSON.stringify({final:await model(JSON.parse(b.job.prompt))}),stderr:""} as T;
-    }
-    return {} as T;
-  }};
-  const run = () => new Execution(db,github,new Line(db),new Budget(db),runner).execute(id);
-  await Promise.all(twice ? [run(),run()] : [run()]);
+  const runner: Runner = {
+    async upload() {},
+    async call<T>(path: string, value: unknown): Promise<T> {
+      const b = value as {
+        phase: string;
+        open?: boolean;
+        job: {
+          prompt: string;
+          query: boolean;
+          specPlan: boolean;
+          open: boolean;
+          packages: boolean;
+        };
+      };
+      if (path === "phase") {
+        expect(b.phase).toBe("code");
+        expect(b.open).toBe(false);
+        expect(b.job).toMatchObject({
+          query: true,
+          specPlan: true,
+          open: false,
+          packages: false,
+        });
+        calls++;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            final: await model(JSON.parse(b.job.prompt)),
+          }),
+          stderr: "",
+        } as T;
+      }
+      return {} as T;
+    },
+  };
+  const run = () =>
+    new Execution(db, github, new Line(db), new Budget(db), runner).execute(id);
+  await Promise.all(twice ? [run(), run()] : [run()]);
   if (twice) await run();
   expect(issue).not.toHaveBeenCalled();
   return calls;
 }
-function output(items:PlanItem[]) {
-  return JSON.stringify({steps:items.map((i,n)=>({key:"s"+n,title:i.title,summary:i.summary,reason:"依排程順序",batch:Math.floor(n/5)+1,itemIds:[i.id],covers:i.acceptance.map(a=>a.id),risks:[]}))});
+function output(items: PlanItem[]) {
+  return JSON.stringify({
+    steps: items.map((i, n) => ({
+      key: "s" + n,
+      title: i.title,
+      summary: i.summary,
+      reason: "依排程順序",
+      batch: Math.floor(n / 5) + 1,
+      itemIds: [i.id],
+      covers: i.acceptance.map((a) => a.id),
+      risks: [],
+    })),
+  });
 }
 
-it("同時建立與重送只占用一份草稿，捨棄後可重新使用完整的二十四項清單", async()=>{
-  const list=await seed(24);
-  const [a,b]=await Promise.all([start(list.source),start(list.source)]);
+it("同時建立與重送只占用一份草稿，捨棄後可重新使用完整的二十四項清單", async () => {
+  const list = await seed(24);
+  const [a, b] = await Promise.all([start(list.source), start(list.source)]);
   expect(a.id).toBe(b.id);
   expect(a.items).toHaveLength(24);
-  expect(await db.query("SELECT mode,status FROM tasks")).toEqual([{mode:"query",status:"queued"}]);
-  const cancelled=await action(a,{action:"discard"});
+  expect(await db.query("SELECT mode,status FROM tasks")).toEqual([
+    { mode: "query", status: "queued" },
+  ]);
+  const cancelled = await action(a, { action: "discard" });
   expect(cancelled.statusCode).toBe(200);
   expect((await start(list.source)).id).not.toBe(a.id);
-  expect(await db.one("SELECT version,closed_at,jsonb_array_length(items) AS n FROM pick_lists")).toEqual({version:1,closed_at:null,n:24});
+  expect(
+    await db.one(
+      "SELECT version,closed_at,jsonb_array_length(items) AS n FROM pick_lists",
+    ),
+  ).toEqual({ version: 1, closed_at: null, n: 24 });
 });
 
-it("十四項清單與十四張既有任務的規劃工作實際收到相同附件、補充、風險、缺漏與證據",async()=>{
-  const list=await seed();
-  const captures:unknown[]=[];
-  async function verify(source:PlanSelection){
-    const p=await start(source);
-    let actual:unknown;
-    expect(await work(p,input=>{
-      actual={items:input.items.map(({id,acceptance,...rest})=>({...rest,acceptance:acceptance.map(a=>a.text)})).sort((a,b)=>a.title.localeCompare(b.title)),sources:input.sources};
-      expect(input.sources.map(s=>s.text)).toEqual(expect.arrayContaining([list.body,list.second,"補充月底結算"]));
-      expect(input.sources.every(s=>s.token)).toBe(true);
-      return output(input.items);
-    },true)).toBe(1);
+it("十四項清單與十四張既有任務的規劃工作實際收到相同附件、補充、風險、缺漏與證據", async () => {
+  const list = await seed();
+  const captures: unknown[] = [];
+  async function verify(source: PlanSelection) {
+    const p = await start(source);
+    let actual: unknown;
+    expect(
+      await work(
+        p,
+        (input) => {
+          actual = {
+            items: input.items
+              .map(({ id, acceptance, ...rest }) => ({
+                ...rest,
+                acceptance: acceptance.map((a) => a.text),
+              }))
+              .sort((a, b) => a.title.localeCompare(b.title)),
+            sources: input.sources,
+          };
+          expect(input.sources.map((s) => s.text)).toEqual(
+            expect.arrayContaining([list.body, list.second, "補充月底結算"]),
+          );
+          expect(input.sources.every((s) => s.token)).toBe(true);
+          return output(input.items);
+        },
+        true,
+      ),
+    ).toBe(1);
     captures.push(actual);
-    const done=await get(p.id);
+    const done = await get(p.id);
     expect(done.status).toBe("incomplete");
     expect(done.steps).toHaveLength(14);
     expect(done.gaps).toEqual(["需要日期格式"]);
-    expect(done.steps.every(s=>s.risks.includes("涉及敏感功能，必須人工審核"))).toBe(true);
-    expect(done.steps.find(s=>s.title==="示範項目1")?.sourceIds).toEqual(["extra","note","spec"]);
-    expect(done.steps.find(s=>s.title==="示範項目0")?.sourceIds).toEqual(["spec"]);
-    expect((await action(done,{action:"discard"})).statusCode).toBe(200);
+    expect(
+      done.steps.every((s) => s.risks.includes("涉及敏感功能，必須人工審核")),
+    ).toBe(true);
+    expect(done.steps.find((s) => s.title === "示範項目1")?.sourceIds).toEqual([
+      "extra",
+      "note",
+      "spec",
+    ]);
+    expect(done.steps.find((s) => s.title === "示範項目0")?.sourceIds).toEqual([
+      "spec",
+    ]);
+    expect((await action(done, { action: "discard" })).statusCode).toBe(200);
   }
   await verify(list.source);
-  expect((await post("/api/pick-lists/"+list.id+"/resolve",{version:1,itemIds:list.items.map(i=>i.id)})).statusCode).toBe(200);
-  const tasks=await db.query<{id:string;version:number}>("SELECT id,version FROM tasks WHERE mode='change'");
+  expect(
+    (
+      await post("/api/pick-lists/" + list.id + "/resolve", {
+        version: 1,
+        itemIds: list.items.map((i) => i.id),
+      })
+    ).statusCode,
+  ).toBe(200);
+  const tasks = await db.query<{ id: string; version: number }>(
+    "SELECT id,version FROM tasks WHERE mode='change'",
+  );
   expect(tasks).toHaveLength(14);
-  await verify({kind:"tasks",tasks});
+  await verify({ kind: "tasks", tasks });
   expect(captures[0]).toEqual(captures[1]);
-  expect(await db.query("SELECT DISTINCT status,approved_version FROM tasks WHERE mode='change'")).toEqual([{status:"awaiting_approval",approved_version:null}]);
-  expect(await db.query("SELECT kind FROM notifications WHERE task_id IN (SELECT id FROM tasks WHERE spec_plan_id IS NOT NULL)")).toEqual([]);
-  expect(await db.query("SELECT kind FROM audit WHERE kind='answered'")).toEqual([]);
+  expect(
+    await db.query(
+      "SELECT DISTINCT status,approved_version FROM tasks WHERE mode='change'",
+    ),
+  ).toEqual([{ status: "awaiting_approval", approved_version: null }]);
+  expect(
+    await db.query(
+      "SELECT kind FROM notifications WHERE task_id IN (SELECT id FROM tasks WHERE spec_plan_id IS NOT NULL)",
+    ),
+  ).toEqual([]);
+  expect(
+    await db.query("SELECT kind FROM audit WHERE kind='answered'"),
+  ).toEqual([]);
   expect(await db.query("SELECT id FROM runs")).toHaveLength(2);
 });
 
-it.each(["撤回","改版","分支"])("規劃中%s後不會交付舊結果，失效項目依個別來源判斷",async(kind)=>{
-  const list=await seed(3), p=await start(list.source);
-  await work(p,async input=>{
-    if(kind==="分支") head="b".repeat(40);
-    else if(kind==="撤回") await db.query("UPDATE messages SET revoked=true WHERE id='extra'");
-    else await db.query("UPDATE messages SET content_revision=content_revision+1 WHERE id='extra'");
-    return output(input.items);
-  });
-  const stale=await get(p.id);
-  expect(stale.status).toBe("stale");
-  expect(stale.steps).toEqual([]);
-  if(kind!=="分支") expect(stale.invalidItems).toEqual([list.items[1].id]);
-});
+it.each(["撤回", "改版", "分支"])(
+  "規劃中%s後不會交付舊結果，失效項目依個別來源判斷",
+  async (kind) => {
+    const list = await seed(3),
+      p = await start(list.source);
+    await work(p, async (input) => {
+      if (kind === "分支") head = "b".repeat(40);
+      else if (kind === "撤回")
+        await db.query("UPDATE messages SET revoked=true WHERE id='extra'");
+      else
+        await db.query(
+          "UPDATE messages SET content_revision=content_revision+1 WHERE id='extra'",
+        );
+      return output(input.items);
+    });
+    const stale = await get(p.id);
+    expect(stale.status).toBe("stale");
+    expect(stale.steps).toEqual([]);
+    if (kind !== "分支") expect(stale.invalidItems).toEqual([list.items[1].id]);
+  },
+);
 
-it("規劃工作只能從草稿檢查，無法從一般任務取得、補問或推播",async()=>{
-  const list=await seed(3), p=await start(list.source);
-  await work(p,i=>output(i.items));
-  const {id}=await db.one<{id:string}>("SELECT id FROM tasks WHERE spec_plan_id=$1",[p.id]);
-  const dashboard=await app.inject({url:"/api/state",headers});
-  expect(dashboard.json().tasks.map((t:{id:string})=>t.id)).not.toContain(id);
-  const detail=await app.inject({url:"/api/tasks/"+id,headers});
+it("規劃工作只能從草稿檢查，無法從一般任務取得、補問或推播", async () => {
+  const list = await seed(3),
+    p = await start(list.source);
+  await work(p, (i) => output(i.items));
+  const { id } = await db.one<{ id: string }>(
+    "SELECT id FROM tasks WHERE spec_plan_id=$1",
+    [p.id],
+  );
+  const dashboard = await app.inject({ url: "/api/state", headers });
+  expect(dashboard.json().tasks.map((t: { id: string }) => t.id)).not.toContain(
+    id,
+  );
+  const detail = await app.inject({ url: "/api/tasks/" + id, headers });
   expect(detail.statusCode).toBe(404);
-  const r=await post("/api/tasks/"+id+"/followup",{question:"接著查詢範例報表",version:1});
-  expect([404,409]).toContain(r.statusCode);
-  await new Line(db).notify(id,"failed","exampleNotice","範例中斷");
-  expect(await db.query("SELECT id FROM notifications WHERE task_id=$1",[id])).toEqual([]);
+  const r = await post("/api/tasks/" + id + "/followup", {
+    question: "接著查詢範例報表",
+    version: 1,
+  });
+  expect([404, 409]).toContain(r.statusCode);
+  await new Line(db).notify(id, "failed", "exampleNotice", "範例中斷");
+  expect(
+    await db.query("SELECT id FROM notifications WHERE task_id=$1", [id]),
+  ).toEqual([]);
 });
-it("無文件證據或正文不可讀時回覆具體原因，保留來源",async()=>{
-  const list=await seed(3);
-  await db.query("UPDATE pick_lists SET items=jsonb_set(items,'{0,evidence}','[]')");
-  let r=await create(list.source);
+it("無文件證據或正文不可讀時回覆具體原因，保留來源", async () => {
+  const list = await seed(3);
+  await db.query(
+    "UPDATE pick_lists SET items=jsonb_set(items,'{0,evidence}','[]')",
+  );
+  let r = await create(list.source);
   expect(r.statusCode).toBe(409);
   expect(r.json().error).toMatch(/版本證據/);
-  await db.query("UPDATE messages SET text=NULL,document_error='讀取失敗' WHERE id='extra'");
-  await db.query("UPDATE pick_lists SET items=$1",[JSON.stringify(list.items)]);
-  r=await create(list.source);
+  await db.query(
+    "UPDATE messages SET text=NULL,document_error='讀取失敗' WHERE id='extra'",
+  );
+  await db.query("UPDATE pick_lists SET items=$1", [
+    JSON.stringify(list.items),
+  ]);
+  r = await create(list.source);
   expect(r.statusCode).toBe(409);
   expect(r.json().error).toMatch(/附錄.*無法讀取/);
   expect(await db.query("SELECT id FROM tasks")).toEqual([]);
 });
 
-it("規劃收到過大或越權輸出只記失敗，重試重新核對版本與預算",async()=>{
-  const list=await seed(3);
-  let p=await start(list.source);
-  for(const raw of ["模型原文".repeat(20000),'{"approve":true}']){
-    await work(p,()=>raw);
-    p=await get(p.id);
+it("規劃收到過大或越權輸出只記失敗，重試重新核對版本與預算", async () => {
+  const list = await seed(3);
+  let p = await start(list.source);
+  for (const raw of ["模型原文".repeat(20000), '{"approve":true}']) {
+    await work(p, () => raw);
+    p = await get(p.id);
     expect(p.status).toBe("failed");
     expect(p.detail).toContain("規劃結果");
     expect(p.detail).not.toContain("模型原文");
     expect(p.steps).toEqual([]);
-    const retry=await action(p,{action:"retry",source:list.source,target});
-    expect(retry.statusCode,retry.body).toBe(200);
-    p=retry.json();
+    const retry = await action(p, {
+      action: "retry",
+      source: list.source,
+      target,
+    });
+    expect(retry.statusCode, retry.body).toBe(200);
+    p = retry.json();
   }
-  expect(await db.one("SELECT triage_failures FROM groups WHERE id='group-a'")).toEqual({triage_failures:0});
+  expect(
+    await db.one("SELECT triage_failures FROM groups WHERE id='group-a'"),
+  ).toEqual({ triage_failures: 0 });
 });
 
-it("兩人同時調整只接受目前版本，移除要填原因且稽核可追查",async()=>{
-  const list=await seed(3), p=await start(list.source);
-  await work(p,i=>output(i.items));
-  const done=await get(p.id), order=done.steps.toReversed().map(s=>({key:s.key,batch:1}));
-  const change={action:"edit",order,removed:{}};
-  const edits=await Promise.all([action(done,change),action(done,change)]);
-  expect(edits.map(r=>r.statusCode).sort()).toEqual([200,409]);
-  const updated=await get(p.id);
-  expect(updated.steps.map(s=>s.key)).toEqual(order.map(s=>s.key));
-  expect((await action(updated,{action:"edit",order:order.slice(1),removed:{}})).statusCode).toBe(400);
-  const r=await action(updated,{action:"edit",order:order.slice(1),removed:{[order[0].key]:"另案確認"}});
-  expect(r.statusCode,r.body).toBe(200);
-  expect(r.json().exclusions).toEqual({[done.steps.at(-1)!.itemIds[0]]:"另案確認"});
-  expect(await db.query("SELECT id FROM audit WHERE kind='spec_plan_edit'")).toHaveLength(2);
+it("兩人同時調整只接受目前版本，移除要填原因且稽核可追查", async () => {
+  const list = await seed(3),
+    p = await start(list.source);
+  await work(p, (i) => output(i.items));
+  const done = await get(p.id),
+    order = done.steps.toReversed().map((s) => ({ key: s.key, batch: 1 }));
+  const change = { action: "edit", order, removed: {} };
+  const edits = await Promise.all([action(done, change), action(done, change)]);
+  expect(edits.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+  const updated = await get(p.id);
+  expect(updated.steps.map((s) => s.key)).toEqual(order.map((s) => s.key));
+  expect(
+    (
+      await action(updated, {
+        action: "edit",
+        order: order.slice(1),
+        removed: {},
+      })
+    ).statusCode,
+  ).toBe(400);
+  const r = await action(updated, {
+    action: "edit",
+    order: order.slice(1),
+    removed: { [order[0].key]: "另案確認" },
+  });
+  expect(r.statusCode, r.body).toBe(200);
+  expect(r.json().exclusions).toEqual({
+    [done.steps.at(-1)!.itemIds[0]]: "另案確認",
+  });
+  expect(
+    await db.query("SELECT id FROM audit WHERE kind='spec_plan_edit'"),
+  ).toHaveLength(2);
 });

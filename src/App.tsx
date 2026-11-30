@@ -1401,6 +1401,8 @@ export function App() {
                       `已結束 ${ended} 張任務，略過 ${skipped} 張狀態或需求已變更的任務。`,
                   )
                 }
+                request={request}
+                refreshPlans={refresh}
                 resolvePickList={(list, itemIds) =>
                   reviewRun(
                     pickListReviewId(list.id),

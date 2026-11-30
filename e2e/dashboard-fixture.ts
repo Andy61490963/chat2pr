@@ -753,6 +753,7 @@ export const answeredDetail: Detail = {
 };
 
 export const defaultState: State = {
+  specPlans: [],
   stuckTasks: [],
   stuckTasksTotal: 0,
   connectionSecrets: {

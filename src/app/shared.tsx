@@ -99,6 +99,7 @@ export type State = {
   stuckTasks?: import("../../shared/stuck-tasks.js").StuckTask[];
   stuckTasksTotal?: number;
   connectionSecrets?: import("../../shared/connection-secrets.js").ConnectionSecretStatus;
+  specPlans?: {id:string;groupId:string;branch:string;version:number}[];
   pickLists?: import("../../shared/pick-list.js").PickList[];
   settings: Settings;
   rag: {

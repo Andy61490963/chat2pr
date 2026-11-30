@@ -20,6 +20,7 @@ import {
   type ReviewSort,
 } from "../../shared/review-queue.js";
 import { inboxStatusLabels } from "../../shared/status-glossary.js";
+import type { PlanEntry } from "./spec-plan";
 import { PickListForm } from "./pick-list";
 import {
   matchesApproval, quickApproval, ReviewQueue, type QuickApproval, type SelectionMode,
@@ -70,6 +71,7 @@ export function ReviewWorkbench({
   actionError,
   loadTaskDetail,
   actions,
+  openPlan,
   resolvePickList,
   batchControls,
   checkbox,
@@ -87,6 +89,7 @@ export function ReviewWorkbench({
   actionError?: string;
   loadTaskDetail: (id: string) => Promise<Detail>;
   actions: ReviewActions;
+  openPlan: (entry:PlanEntry) => void;
   resolvePickList: (list: PickList, ids: string[]) => Promise<boolean>;
   batchControls?: ReactNode;
   checkbox: (item: ReviewItem) => ReactNode;
@@ -361,6 +364,7 @@ export function ReviewWorkbench({
         <PickListForm
           key={`${list.id}:${list.version}`}
           list={list}
+          plan={() => openPlan({groupId:list.groupId,source:{kind:"list",id:list.id,version:list.version}})}
           group={item.group}
           busy={busy}
           resolve={(ids) =>
@@ -387,6 +391,9 @@ export function ReviewWorkbench({
               </Button>
             </div>
           )}
+          {detail && admin && detail.task.mode === "change" && detail.task.status === "awaiting_approval" && detail.task.approved_version === null &&
+            <Button type="button" variant="outline" className="mx-4 mt-3 min-h-11" onClick={() => openPlan({groupId:detail.task.group_id,
+              source:{kind:"tasks",tasks:[{id:detail.task.id,version:detail.task.version}]}})}>整理成計畫</Button>}
           {detail ? (
             <TaskReviewPanel
               key={detail.task.id}
