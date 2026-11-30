@@ -679,7 +679,7 @@ it.each(["文件", "文字"])(
     ]);
     expect(
       await db.query("SELECT id FROM notifications WHERE group_id IS NULL"),
-    ).toHaveLength(2);
+    ).toHaveLength(4);
   },
 );
 
@@ -928,6 +928,9 @@ it.each(["撤回", "到期", "沒有正文", "讀取失敗"])(
       },
     });
     expect(res.statusCode).toBe(409);
+    expect(res.body).toContain("結束這題，從新版文件重新提出");
+    const updatedDetail = (await app.inject({url: `/api/tasks/${task.id}`, headers})).json();
+    expect(updatedDetail.sources[0].reviewHint).toContain("結束這題，從新版文件重新提出");
     if (kind === "撤回" || kind === "到期") {
       expect(res.body).toContain("來源訊息已"+kind);
       await expect(validateTaskSources(db,task.id,task.version)).rejects.toThrow("來源訊息已"+kind);
@@ -1155,4 +1158,127 @@ it("未採用的舊文字證據已到期，執行與修改都只核對任務來�
     },
   });
   expect(res.statusCode).toBe(200);
+});
+
+it.each(["100", "104", "102"])("LINE 文件 %s 與三則文字共同引用時形成一張三項清單", async (id) => {
+  const notes = id === "102" ? ["101", "103", "104"] : ["101", "102", "103"];
+  for (const note of notes) await lineMessage({ id: note, type: "text", text: "範例補充" });
+  await lineMessage({ id, type: "file", fileName: file, fileSize: attachment.size });
+  await processGroup("group-a", async () => notes.map((note, i) => request(titles[i], id, note)));
+  const { tasks, pickLists } = await state();
+  expect(tasks).toHaveLength(0);
+  expect(pickLists.map((l) => l.items.map((item) => item.title))).toEqual([titles.slice(0, 3)]);
+});
+
+it("LINE 同批無關文件不改變文字清單與根訊息", async () => {
+  for (const id of ["101", "102", "103", "104"]) await lineMessage({ id, type: "text", text: "範例需求" });
+  await lineMessage({ id: "999", type: "file", fileName: file, fileSize: attachment.size });
+  await processGroup("group-a", async () => [
+    ...["101", "102", "103"].map((note, i) => request(titles[i], "104", note)),
+    { ...request("略過附件", "999"), kind: "ignore" },
+  ]);
+  const { tasks, pickLists } = await state();
+  expect(tasks).toHaveLength(0);
+  expect(pickLists.map((l) => l.items.length)).toEqual([3]);
+  expect(await db.one("SELECT root_id FROM pick_lists")).toEqual({root_id: "104"});
+});
+
+it("文字回覆鏈保留額外的根來源，同批未採用的文件不影響任務", async () => {
+  for (const [id, parent] of [["root", undefined], ["middle", "root"], ["reply", "middle"]] as const)
+    await lineMessage({ id, type: "text", text: "範例清單", quotedMessageId: parent });
+  await lineDocument();
+  await processGroup("group-a", async () => [
+    ...titles.slice(0, 3).map((title) => request(title, "reply")),
+    { ...request("清單開頭", "root"), kind: "ignore" },
+    { ...request("無關文件", "spec"), kind: "ignore" },
+  ]);
+  const [list] = (await state()).pickLists;
+  expect((await resolve(list)).statusCode).toBe(200);
+  expect((await state()).tasks[0].source_ids).toEqual(["root", "reply", "middle"]);
+});
+
+it("LINE 兩張圖片回覆文字清單，補完引用後三項都進清單", async () => {
+  await lineMessage({ id: "meeting", type: "text", text: "範例清單" });
+  for (const id of ["image1", "image2"])
+    await lineMessage({ id, type: "image", quotedMessageId: "meeting" });
+  await processGroup("group-a", async () =>
+    ["meeting", "image1", "image2"].map((id, i) => request(titles[i], id)),
+  );
+  const { tasks, pickLists } = await state();
+  expect(tasks).toHaveLength(0);
+  expect(pickLists.map((l) => l.items.map((item) => item.title))).toEqual([titles.slice(0, 3)]);
+});
+
+it("追加到二十五項後核對版本與清單成員，一次挑選全部項目", async () => {
+  await lineDocument();
+  const batch = (start: number, length: number) => Array.from({ length }, (_, i) => request(`調整第 ${start+i} 欄`, "spec"));
+  await processGroup("group-a", async () => [...batch(1, 14), { ...request("稍後補充", "spec"), kind: "defer" }]);
+  const [old] = (await state()).pickLists;
+  await processGroup("group-a", async () => batch(15, 11));
+  const [list] = (await state()).pickLists;
+  const all = list.items.map((i) => i.id);
+  expect(all).toHaveLength(25);
+  expect((await resolve(old, all)).statusCode).toBe(409);
+  const foreign = "12345678-1234-4567-8123-123456789012";
+  expect((await resolve(list, [...all, foreign])).statusCode).toBe(400);
+  expect((await resolve(list, all)).json()).toEqual({ created: 25 });
+  const final = await state();
+  expect(final.tasks.map((t) => t.title).sort()).toEqual(list.items.map((i) => i.title).sort());
+  expect(final.pickLists).toHaveLength(0);
+});
+
+it("追加通知只記新增數，重送不重複，私訊排除舊版與已結束清單", async () => {
+  await db.query("UPDATE groups SET reply_mode='results' WHERE id='group-a'");
+  await lineDocument();
+  const batch = (from: number, to: number) => [
+    ...titles.slice(from, to).map((title) => request(title, "spec")),
+    { ...request("稍後補充", "spec"), kind: "defer" as const },
+  ];
+  for (const [from, to] of [[0,3],[2,5],[2,5],[4,8]]) await processGroup("group-a", async () => batch(from, to));
+  const rows = await db.query<{id: string; text: string}>("SELECT id,text FROM notifications WHERE group_id IS NULL ORDER BY created_at,id");
+  expect(rows.map((n) => n.text)).toEqual([expect.stringContaining("3 項待辦"),expect.stringContaining("新增 2 項"),expect.stringContaining("新增 3 項")]);
+  expect(await db.query("SELECT id FROM notifications WHERE group_id='group-a' AND dedupe_key LIKE '%pick-list:%'")).toHaveLength(1);
+  const digest = await prepareDigest(db, "action");
+  expect(digest?.itemIds).toContain(rows[2].id);
+  expect(digest?.itemIds).not.toContain(rows[1].id);
+  const [list] = (await state()).pickLists;
+  expect((await resolve(list, [])).statusCode).toBe(200);
+  expect(await prepareDigest(db, "action")).toBeNull();
+});
+
+it("一個區域連到兩張開啟清單時，既有項目留在原單，新項只加入最早的清單", async () => {
+  for (const id of ["a", "b"]) await lineMessage({ id, type: "file", fileName: file, fileSize: attachment.size });
+  const initial = titles.slice(0,6).map((title, i) => request(title, i < 3 ? "a" : "b"));
+  const defer = { ...request("稍後補充", "a", "b"), kind: "defer" as const };
+  await processGroup("group-a", async () => [...initial, defer]);
+  const before = (await state()).pickLists;
+  expect(before).toHaveLength(2);
+  const next = async () => [...initial, request(titles[6], "a", "b"), defer];
+  await processGroup("group-a", next);
+  await processGroup("group-a", next);
+  const after = await state();
+  expect(after.tasks).toHaveLength(0);
+  expect(after.pickLists.map((l) => l.items.map((i) => i.title))).toEqual([
+    [...before[0].items.map((i) => i.title), titles[6]], before[1].items.map((i) => i.title),
+  ]);
+  expect(after.pickLists[1]).toEqual(before[1]);
+});
+
+it("文件根撤回後可沿剩餘文字來源追加，再挑選整張清單", async () => {
+  await lineDocument();
+  await lineMessage({ id: "note", type: "text", text: "範例文字規格" });
+  const defer = { ...request("尚待確認", "note"), kind: "defer" as const };
+  await processGroup("group-a", async () => [
+    ...titles.slice(0,3).map((title) => request(title, "note")), request(titles[3], "spec", "note"), defer,
+  ]);
+  const [before] = (await state()).pickLists;
+  expect(await db.one("SELECT root_id FROM pick_lists")).toEqual({root_id:"spec"});
+  await lineEvent({ type: "unsend", webhookEventId:"withdraw", unsend:{messageId:"spec"} });
+  await processGroup("group-a", async () => [request(titles[4], "note")]);
+  const { tasks, pickLists } = await state();
+  expect(tasks).toHaveLength(0);
+  expect(pickLists.map((l) => l.id)).toEqual([before.id]);
+  expect(pickLists[0].items.map((i) => i.title)).toEqual([...titles.slice(0,3), titles[4]]);
+  expect((await resolve(pickLists[0], pickLists[0].items.map((i) => i.id))).json()).toEqual({created:4});
+  expect((await state()).tasks.map((t) => t.source_ids)).toEqual(Array(4).fill(["note"]));
 });

@@ -848,6 +848,7 @@ for (const width of [1440, 375]) {
       ),
     ).toBe(true);
     await reading.focus();
+    await expect(reading).toHaveClass(/focus-visible:focus-frame/);
     await page.keyboard.press("PageDown");
     await expect
       .poll(() => reading.evaluate((el) => el.scrollTop))
@@ -875,3 +876,14 @@ for (const width of [1440, 375]) {
     });
   });
 }
+
+test("文件永久失效時，來源提示說明結束這題並重新提出", async ({page}) => {
+  const fixture = reviewWorkbenchFixture();
+  const task = fixture.tasks[0];
+  const source = fixture.details.get(task.id)!.sources[0];
+  Object.assign(source, {type:"document", text:null, availability:"revoked", revoked:true,
+    reviewHint:"來源訊息已撤回，請結束這題，從新版文件重新提出。"});
+  await openFixture(page,fixture);
+  await page.goto("/");
+  await expect(panel(page).getByText("來源訊息已撤回，請結束這題，從新版文件重新提出。")).toBeVisible();
+});
