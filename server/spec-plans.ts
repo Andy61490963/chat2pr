@@ -289,6 +289,26 @@ export class SpecPlans {
   async start(data: z.infer<typeof create>, actor: string) {
     const { groupId, target, source } = data;
     const head = await this.head(groupId, target);
+    // 同一來源若已在另一分支規劃，也須讀該分支的現況。遠端查詢一律在交易外。
+    const previous = await this.db.query<Stored>(
+      `SELECT p.* FROM spec_plans p WHERE p.group_id=$1 AND (p.project_id<>$2 OR p.branch<>$3)
+       AND EXISTS(SELECT 1 FROM spec_plan_claims s WHERE s.plan_id=p.id
+         AND (p.selection->>'id'=$4 OR s.item_id=ANY($5::uuid[])))`,
+      [
+        groupId,
+        target.projectId,
+        target.branch,
+        source.kind === "list" ? source.id : null,
+        source.kind === "tasks" ? source.tasks.map((t) => t.id) : [],
+      ],
+    );
+    const observed = new Map<string, string | null>();
+    const targetKey = (p: Stored) => JSON.stringify([p.project_id, p.branch]);
+    for (const p of previous) {
+      const key = targetKey(p);
+      if (!observed.has(key))
+        observed.set(key, await this.head(groupId, targetOf(p)));
+    }
     return this.db.transaction(async (c) => {
       if (!(await this.lockTarget(c, groupId, target)) || !head)
         throw conflict(
@@ -306,11 +326,10 @@ export class SpecPlans {
         const sameTarget =
           owner.project_id === target.projectId &&
           owner.branch === target.branch;
-        const checked = await this.current(
-          c,
-          owner,
-          sameTarget ? head : owner.base_sha,
-        );
+        const ownerHead = sameTarget ? head : observed.get(targetKey(owner));
+        if (ownerHead === undefined)
+          throw conflict("來源剛被另一份規格計畫占用，請重新開啟。");
+        const checked = await this.current(c, owner, ownerHead);
         if (checked.p.status === "stale") continue;
         if (
           sameTarget &&

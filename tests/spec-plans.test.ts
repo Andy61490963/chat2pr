@@ -1072,3 +1072,24 @@ it("兩人同時選取部分重疊的任務，只有一份草稿能占用共同�
     2,
   );
 });
+
+it("改用另一分支建立時也核對原草稿的基底，釋放已過期的占用", async () => {
+  let originalHead = head;
+  vi.mocked(GitHub.prototype.base).mockImplementation(async (project) =>
+    project.base_branch === "main" ? originalHead : "c".repeat(40),
+  );
+  const list = await seed(1);
+  const original = await start(list.source);
+  const other = () =>
+    post("/api/spec-plans", {
+      groupId: "group-a",
+      source: list.source,
+      target: { ...target, branch: "sample" },
+    });
+  expect((await other()).statusCode).toBe(409);
+  originalHead = "b".repeat(40);
+  const created = await other();
+  expect(created.statusCode, created.body).toBe(200);
+  expect(created.json().id).not.toBe(original.id);
+  expect(await get(original.id)).toMatchObject({ status: "stale" });
+});
