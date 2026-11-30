@@ -652,10 +652,10 @@ app.post("/ai", async (req, reply) => {
           undefined,
           { sensitive: b.sensitive },
         ).catch((error: unknown) => {
-          if (b.job.diagnoseTriage !== true) throw error;
+          if (b.job.kind !== "triage" || b.job.diagnoseTriage !== true) throw error;
           if (error instanceof WorkerImageError)
             throw new RunnerResponseError(error.statusCode, "工作映像無法使用", undefined, error.imageFailure);
-          if (error instanceof AppError) throw error;
+          if (error instanceof AppError && error.statusCode !== 409 && error.statusCode !== 429) throw error;
           const status = error && typeof error === "object" && "statusCode" in error ? error.statusCode : undefined;
           throw new RunnerResponseError(typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500,
             "容器引擎無法完成工作", undefined, "container", parseConnectionCode(error && typeof error === "object" && "code" in error ? error.code : undefined));

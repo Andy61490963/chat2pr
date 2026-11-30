@@ -14,7 +14,7 @@ import { GitHub } from "../server/github.js";
 import { Line } from "../server/line.js";
 import { subscriptionGateName } from "../server/subscription-gate.js";
 import { runTriageJob } from "../server/jobs.js";
-import { subscriptionLimits } from "../server/subscription-broker.js";
+import { SubscriptionBroker, subscriptionLimits } from "../server/subscription-broker.js";
 import { classifyFailure } from "../server/failure.js";
 import type { AddressInfo } from "node:net";
 import { taskRetryDelays, upstreamFailureText, type UpstreamFailure } from "../shared/upstream-failure.js";
@@ -97,6 +97,7 @@ const eventStream = (event: unknown) => new Response(`data: ${JSON.stringify(eve
 type Case = {
   name: string; code: string; kind?: UpstreamFailure["kind"]; status?: number; runnerStatus?: number;
   exitCode?: number; oomKilled?: boolean; reply?: () => Response; containerError?: boolean; authError?: boolean;
+  containerFailure?: () => Promise<unknown>;
   output?: string; connectionCode?: string; limit?: "requestBytes" | "responseBytes"; outputProblem?: string;
 };
 const cases: Case[] = [
@@ -123,6 +124,20 @@ const cases: Case[] = [
     name: ({ 400: "映像過舊", 404: "映像不存在", 409: "引擎衝突", 429: "引擎限流", 500: "引擎離線" } as Record<number,string>)[runnerStatus],
     code: runnerStatus === 500 ? "service_unavailable" : runnerStatus === 400 ? "worker_image_invalid" : runnerStatus === 404 ? "worker_image_missing" : "runner_error", runnerStatus, containerError: true, ...(runnerStatus === 500 && { connectionCode: "ENOENT" }),
   })),
+  { name: "工作網路標記不符", code: "runner_error", runnerStatus: 409, containerFailure: async () => {
+    const { Containers } = await vi.importActual<typeof import("../server/containers.js")>("../server/containers.js");
+    const c = new Containers("verify-group-test");
+    vi.spyOn(c.docker, "getNetwork").mockReturnValue({ inspect: async () => ({ Labels: {} }) } as ReturnType<typeof c.docker.getNetwork>);
+    return c.assertNetwork("verify-group-test_workers");
+  } },
+  { name: "引擎衝突後清理也失敗", code: "runner_error", runnerStatus: 409, containerFailure: async () => {
+    const { Containers } = await vi.importActual<typeof import("../server/containers.js")>("../server/containers.js");
+    const c = new Containers("verify-group-test");
+    vi.spyOn(c, "removeOwnedContainer").mockRejectedValue(new Error(privateData));
+    return c.finishContainer("example", randomUUID(), Object.assign(new Error(privateData), { statusCode: 409 }));
+  } },
+  { name: "執行器在容器階段丟出限流", code: "runner_error", runnerStatus: 429,
+    containerFailure: async () => { throw new AppError(429, privateData); } },
   { name: "空白輸出", code: "invalid_output", exitCode: 0, output: "  ", outputProblem: "empty" },
 ];
 
@@ -143,6 +158,7 @@ it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理�
   const app = await buildApp(db);
   try {
     fixture.container.mockImplementation(async (_id, _image, _command, _net, input: string) => {
+      if (c.containerFailure) return c.containerFailure();
       if (c.runnerStatus === 400 || c.runnerStatus === 404) throw new WorkerImageError(c.runnerStatus === 400 ? "worker_image_invalid" : "worker_image_missing", c.runnerStatus, privateData);
       if (c.containerError) throw Object.assign(new Error(privateData), { statusCode: c.runnerStatus === 500 ? undefined : c.runnerStatus, code: c.connectionCode });
       const job = JSON.parse(input);
@@ -183,6 +199,33 @@ it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理�
     await db.query("DELETE FROM service_health WHERE name=$1", [subscriptionGateName]);
     await app.close();
   }
+});
+
+it.each([
+  ["舊呼叫", { kind: "triage" }], ["關閉診斷", { kind: "triage", diagnoseTriage: false }],
+  ["其他工作", { kind: "review", diagnoseTriage: true }],
+] as const)("%s 的容器衝突不加上群組診斷", async (_name, job) => {
+  fixture.container.mockRejectedValue(Object.assign(new Error("虛構衝突"), { statusCode: 409 }));
+  await expect(runner.call("ai", { image: "test-worker", timeoutMs: 10000, job }))
+    .rejects.toMatchObject({ statusCode: 409, runnerFailure: undefined });
+});
+
+it.each([409, 429])("判讀簽發階段的 %i 保留原本控制流程", async status => {
+  fixture.credentials.mockResolvedValue(identity);
+  if (status === 429) fixture.credentials.mockRejectedValue(new AppError(429, "Codex 訂閱額度已達上限"));
+  const original = SubscriptionBroker.prototype.issue;
+  const issue = vi.spyOn(SubscriptionBroker.prototype, "issue");
+  if (status === 409) issue.mockImplementationOnce(async function(this: SubscriptionBroker, input) {
+    const held = await original.call(this, input);
+    try { return await original.call(this, input); } finally { held.revoke(); }
+  });
+  try {
+    const error = await runner.call("ai", { image: "test-worker", timeoutMs: 10000,
+      job: { mode: "subscription", kind: "triage", diagnoseTriage: true } }).catch(e => e);
+    expect(error).toMatchObject({ statusCode: status, runnerFailure: undefined, upstreamFailure: { kind: status === 429 ? "quota" : "concurrent_request" } });
+    expect(modelFailure(error)).toBe(error);
+    expect(fixture.container).not.toHaveBeenCalled();
+  } finally { issue.mockRestore(); }
 });
 
 it("其他一次性推論成功時不新增完成訊號", async () => {
