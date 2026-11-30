@@ -943,6 +943,8 @@ export function reviewWorkbenchFixture(now = Date.now()) {
       id: "demo-review-source",
       type: "text",
       text: reviewSource,
+      reviewToken: null as string | null,
+      reviewHint: null as string | null,
       sender: "小林",
       received_at: entry.created_at,
       revoked: false,

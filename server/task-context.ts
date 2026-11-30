@@ -1,8 +1,101 @@
+import type { Task } from "../shared/types.js";
+import { AppError, canEndTask, canTransition } from "./policy.js";
 import type { Database, DbClient } from "./db.js";
 import type {
   ContextEvidence,
   ContextEvidenceInput,
 } from "../shared/context-evidence.js";
+
+
+const messageHash = "encode(sha256(convert_to(m.text,'UTF8')),'hex')";
+const readableToken = `CASE WHEN NOT m.revoked AND m.received_at>message_retention_cutoff()
+  AND nullif(btrim(m.text),'') IS NOT NULL AND m.document_error IS NULL
+  THEN m.content_revision::text || ':' || ${messageHash} END`;
+const selectedText = "e.phase='triage-selected' AND e.source_kind='message'";
+
+const adoptedDocument = `EXISTS (SELECT 1 FROM task_context_evidence e WHERE e.task_id=$3 AND e.version=$4
+  AND ${selectedText} AND e.mechanism='direct' AND e.source_id=m.id)`;
+export const nextDocumentStep = "，請結束這題，從新版文件重新提出。";
+export const nextMessageStep = "，請結束這題，從仍可查看的訊息重新提出。";
+
+// 只依政策選取固定文案；等待取件與永久失效都會擋住確認及執行。
+export function sourceReviewHint(status: Task["status"]) {
+  const canEnd = canEndTask(status);
+  const waiting = canTransition(status, "amend")
+    ? "系統正在讀取文件，請稍後重新開啟任務，再確認來源。"
+    : "系統正在讀取文件。";
+  return `CASE
+  WHEN m.revoked OR m.received_at<=message_retention_cutoff() THEN
+    (CASE WHEN m.revoked THEN '來源訊息已撤回' ELSE '來源訊息已到期' END) ||
+    (CASE WHEN NOT ${canEnd} THEN '。' WHEN m.type='document' OR ${adoptedDocument}
+     THEN '${nextDocumentStep}' ELSE '${nextMessageStep}' END)
+  WHEN m.type='document' AND m.text IS NULL AND m.document_error IS NULL
+    THEN '${waiting}'
+  WHEN ${adoptedDocument} AND (nullif(btrim(m.text),'') IS NULL OR m.document_error IS NOT NULL)
+    THEN '採用的來源正文無法讀取' || '${canEnd ? nextDocumentStep : "。"}'
+  END`;
+}
+
+// 與畫面正文在同一列讀取。內容相同但已另行編輯也需要重新檢視。
+export const pendingSourceReview = `CASE WHEN EXISTS (
+  SELECT 1 FROM task_context_evidence e WHERE e.task_id=$3 AND e.version=$4 AND ${selectedText}
+    AND e.source_id=m.id AND e.source_hash IS DISTINCT FROM ${messageHash})
+  THEN ${readableToken} END`;
+
+/** 執行前與人工確認都從任務的實際來源出發。只有人工升版需要鎖住正文。 */
+export async function changedSourceHashes(
+  c: DbClient,
+  task: Task,
+  lock: boolean,
+) {
+  const { rows } = await c.query<{
+    id: string;
+    review_hint: string | null;
+    absent: boolean;
+    old_hash: string | null;
+    hash: string | null;
+    token: string | null;
+    selected: boolean;
+  }>(
+    `SELECT s.id, ${sourceReviewHint(task.status)} AS review_hint, m.id IS NULL AS absent, e.source_id IS NOT NULL AS selected, e.source_hash AS old_hash,
+       CASE WHEN e.source_id IS NOT NULL THEN ${messageHash} END AS hash,
+       CASE WHEN e.source_id IS NOT NULL THEN ${readableToken} END AS token
+     FROM unnest($1::text[]) s(id)
+     LEFT JOIN LATERAL (SELECT id,type,text,revoked,received_at,document_error,content_revision FROM messages
+       WHERE id=s.id AND group_id=$2 ${lock ? "FOR SHARE" : ""}) m ON true
+     LEFT JOIN task_context_evidence e ON e.task_id=$3 AND e.version=$4 AND e.source_id=s.id AND ${selectedText}
+     ORDER BY s.id`,
+    [task.source_ids, task.group_id, task.id, task.version],
+  );
+  const changed = new Map<string, { token: string; hash: string }>();
+  for (const source of rows) {
+    if (source.review_hint) throw new AppError(409, source.review_hint);
+    if (source.absent)
+      throw new AppError(409, "來源訊息不存在或不屬於此群組" + (canEndTask(task.status) ? nextMessageStep : "。"));
+    if (!source.selected) continue;
+    if (!source.hash || !source.token)
+      throw new AppError(409, "採用的來源正文無法讀取，請重新檢視需求");
+    if (source.hash !== source.old_hash)
+      changed.set(source.id, { token: source.token, hash: source.hash });
+  }
+  return changed;
+}
+
+export async function confirmedSourceHashes(
+  c: DbClient,
+  task: Task,
+  seen: { id: string; token: string }[],
+) {
+  const changed = await changedSourceHashes(c, task, true);
+  const reviewed = new Map(seen.map((s) => [s.id, s.token]));
+  if (
+    reviewed.size !== seen.length ||
+    changed.size !== reviewed.size ||
+    [...changed].some(([id, source]) => reviewed.get(id) !== source.token)
+  )
+    throw new AppError(409, "來源版本已變更，請重新檢視正文並確認");
+  return changed;
+}
 
 /** 只保存來源及量測，不複製原文、片段或提示詞。 */
 export async function recordContextEvidence(

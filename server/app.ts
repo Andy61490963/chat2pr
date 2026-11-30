@@ -70,7 +70,7 @@ import {
   quotaBellNotice,
   quotaRetryBlocked,
 } from "../shared/line-quota.js";
-import { BatchEnd, Tasks } from "./tasks.js";
+import { BatchEnd, SourceReview, Tasks } from "./tasks.js";
 import { groupChangeStatsDays } from "../shared/group-stats.js";
 import { Budget } from "./budget.js";
 import { ProjectSetup } from "./project-setup.js";
@@ -985,6 +985,7 @@ export async function buildApp(
     const actor = await requireUser(db, req);
     const b = z
       .object({
+        sourceReview: SourceReview.optional(),
         action: z.enum([
           "approve",
           "reject",
@@ -1016,6 +1017,8 @@ export async function buildApp(
         reason: z.unknown().optional(),
       })
       .parse(req.body);
+    if (b.action === "amend" && b.sourceReview?.length && actor.role !== "admin")
+      throw new AppError(403, "只有管理者可以確認變更的來源");
     if (b.action === "bind_assign" && actor.role !== "admin")
       throw new AppError(403, "只有管理者可以綁定並指定專案，請聯絡管理者");
     return tasks.action(

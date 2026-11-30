@@ -1,5 +1,5 @@
 import { loadChatImage } from "./chat-image.js";
-import { documentsPerTask, loadChatDocument } from "./chat-document.js";
+import { attachedTo, documentsPerTask, hasDocumentText, loadChatDocument } from "./chat-document.js";
 import { Assumptions, Question, clarifyDecision } from "./clarification.js";
 import { askInGroup } from "./answers.js";
 import {
@@ -32,7 +32,9 @@ import { suggestUnboundProjects } from "./project-suggestions.js";
 import { recordContextEvidence } from "./task-context.js";
 import {
   pendingPickItems,
-  pickRoots,
+  matchingPickLists,
+  pickItemKey,
+  pickGroups,
   savePickList,
   updatePickItem,
   type PickItem,
@@ -40,7 +42,7 @@ import {
 import { Retrieval, recordLookup, type Lookup } from "./retrieval.js";
 import OpenAI from "openai";
 import { z } from "zod";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Database } from "./db.js";
 import { Budget, prices } from "./budget.js";
 import { GitHub } from "./github.js";
@@ -460,10 +462,6 @@ export class ModeClassifier implements Classifier {
       throw error;
     }
   }
-}
-function attachedTo(message: Message, source: Message) {
-  return !!(message.quoted_id && (message.quoted_id === source.id || message.quoted_id === source.discord_message_id)) ||
-    (source.type === "document" && source.discord_message_id === message.id);
 }
 
 /** 一則 Discord 訊息及其所有附件同輪判讀。後面的獨立指令留在佇列，不占用這輪的文件額度。 */
@@ -1352,7 +1350,16 @@ export class Triage {
       )
         throw new AppError(409, "來源訊息已改變，重新彙整");
       await saveImageObservations(c, messages, observations);
-      const pickByDecision = pickRoots(group.trigger_mode, messages, decisions);
+      const openLists = group.trigger_mode === "auto"
+        ? await matchingPickLists(c, group.id, threadId, [...allowed]) : [];
+      const pickByDecision = pickGroups(group.trigger_mode, messages, decisions, openLists);
+      const documentEvidence = new Map(messages.filter(hasDocumentText).map((m) => [m.id, {
+        mechanism: "direct" as const,
+        source_kind: "message" as const,
+        source_id: m.id,
+        source_time: m.received_at,
+        source_hash: createHash("sha256").update(m.text).digest("hex"),
+      }]));
       const lists = new Map<string, PickItem[]>();
       const reviewedTasks = new Set<string>();
       const selectedSources = new Map<string, string[]>();
@@ -1360,8 +1367,8 @@ export class Triage {
       // 只回指令模式的本批訊息（自動模式不打擾一般聊天）；判讀通常超過 reply token 時效，所以用推播，
       // 依第一則指令來源去重，同一則訊息最多回一次。
       // 「無事項」只回沒有被其他決定處理到的來源：同一則訊息若另有需求或補問，就不說沒看到事項。
-      const handled = new Set([
-        ...pickByDecision.values(),
+      const handled = new Set<string>([
+        ...[...pickByDecision.values()].flatMap(({root, textRoot}) => textRoot ? [root, textRoot] : [root]),
         ...decisions
           .filter(
             (d) =>
@@ -1398,11 +1405,15 @@ export class Triage {
           );
       };
       for (const d of decisions) {
+        const pick = pickByDecision.get(d);
+        const pickRoot = pick?.root;
+        const sourceIds = pick?.sourceIds ?? d.sourceIds;
+        const documents = sourceIds.flatMap(id => documentEvidence.get(id) ?? []);
         const unsupported = messages.filter(
           (m) =>
-            d.sourceIds.includes(m.id) &&
+            sourceIds.includes(m.id) &&
             (!["text", "image", "document"].includes(m.type) ||
-              (m.type === "document" && (!m.text || !!m.document_error)) ||
+              (m.type === "document" && !hasDocumentText(m)) ||
               (m.type === "image" && !m.image)),
         );
         const ignored =
@@ -1658,10 +1669,6 @@ export class Triage {
               sourceIds: [],
             },
           };
-        const pickRoot = pickByDecision.get(d);
-        const sourceIds = [
-          ...new Set([...(pickRoot ? [pickRoot] : []), ...d.sourceIds]),
-        ];
         const sourceText = sourceIds
           .map((id) => messages.find((m) => m.id === id)?.text ?? "")
           .join("\n");
@@ -1669,12 +1676,12 @@ export class Triage {
         // 查詢唯讀執行且回答會遮蔽機密：只看使用者原文是否索取機密實際值
         // （AI 改寫的驗收常寫「列出…」，不能拿來判斷）；AI 列的風險只當提醒。
         // 一般需求連同來源原文一起過確定性風險關卡，模型改寫成安全字眼也擋得住。
-        // 待挑選清單的單項只看該項自己的內容：同一份會議紀錄裡別項的敏感字不連坐。
+        // 只有純文字區域本身已達三項門檻時，沿用會議清單的逐項風險判斷。
         const riskText = [
           d.title,
           d.summary,
           ...d.acceptance,
-          ...(pickRoot ? [] : [sourceText]),
+          ...(pick?.omitSourceRisk ? [] : [sourceText]),
         ].join("\n");
         const risk = isQuery
           ? queryRisk(sourceText, d.risks)
@@ -1728,20 +1735,21 @@ export class Triage {
                   ]
                 : [],
             ),
-            evidence: (lookup?.hits ?? []).flatMap((h) =>
-              selected.has(h.id) && ["message", "image"].includes(h.kind)
-                ? [
-                    {
+            evidence: [
+              ...documents,
+              ...(lookup?.hits ?? []).flatMap((h) =>
+                selected.has(h.id) && ["message", "image"].includes(h.kind)
+                  ? [{
                       mechanism: "vector" as const,
                       source_kind: h.kind,
                       source_id: h.id,
                       source_time: h.source_time,
                       source_hash: h.source_hash,
                       score: h.score,
-                    },
-                  ]
-                : [],
-            ),
+                    }]
+                  : [],
+              ),
+            ],
             routingEvidence: routingSources.flatMap((s) =>
               routingIds.has(s.id)
                 ? [
@@ -1759,13 +1767,8 @@ export class Triage {
           };
           if (pickRoot) {
             const items = lists.get(pickRoot) ?? [];
-            if (
-              !items.some(
-                (prior) =>
-                  prior.title === item.title && prior.summary === item.summary,
-              )
-            )
-              items.push(item);
+            const key = pickItemKey(item);
+            if (!items.some(prior => pickItemKey(prior) === key)) items.push(item);
             lists.set(pickRoot, items);
           } else await updatePickItem(c, group.id, item);
           continue;
@@ -1839,6 +1842,7 @@ export class Triage {
               hold ? null : "系統規則",
             ],
           );
+          await recordContextEvidence(c, t.id, "triage-selected", documents.filter(doc => !related.source_ids.includes(doc.source_id)));
           await saveTaskImageRefs(c, t, messages);
           await this.db.audit(
             t.id,
@@ -1956,6 +1960,7 @@ export class Triage {
               manual ? null : "系統規則",
             ],
           );
+          await recordContextEvidence(c, t.id, "triage-selected", documents);
           await saveTaskImageRefs(c, t, messages);
           if (manual) await approvalNotice(c, t);
           if (manual && t.question) await askInGroup(c, t);

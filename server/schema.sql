@@ -809,9 +809,10 @@ CREATE TABLE IF NOT EXISTS pick_lists (
  version int NOT NULL DEFAULT 1,
  items jsonb NOT NULL,
  created_at timestamptz NOT NULL DEFAULT now(),
- closed_at timestamptz,
- UNIQUE (group_id, root_id)
+ closed_at timestamptz
 );
+CREATE UNIQUE INDEX IF NOT EXISTS open_pick_list_root ON pick_lists(group_id,root_id) WHERE closed_at IS NULL;
+ALTER TABLE pick_lists DROP CONSTRAINT IF EXISTS pick_lists_group_id_root_id_key;
 CREATE INDEX IF NOT EXISTS pending_pick_lists ON pick_lists(group_id,created_at) WHERE closed_at IS NULL;
 
 -- 管理者拒絕或結束任務時選的原因（代碼見 shared/status-glossary.ts 的 endReasonLabels）。

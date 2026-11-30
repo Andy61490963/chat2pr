@@ -4,6 +4,7 @@ import type { PickList } from "../shared/pick-list.js";
 import type { ContextEvidenceInput } from "../shared/context-evidence.js";
 import type { Group, Message, Task, TriageDecision } from "../shared/types.js";
 import { requireAdmin } from "./auth.js";
+import { hasDocumentText } from "./chat-document.js";
 import type { Database, DbClient } from "./db.js";
 import { notifyGroupDirect } from "./group-replies.js";
 import { imageHash, saveTaskImageRefs } from "./image-context.js";
@@ -42,36 +43,136 @@ type StoredList = {
   items: PickItem[];
 };
 
-export function pickRoots(
+type OpenPickList = Pick<StoredList, "items"> & {
+  root_id: string;
+  root_type: Message["type"] | null;
+};
+
+export async function matchingPickLists(
+  c: DbClient,
+  groupId: string,
+  threadId: string | null,
+  ids: string[],
+) {
+  return (
+    await c.query<OpenPickList>(
+      `SELECT l.root_id,l.items,m.type AS root_type
+     FROM pick_lists l LEFT JOIN messages m ON m.id=l.root_id AND m.group_id=l.group_id
+     WHERE l.group_id=$1 AND l.closed_at IS NULL AND
+       (l.items->0->>'discord_thread_id') IS NOT DISTINCT FROM $2::text
+       AND (l.root_id=ANY($3) OR EXISTS (
+         SELECT 1 FROM jsonb_array_elements(l.items) i WHERE i->'source_ids' ?| $3::text[]
+       )) ORDER BY l.created_at,l.id`,
+      [groupId, threadId, ids],
+    )
+  ).rows;
+}
+
+// 文件只在修改項目實際採用時入圖。圖上的邊表示來源相關，不會替項目增添證據。
+function documentComponents(messages: Message[], changes: TriageDecision[]) {
+  const cited = new Set(changes.flatMap((d) => d.sourceIds));
+  const documents = messages.filter(
+    (m) => cited.has(m.id) && hasDocumentText(m),
+  );
+  const components = new Map<string, string>();
+  if (!documents.length) return components;
+
+  const sources = messages.filter(
+    (m) => cited.has(m.id) || (!m.contextOnly && m.type !== "document"),
+  );
+  const edges = new Map(sources.map((m) => [m.id, new Set<string>()]));
+  function connect(a: string, b: string) {
+    edges.get(a)!.add(b);
+    edges.get(b)!.add(a);
+  }
+  const owners = new Map<string, string>();
+  for (const m of sources) {
+    const owner = m.discord_message_id ?? m.id;
+    const first = owners.get(owner);
+    if (first) connect(first, m.id);
+    else owners.set(owner, m.id);
+  }
+  for (const m of sources) {
+    const parent = m.quoted_id && (owners.get(m.quoted_id) ?? m.quoted_id);
+    if (parent && edges.has(parent)) connect(m.id, parent);
+  }
+  for (const d of changes) {
+    const ids = d.sourceIds.filter((id) => edges.has(id));
+    for (const id of ids.slice(1)) connect(ids[0], id);
+  }
+  // 先完成所有連線，再用最小文件 ID 標示區域。改標籤不會改變成員。
+  for (const root of documents.map((m) => m.id).sort()) {
+    const stack = [root];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (components.has(id)) continue;
+      components.set(id, root);
+      for (const next of edges.get(id)!) stack.push(next);
+    }
+  }
+  return components;
+}
+
+function textListRoot(d: TriageDecision, roots: Map<string, Message>) {
+  let root = d.sourceIds.find((id) => roots.has(id));
+  // 同一段清單的分則訊息可用 LINE 回覆連回同一則根訊息。
+  const visited = new Set<string>();
+  while (root && !visited.has(root)) {
+    visited.add(root);
+    const parent = roots.get(root)?.quoted_id;
+    if (!parent || !roots.has(parent) || visited.has(parent)) break;
+    root = parent;
+  }
+  return root;
+}
+
+export function pickItemKey(
+  item: Pick<PickItem, "title" | "summary" | "source_ids">,
+) {
+  return JSON.stringify([
+    item.title,
+    item.summary,
+    [...new Set(item.source_ids)].sort(),
+  ]);
+}
+
+export function pickGroups(
   mode: Group["trigger_mode"],
   messages: Message[],
   decisions: TriageDecision[],
+  openLists: OpenPickList[] = [],
 ) {
-  const joined = new Map<TriageDecision, string>();
+  const joined = new Map<
+    TriageDecision,
+    {
+      root: string;
+      textRoot?: string;
+      sourceIds: string[];
+      omitSourceRisk: boolean;
+    }
+  >();
   if (mode !== "auto") return joined;
-  const roots = new Map(
+  const fresh = new Set(
+    messages.filter((m) => !m.contextOnly).map((m) => m.id),
+  );
+  const changes = decisions.filter(
+    (d) =>
+      ["request", "clarification"].includes(d.kind) &&
+      d.taskType !== "query" &&
+      !d.relatedTaskId &&
+      !d.relatedListItemId &&
+      d.sourceIds.some((id) => fresh.has(id)),
+  );
+  const components = documentComponents(messages, changes);
+  const texts = new Map(
     messages
       .filter((m) => !m.contextOnly && m.type === "text")
       .map((m) => [m.id, m]),
   );
   const buckets = new Map<string, Map<TriageDecision, string>>();
-  for (const d of decisions) {
-    if (
-      !["request", "clarification"].includes(d.kind) ||
-      d.taskType === "query" ||
-      d.relatedTaskId ||
-      d.relatedListItemId
-    )
-      continue;
-    let root = d.sourceIds.find((id) => roots.has(id));
-    // 同一段清單的分則訊息可用 LINE 回覆連回同一則根訊息。
-    const visited = new Set<string>();
-    while (root && !visited.has(root)) {
-      visited.add(root);
-      const parent = roots.get(root)?.quoted_id;
-      if (!parent || !roots.has(parent) || visited.has(parent)) break;
-      root = parent;
-    }
+  for (const d of changes) {
+    const doc = d.sourceIds.find((id) => components.has(id));
+    const root = doc ? components.get(doc) : textListRoot(d, texts);
     if (!root) continue;
     const items = buckets.get(root) ?? new Map<TriageDecision, string>();
     items.set(
@@ -83,13 +184,65 @@ export function pickRoots(
     );
     buckets.set(root, items);
   }
-  for (const [root, items] of buckets)
-    if (new Set(items.values()).size >= 3)
-      for (const decision of items.keys()) joined.set(decision, root);
+
+  const available = openLists.map((list) => ({
+    ...list,
+    sourceIds: new Set(list.items.flatMap((item) => item.source_ids)),
+    keys: new Set(list.items.map(pickItemKey)),
+  }));
+  for (const [root, items] of buckets) {
+    const document = components.has(root);
+    const reachesThreshold = new Set(items.values()).size >= 3;
+    const componentLists = document
+      ? available.filter(
+          (list) =>
+            components.get(list.root_id) === root ||
+            [...list.sourceIds].some((id) => components.get(id) === root),
+        )
+      : [];
+    for (const d of items.keys()) {
+      const sourceIds = document
+        ? d.sourceIds
+        : [...new Set([root, ...d.sourceIds])];
+      const open = document
+        ? componentLists
+        : available.filter(
+            (list) =>
+              list.root_id === root ||
+              (list.root_type === "document" &&
+                sourceIds.some((id) => list.sourceIds.has(id))),
+          );
+      if (!open.length && !reachesThreshold) continue;
+      const key =
+        open.length > 1 &&
+        pickItemKey({
+          title: redact(d.title.trim()) || "待確認需求",
+          summary: redact(d.summary).trim(),
+          source_ids: sourceIds,
+        });
+      // 相同來源的重送留在原單；其他項目選最早開啟且符合條件的清單。
+      const owner = key ? open.find((list) => list.keys.has(key)) : undefined;
+      joined.set(d, {
+        root: owner?.root_id ?? open[0]?.root_id ?? root,
+        textRoot: document ? undefined : root,
+        sourceIds,
+        omitSourceRisk: !document && reachesThreshold,
+      });
+    }
+  }
   return joined;
 }
 
 const pending = "closed_at IS NULL";
+export const pickListNotice = "n.kind='approval' AND n.task_id IS NULL AND n.dedupe_key LIKE 'pick-list:%'";
+export const livePickListNotice = `EXISTS (
+  SELECT 1 FROM pick_lists l WHERE l.closed_at IS NULL AND l.id::text=split_part(n.dedupe_key,':',2)
+    AND n.id=(
+      SELECT notice.id FROM notifications notice WHERE notice.kind='approval' AND notice.task_id IS NULL
+        AND (notice.dedupe_key='pick-list:'||l.id OR notice.dedupe_key ~ ('^pick-list:'||l.id||':[0-9]+$'))
+      ORDER BY coalesce(nullif(split_part(notice.dedupe_key,':',3),''),'1')::numeric DESC LIMIT 1
+    )
+)`;
 
 export async function pickLists(db: Database): Promise<PickList[]> {
   const rows = await db.query<StoredList & { created_at: Date }>(
@@ -146,22 +299,49 @@ export async function savePickList(
   rootId: string,
   items: PickItem[],
 ) {
+  const prior = (
+    await c.query<StoredList>(
+      "SELECT id,items FROM pick_lists WHERE group_id=$1 AND root_id=$2 AND closed_at IS NULL FOR UPDATE",
+      [groupId, rootId],
+    )
+  ).rows[0];
+  if (prior) {
+    const existing = new Set(prior.items.map(pickItemKey));
+    const newItems = items.filter(item => !existing.has(pickItemKey(item)));
+    if (newItems.length) {
+      const { rows: [updated] } = await c.query<{ version: number }>(
+        "UPDATE pick_lists SET items=items || $2::jsonb,version=version+1 WHERE id=$1 RETURNING version",
+        [prior.id, JSON.stringify(newItems)],
+      );
+      await c.query(
+        "INSERT INTO notifications(kind,dedupe_key,text) VALUES('approval',$1,$2)",
+        [`pick-list:${prior.id}:${updated.version}`, `待挑選清單新增 ${newItems.length} 項，目前共 ${prior.items.length + newItems.length} 項，請到看板收件匣挑選要建立的任務。`],
+      );
+    }
+    return;
+  }
   const {
     rows: [list],
   } = await c.query<{ id: string }>(
-    "INSERT INTO pick_lists(group_id,root_id,items) VALUES($1,$2,$3) ON CONFLICT(group_id,root_id) DO NOTHING RETURNING id",
+    "INSERT INTO pick_lists(group_id,root_id,items) VALUES($1,$2,$3) RETURNING id",
     [groupId, rootId, JSON.stringify(items)],
   );
-  if (list)
-    await notifyGroupDirect(
-      c,
-      groupId,
-      null,
-      "triage",
+  await c.query(
+    "INSERT INTO notifications(kind,dedupe_key,text) VALUES('approval',$1,$2)",
+    [
       `pick-list:${list.id}`,
-      `收到 ${items.length} 項待辦，管理者挑選後才會開始處理。`,
-      rootId,
-    );
+      `整理出 ${items.length} 項待辦，請到看板收件匣挑選要建立的任務。`,
+    ],
+  );
+  await notifyGroupDirect(
+    c,
+    groupId,
+    null,
+    "triage",
+    `pick-list:${list.id}`,
+    `收到 ${items.length} 項待辦，管理者挑選後才會開始處理。`,
+    rootId,
+  );
 }
 
 export async function updatePickItem(
@@ -198,7 +378,10 @@ export async function updatePickItem(
         [...prior.images, ...item.images].map((image) => [image.id, image]),
       ).values(),
     ],
-    evidence: [...prior.evidence, ...item.evidence],
+    evidence: [
+      ...prior.evidence,
+      ...item.evidence.filter(e => e.mechanism !== "direct" || !prior.source_ids.includes(e.source_id)),
+    ],
   };
   await c.query(
     "UPDATE pick_lists SET items=$2,version=version+1 WHERE id=$1",
@@ -270,7 +453,7 @@ async function createPickedTask(
     item.source_ids.some((id) => !sources.some((m) => m.id === id)) ||
     images.length !== item.images.length
   )
-    missing.push("有來源訊息已無法查看，請補充或重新確認需求");
+    missing.push("有來源已無法查看或內容已變更，請查看任務的來源狀態。");
   const {
     rows: [task],
   } = await c.query<Task>(
@@ -324,9 +507,7 @@ const pickAction = z
       .number("請提供目前的清單版本")
       .int("清單版本必須是整數")
       .positive("清單版本必須大於零"),
-    itemIds: z
-      .array(z.uuid("請重新選取清單項目"), "請提供選取的清單項目")
-      .max(20, "你一次最多能選取 20 個項目"),
+    itemIds: z.array(z.uuid("請重新選取清單項目"), "請提供選取的清單項目"),
   })
   .strict();
 
