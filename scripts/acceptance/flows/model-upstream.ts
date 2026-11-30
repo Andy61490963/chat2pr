@@ -8,6 +8,32 @@ export type ModelStep = (
   | { kind: "error"; status: 400 | 403 | 404 | 429 | 502; message?: string }
   | { kind: "disconnect" }) & { prompt?: readonly string[]; output?: readonly string[]; reviewTests?: readonly string[] };
 
+export function inputFailure(step: Pick<ModelStep, "prompt" | "output" | "reviewTests">, payload: unknown, previousTool?: string) {
+  const body = z.object({ input: z.array(z.looseObject({})) }).safeParse(payload);
+  if (!body.success) return "模型請求缺少有效的輸入";
+  const userText = body.data.input.filter(item => item.role === "user").flatMap(item => {
+    if (typeof item.content === "string") return [item.content];
+    return Array.isArray(item.content)
+      ? item.content.filter(part => part?.type === "input_text" && typeof part.text === "string").map(part => part.text)
+      : [];
+  }).join("\n");
+  const missing = step.prompt?.findIndex(fragment => !userText.includes(fragment)) ?? -1;
+  if (missing >= 0) return "提示缺少第 " + (missing + 1) + " 項必要內容";
+  if (step.reviewTests) {
+    const marker = "實際測試結果：";
+    const at = userText.lastIndexOf(marker);
+    const report = at < 0 ? "" : userText.slice(at + marker.length);
+    if (step.reviewTests.some(fragment => !report.includes(fragment))) return "審查提示缺少本次成功測試結果";
+  }
+  if (!step.output) return;
+  const outputs = body.data.input.filter(item => item.type === "function_call_output" && previousTool && item.call_id === previousTool);
+  const value = outputs[0]?.output;
+  if (outputs.length !== 1 || typeof value !== "string") return "工具結果沒有對應的呼叫";
+  if (value.match(/^Process exited with code (\d+)\s*$/m)?.[1] !== "0") return "工具結果缺少成功結束碼";
+  const absent = step.output.findIndex(fragment => !value.includes(fragment));
+  if (absent >= 0) return "工具結果缺少第 " + (absent + 1) + " 項必要內容";
+}
+
 export function createModelUpstreamHandler(
   steps: readonly ModelStep[],
   rejectStep: (reason: string) => void = () => {},
@@ -24,7 +50,7 @@ export function createModelUpstreamHandler(
       return;
     }
     let step = steps[position];
-    if (step && (step.prompt || step.output || "recentRejection" in step)) {
+    if (step && (step.prompt || step.output || step.reviewTests || "recentRejection" in step)) {
       let reason = "模型請求缺少有效的輸入";
       try {
         const parts: Buffer[] = [];
@@ -35,37 +61,10 @@ export function createModelUpstreamHandler(
           parts.push(Buffer.from(part));
         }
         const payload = JSON.parse(Buffer.concat(parts).toString("utf8"));
-        const input = z.array(z.looseObject({})).parse(payload.input);
-        const userText = input.filter(item => item.role === "user").flatMap(item => {
-          if (typeof item.content === "string") return [item.content];
-          return Array.isArray(item.content) ? item.content.filter(part => part?.type === "input_text").map(part => part.text) : [];
-        }).join("\n");
-        const output = input.filter(item => item.type === "function_call_output" && previousTool && item.call_id === previousTool);
-        const missing = step.prompt?.findIndex(fragment => !userText.includes(fragment)) ?? -1;
-        if (missing >= 0) {
-          reason = "提示缺少第 " + (missing + 1) + " 項必要內容";
+        const failure = inputFailure(step, payload, previousTool);
+        if (failure) {
+          reason = failure;
           throw new Error();
-        }
-        if (step.reviewTests) {
-          const marker = "實際測試結果：";
-          const at = userText.lastIndexOf(marker);
-          const testReport = at < 0 ? "" : userText.slice(at + marker.length);
-          if (step.reviewTests.some(fragment => !testReport.includes(fragment))) {
-            reason = "審查提示缺少本次成功測試結果";
-            throw new Error();
-          }
-        }
-        if (step.output) {
-          reason = "工具結果沒有對應的呼叫";
-          if (output.length !== 1 || typeof output[0].output !== "string") throw new Error();
-          const value = output[0].output;
-          reason = "工具結果缺少成功結束碼";
-          if (value.match(/^Process exited with code (\d+)\s*$/m)?.[1] !== "0") throw new Error();
-          const absent = step.output.findIndex(fragment => !value.includes(fragment));
-          if (absent >= 0) {
-            reason = "工具結果缺少第 " + (absent + 1) + " 項必要內容";
-            throw new Error();
-          }
         }
         if ("recentRejection" in step) {
           const { resolveConversationStep } = await import("./conversations.js");

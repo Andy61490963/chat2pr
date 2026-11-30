@@ -121,6 +121,13 @@ export function command(cmd: string, prompt: readonly string[]): ModelStep {
   return { kind: "tool", name: "exec_command", arguments: { cmd, workdir: "/workspace" }, prompt };
 }
 
+export function editAndTest(cmd: string, prompt: readonly string[], changed: readonly string[], summary: string): ModelStep[] {
+  return [
+    command(cmd + " && npm test", prompt),
+    { kind: "text", output: [...changed, "尚未出票時總數為零", "fail 0"], text: summary },
+  ];
+}
+
 export const sumEvidence = "batches.reduce((total, tickets) => total + tickets, 0)";
 
 export function reviewSteps(prompt: readonly string[], patch: readonly string[], test?: string): ModelStep[] {
@@ -155,13 +162,12 @@ export function discordChangeSteps(projectId: string, attached = false): ModelSt
   if (attached) prompt.push(specification.condition);
   return [
     first,
-    command([
+    ...editAndTest([
       "sed -i 's/function countTickets(batches)/function countTickets(batches = [])/' tickets.mjs && cat >> tickets.test.mjs <<'EOF'",
       "", 'test("省略批次時總票數為零", () => {', "  assert.equal(countTickets(), 0);", "});", "EOF",
       "cat tickets.mjs tickets.test.mjs",
-    ].join("\n"), prompt),
-    { kind: "text", output: ["function countTickets(batches = [])", "assert.equal(countTickets(), 0)"],
-      text: "countTickets() 現在將省略的批次視為空清單，總票數為 0。已補上無參數呼叫的測試。" },
+    ].join("\n"), prompt, ["function countTickets(batches = [])", "assert.equal(countTickets(), 0)"],
+      "countTickets() 現在將省略的批次視為空清單，總票數為 0。已補上無參數呼叫的測試。"),
     ...reviewSteps(prompt, ["+export function countTickets(batches = [])", "+  assert.equal(countTickets(), 0)"], "省略批次時總票數為零"),
   ];
 }

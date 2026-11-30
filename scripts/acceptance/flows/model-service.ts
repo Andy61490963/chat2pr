@@ -1,9 +1,9 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { createModelUpstreamHandler, type ModelStep } from "./model-upstream.js";
+import { createModelUpstreamHandler, inputFailure, type ModelStep } from "./model-upstream.js";
 import { modelAccount, modelToken } from "./subscription.js";
 
-export type ModelFault = (Extract<ModelStep, { kind: "error" | "disconnect" }> | { kind: "stall" }) & { maxRequests?: number };
+export type ModelFault = (Extract<ModelStep, { kind: "error" | "disconnect" }> | { kind: "stall" }) & { maxRequests?: number; expect?: Pick<ModelStep, "prompt" | "reviewTests"> };
 
 export async function startModelService(alwaysUnavailable: boolean) {
   let failure: string | undefined;
@@ -32,6 +32,7 @@ export async function startModelService(alwaysUnavailable: boolean) {
     if (request.method === "POST" && request.url === "/backend-api/codex/responses") {
       const parts: Buffer[] = [];
       let length = 0;
+      let payload;
       try {
         for await (const part of request) {
           length += part.length;
@@ -39,7 +40,7 @@ export async function startModelService(alwaysUnavailable: boolean) {
           parts.push(part);
         }
         body = Buffer.concat(parts);
-        const payload = body.length ? JSON.parse(body.toString("utf8")) : {};
+        payload = body.length ? JSON.parse(body.toString("utf8")) : {};
         const [probe] = Array.isArray(payload?.input) ? payload.input : [];
         if (!alwaysUnavailable && payload.instructions === "只輸出數字 1。" && payload.input?.length === 1 &&
             probe?.role === "user" && probe.content?.length === 1 && probe.content[0]?.type === "input_text" && probe.content[0].text === "1") {
@@ -50,6 +51,8 @@ export async function startModelService(alwaysUnavailable: boolean) {
       requests++;
       if (prefix > 0) prefix--;
       else if (repeat) {
+        const reason = repeat.expect && inputFailure(repeat.expect, payload);
+        if (reason) { reject("故障階段：" + reason); reply.writeHead(422).end(); return; }
         hits++;
         if (hits > (repeat.maxRequests ?? 1)) {
           reject("故障階段收到超出預期的模型請求");

@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { Decisions } from "../../../server/triage.js";
 import { endReasonLabels, triageNoTaskLabels } from "../../../shared/status-glossary.js";
 import type { RecordInput } from "../ledger.js";
-import { basicFixture, command, reviewSteps, sumEvidence, type BasicFlowContext } from "./basic.js";
+import { basicFixture, command, editAndTest, reviewSteps, sumEvidence, type BasicFlowContext } from "./basic.js";
 import type { ModelStep } from "./model-upstream.js";
 import { signedGitHubPrMerged, signedLineMessage } from "./signed-events.js";
 
@@ -296,12 +296,10 @@ const sensitive: DocumentChange = {
 const requirement = (change: DocumentChange) => `在 ${change.path} 寫入「${change.content}」`;
 function editSteps(change: DocumentChange): ModelStep[] {
   // 檔名與內容均為本檔的固定驗收素材。
-  return [
-    command(
-      `mkdir -p "$(dirname '${change.path}')" && printf '%s\\n' '${change.content}' > '${change.path}' && cat '${change.path}'`, [requirement(change)],
-    ),
-    { kind: "text", output: [change.content], text: requirement(change) },
-  ];
+  return editAndTest(
+    `mkdir -p "$(dirname '${change.path}')" && printf '%s\\n' '${change.content}' > '${change.path}' && cat '${change.path}'`,
+    [requirement(change)], [change.content], requirement(change),
+  );
 }
 async function published(
   ctx: ConversationFlowContext,

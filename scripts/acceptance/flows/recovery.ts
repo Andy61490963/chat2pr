@@ -4,7 +4,7 @@ import { z } from "zod";
 import { discordId } from "../../../server/chat-platform.js";
 import type { Decisions } from "../../../server/triage.js";
 import { baselineFailurePlain, parseFailure } from "../../../shared/failure-text.js";
-import { basicFixture, command, discordChangeSteps, reviewSteps, type BasicFlowContext } from "./basic.js";
+import { basicFixture, editAndTest, discordChangeSteps, reviewSteps, type BasicFlowContext } from "./basic.js";
 import type { ModelFault } from "./model-service.js";
 import type { ModelStep } from "./model-upstream.js";
 import { discordTaskInteraction, signedGitHubPrMerged } from "./signed-events.js";
@@ -192,8 +192,8 @@ function request(projectId: string, second: boolean) {
   const prompt = [text, ...response.decisions[0].acceptance];
   return { packet, classify: { kind: "text", prompt: [sourceId, text], text: JSON.stringify(response) } satisfies ModelStep,
     review: reviewSteps(prompt, ["+  return (batches ?? []).reduce", '+test("票批為空值"'], "票批為空值"),
-    code: [command("sed -i 's/return batches.reduce/return (batches ?? []).reduce/' tickets.mjs && echo 'test(\"票批為空值\", () => assert.equal(countTickets(null), 0));' >> tickets.test.mjs && cat tickets.mjs tickets.test.mjs", prompt),
-      { kind: "text", output: ["return (batches ?? []).reduce", "assert.equal(countTickets(null), 0)"], text: "已處理空值票批並補上對應測試。" } satisfies ModelStep] };
+    code: editAndTest("sed -i 's/return batches.reduce/return (batches ?? []).reduce/' tickets.mjs && echo 'test(\"票批為空值\", () => assert.equal(countTickets(null), 0));' >> tickets.test.mjs && cat tickets.mjs tickets.test.mjs", prompt,
+      ["return (batches ?? []).reduce", "assert.equal(countTickets(null), 0)"], "已處理空值票批並補上對應測試。") };
 }
 
 async function submit(ctx: RecoveryFlowContext, work: ReturnType<typeof request>) {
@@ -275,9 +275,10 @@ async function baseline(ctx: RecoveryFlowContext, pending: Detail, work: ReturnT
   const repair = taskSchema.parse(await ctx.admin("POST", `/api/tasks/${id}/baseline-repair`, {}));
   assert(repair.baseline_repair && repair.id !== id && repair.summary.includes(brokenTest), "修復任務缺少原任務的失敗清單");
   const repairPending = await observe(ctx, repair.id, "awaiting_approval");
-  await ctx.setModelSteps([recoverySetupStep, command("sed -i 's/total - tickets/total + tickets/' tickets.mjs && cat tickets.mjs", [repair.title, brokenTest]),
-    { kind: "text", output: ["return batches.reduce((total, tickets) => total + tickets, 0)"], text: "已恢復票數加總。" },
-    ...reviewSteps([repair.title, brokenTest], ["-  return batches.reduce((total, tickets) => total - tickets", "+  return batches.reduce((total, tickets) => total + tickets"])]);
+  const repairPrompt = [repair.title, brokenTest, "完整測試全部通過，包含修改前就失敗的測試"];
+  await ctx.setModelSteps([recoverySetupStep, ...editAndTest("sed -i 's/total - tickets/total + tickets/' tickets.mjs && cat tickets.mjs", repairPrompt,
+      ["return batches.reduce((total, tickets) => total + tickets, 0)", brokenTest], "已恢復票數加總。"),
+    ...reviewSteps(repairPrompt, ["-  return batches.reduce((total, tickets) => total - tickets", "+  return batches.reduce((total, tickets) => total + tickets"])]);
   await approve(ctx, repairPending);
   const ready = await observe(ctx, repair.id, "ready");
   assert.equal(ready.task.base_sha, brokenSha);
@@ -312,7 +313,8 @@ async function hit(ctx: RecoveryFlowContext, label: string) {
 
 async function timeout(ctx: RecoveryFlowContext, variant: "resume" | "timeout-again",
   pending: Detail, work: ReturnType<typeof request>, inbox: Receiver) {
-  await ctx.setModelFault(work.code, { kind: "stall", maxRequests: variant === "resume" ? 1 : 2 });
+  await ctx.setModelFault(work.code, { kind: "stall", maxRequests: variant === "resume" ? 1 : 2,
+    expect: { prompt: work.review[0].prompt, reviewTests: work.review[0].reviewTests } });
   await approve(ctx, pending);
   await hit(ctx, "獨立審查的訂閱請求已抵達掛起的上游");
   // 第一個審查請求仍在等待自己的期限；只有新的請求會使用重新設定的回覆。
@@ -348,7 +350,7 @@ async function backoff(ctx: RecoveryFlowContext, pending: Detail, work: ReturnTy
   const schedule: Retry[] = [];
   const faults = [{ kind: "error", status: 502 }, { kind: "disconnect" }] as const;
   for (const [index, fault] of faults.entries()) {
-    await ctx.setModelFault([], { ...fault, maxRequests: 5 });
+    await ctx.setModelFault([], { ...fault, maxRequests: 5, expect: { prompt: work.code[0].prompt } });
     if (!index) await approve(ctx, pending);
     await hit(ctx, index ? "重試遭遇未完成的 Responses 串流" : "首次修改遭遇上游 502");
     const wait = await observe(ctx, pending.task.id, "queued", index + 1);
@@ -377,7 +379,7 @@ const permanent = {
 
 async function reject(ctx: RecoveryFlowContext, variant: keyof typeof permanent, pending: Detail, inbox: Receiver) {
   const { fault, reason } = permanent[variant];
-  await ctx.setModelFault([], fault);
+  await ctx.setModelFault([], { ...fault, expect: { prompt: [pending.task.summary] } });
   await approve(ctx, pending);
   await hit(ctx, `訂閱上游回應 ${fault.status}`);
   const view = await observe(ctx, pending.task.id, "failed");
@@ -388,7 +390,7 @@ async function reject(ctx: RecoveryFlowContext, variant: keyof typeof permanent,
 }
 
 async function quota(ctx: RecoveryFlowContext, pending: Detail, work: ReturnType<typeof request>, inbox: Receiver) {
-  await ctx.setModelFault([], { kind: "error", status: 429 });
+  await ctx.setModelFault([], { kind: "error", status: 429, expect: { prompt: work.code[0].prompt } });
   await approve(ctx, pending);
   await hit(ctx, "訂閱上游回應 429 並耗盡時段額度");
   const wait = await observe(ctx, pending.task.id, "budget_wait");

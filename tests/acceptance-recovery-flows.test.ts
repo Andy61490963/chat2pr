@@ -156,7 +156,7 @@ function quotaReplay() {
 it("額度耗盡與恢復經模型邊界切換，只有收到等待說明與後續 PR 才結案", async () => {
   const ctx = quotaReplay();
   await expect(runRecoveryFlow(14, ctx)).resolves.toMatchObject({ taskId: original, pr: 14 });
-  expect(ctx.setModelFault).toHaveBeenCalledWith([], { kind: "error", status: 429 });
+  expect(ctx.setModelFault).toHaveBeenCalledWith([], expect.objectContaining({ kind: "error", status: 429 }));
   const noHit = quotaReplay();
   noHit.modelFaultHits = async () => 0;
   await expect(runRecoveryFlow(14, noHit)).rejects.toThrow("429");

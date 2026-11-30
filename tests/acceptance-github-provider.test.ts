@@ -16,7 +16,7 @@ vi.mock("../server/config.js", () => ({
 }));
 
 async function serve(options?: Parameters<typeof createGitHubProvider>[0]) {
-  const { fixture, state, handler, readPr, commitFixture, mergeFixturePr, registerApp } = await createGitHubProvider(options);
+  const { fixture, state, handler, readPr, commitFixture, mergeFixturePr, registerApp, publications } = await createGitHubProvider(options);
   const server = createServer(handler);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -46,7 +46,7 @@ async function serve(options?: Parameters<typeof createGitHubProvider>[0]) {
     last_error: null, mode: "change", answer: null, created_at: "2026-01-01", updated_at: "2026-01-01",
   };
   return {
-    app, api, token, github, project, task, fixture, state, origin, readPr, commitFixture, mergeFixturePr,
+    app, api, token, publications, github, project, task, fixture, state, origin, readPr, commitFixture, mergeFixturePr,
     parts: github.parts(fixture.repo),
     async [Symbol.asyncDispose]() {
       await new Promise<void>((resolve, reject) => {
@@ -226,4 +226,29 @@ it("儲存庫內容與安裝權杖端點拒絕沒有授權的讀取及寫入", a
   for (const [method, path] of [["GET", repo], ["GET", repo + "/installation"], ["POST", "/app/installations/72001/access_tokens"], ["POST", repo + "/issues"]]) {
     expect((await fetch(peer.origin + path, { method })).status).toBe(401);
   }
+});
+
+it("結案稽核讀到 GitHub 實際收下的 Issue、PR 標題、本文及留言", async () => {
+  await using peer = await serve();
+  const { api, project, task, github, parts } = peer;
+  const marker = "ExampleAudit266";
+  const issue = await api.issues.create({ ...parts, title: "清點" + marker, body: "需求" + marker });
+  task.issue_number = issue.data.number;
+  task.base_sha = await github.base(project);
+  const pull = await github.publish(project, task, changes, "調整票務");
+  await api.pulls.update({ ...parts, pull_number: pull.number, title: "驗收" + marker, body: "說明" + marker });
+  await api.issues.createComment({ ...parts, issue_number: pull.number, body: "留言" + marker });
+  const matches = peer.publications().filter(value => value.includes(marker)).length;
+  expect(matches).toBe(5);
+});
+
+it("App 及安裝授權不可互換，另一個實例的安裝授權也不能使用", async () => {
+  await using one = await serve();
+  await using two = await serve();
+  const repo = "/repos/" + one.fixture.repo;
+  const installation = { authorization: "Bearer " + one.token };
+  expect((await fetch(one.origin + repo + "/installation", { headers: installation })).status).toBe(401);
+  expect((await fetch(two.origin + repo, { headers: installation })).status).toBe(401);
+  const app = await one.app.auth({ type: "app" }) as { token: string };
+  expect((await fetch(one.origin + repo, { headers: { authorization: "Bearer " + app.token } })).status).toBe(401);
 });

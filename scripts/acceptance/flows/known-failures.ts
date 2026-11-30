@@ -13,6 +13,12 @@ export function classifyFlowFailure(number: number, failure: FlowFailure | undef
   return signatures.find(entry => entry.number === number && entry.step === failure?.step && entry.cause === failure.cause)?.issue;
 }
 
-export function flowExitCode(results: readonly boolean[]) {
-  return results.every(Boolean) ? 0 : 1;
+export function flowVerdict(number: number, passed: boolean, failure?: FlowFailure, signatures = confirmed) {
+  if (passed) return { status: "passed", label: "通過" } as const;
+  const issue = classifyFlowFailure(number, failure, signatures);
+  return { status: "failed", label: issue ? `已知失敗（#${issue}）` : "失敗" } as const;
+}
+
+export function flowExitCode(results: readonly ReturnType<typeof flowVerdict>[]) {
+  return results.every(result => result.status === "passed") ? 0 : 1;
 }

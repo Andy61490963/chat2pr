@@ -80,6 +80,7 @@ type Run = View["runs"][number];
 type Mode = "query" | "change";
 type Channel = "line" | "discord" | "thread";
 type Context = { ctx: BasicFlowContext; controls: OperationsControls };
+const stopDeadlineMs = 2_000 + 20_000;
 const correctTotal = /(?:^|[^\d])5\s*張/u;
 
 async function deliver(ctx: BasicFlowContext, request: SignedWebhookRequest) {
@@ -93,7 +94,7 @@ async function start(
   title: string,
   channel: Channel = "line",
   mode: Mode = "query",
-  hold = false,
+  end: "answer" | "longCommand" | "classification" = mode === "query" ? "answer" : "classification",
 ) {
   const messageId = String(100000000000000000n + BigInt(index));
   const source = channel === "line" ? messageId : discordId(messageId);
@@ -145,7 +146,7 @@ async function start(
   const offset = (await ctx.groupMessages(destination)).length;
   const prompt = [quote.quote, ...response.decisions[0].acceptance];
   const steps: ModelStep[] = [{ kind: "text", prompt: [source, quote.quote], text: JSON.stringify(response) }];
-  if (hold)
+  if (end === "longCommand")
     steps.push({
       kind: "tool",
       prompt, name: "exec_command",
@@ -155,7 +156,7 @@ async function start(
         yield_time_ms: 60000,
       },
     });
-  if (mode === "query" && !hold && index !== 182) steps.push(...lineQuerySteps(ctx.projectId, prompt).slice(1));
+  if (end === "answer") steps.push(...lineQuerySteps(ctx.projectId, prompt).slice(1));
   await controls.setModelSteps(steps);
   if (channel === "line") {
     await deliver(
@@ -301,7 +302,7 @@ async function interrupt(c: Context, action: "cancel" | "message_edit" | "unsend
   const { ctx, controls } = c;
   const edit = action === "message_edit";
   const title = { cancel: "取消票數調查", message_edit: "編輯票數需求", unsend: "撤回票數來源" }[action];
-  const task = await start(c, index, title, edit ? "discord" : "line", "query", true);
+  const task = await start(c, index, title, edit ? "discord" : "line", "query", "longCommand");
   const run = await activeCode(ctx, task);
   assert(await controls.containerExists(run.containerId), "中止事件前找不到原容器");
   // 成員把原指令改成一般文字。指令頻道仍會使舊來源失效，且不另開第二輪判讀。
@@ -353,12 +354,12 @@ async function interrupt(c: Context, action: "cancel" | "message_edit" | "unsend
     (v) => v.task.status === expected && !!v.runs[0]?.completed_at,
   );
   await ctx.poll("確認原工作容器已移除", async () => {
-    assert(Date.now() - eventAt <= 22_000, "容器停止超過期限");
+    assert(Date.now() - eventAt <= stopDeadlineMs, "容器停止超過期限");
     return await controls.containerExists(run.containerId) ? undefined : true;
   });
   const removedAt = Date.now();
   const completedAt = Date.parse(v.runs[0].completed_at!);
-  assert(completedAt >= eventAt && completedAt - eventAt <= 22_000 && removedAt - eventAt <= 22_000, "原執行清理超過期限");
+  assert(completedAt >= eventAt && completedAt - eventAt <= stopDeadlineMs && removedAt - eventAt <= stopDeadlineMs, "原執行清理超過期限");
   const timing = action + " 事件 " + new Date(eventAt).toISOString() + "，執行清理 " + v.runs[0].completed_at + "，容器移除確認 " + new Date(removedAt).toISOString();
   assert.equal(v.runs.length, 1, "中止後另開了執行");
   assert.equal(v.runs[0].id, run.id, "清理了其他執行");
@@ -389,7 +390,7 @@ async function interrupt(c: Context, action: "cancel" | "message_edit" | "unsend
 }
 
 async function restart(c: Context) {
-  const task = await start(c, 161, "重啟期間的票數調查", "line", "query", true);
+  const task = await start(c, 161, "重啟期間的票數調查", "line", "query", "longCommand");
   const old = await activeCode(c.ctx, task);
   // 重啟若觸發暫時性錯誤，排程可使用同一需求版本真正重新查詢。
   await c.controls.setModelSteps(lineQuerySteps(c.ctx.projectId, [line.text, "回答票數並引用程式"]).slice(1));
@@ -408,6 +409,7 @@ async function restart(c: Context) {
   const recovered = v.runs.find((r) => r.id === old.id);
   assert(recovered?.completed_at && recovered.version === old.version, "重啟前的執行尚未回收");
   assert.equal(v.task.status, "answered", "執行器重啟後沒有自動重試並成功回答");
+  assert.equal(v.task.version, old.version, "重啟後自動重試的需求版本改變");
   assert.equal(v.runs.length, 2, "重啟後應有一次新的執行");
   assert.equal(recovered.outcome, "queued", "中斷的執行沒有排定重試");
   assert.notEqual(v.runs[0].id, old.id, "舊執行冒充重試");
@@ -499,7 +501,7 @@ async function daily(c: Context) {
   assert.equal(state.usage.runs_today, 1, "本案須由一筆真正完成的執行用完當日次數");
   await c.controls.putSettings({ ...state.settings, daily_runs: 1 });
   // 提高上限會提前解除等待；這個設定隨案例專屬實例清理。
-  const task = await start(c, 182, "第二批票數核算");
+  const task = await start(c, 182, "第二批票數核算", "line", "query", "classification");
   const v = await task.until("每日次數用完，工作已保留", (v) => v.task.status === "budget_wait");
   assert.match(v.task.last_error ?? "", /今日執行次數.*上限/, "等候原因不是每日次數上限");
   assert.equal(v.runs.length, 0, "超額工作已建立執行");

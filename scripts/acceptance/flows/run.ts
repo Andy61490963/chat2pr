@@ -4,7 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { selectFlowCases } from "./catalog.js";
-import { classifyFlowFailure, flowExitCode, type FlowFailure } from "./known-failures.js";
+import { flowVerdict, flowExitCode, type FlowFailure } from "./known-failures.js";
 import { expiredCase } from "./script-control.js";
 import type { ModelStep } from "./model-upstream.js";
 import type { ModelFault } from "./model-service.js";
@@ -91,7 +91,7 @@ async function main() {
   const controller = new AbortController();
   const cancel = () => controller.abort();
   process.once("SIGINT", cancel); process.once("SIGTERM", cancel);
-  const passed: boolean[] = [];
+  const results: ReturnType<typeof flowVerdict>[] = [];
   try {
     for (const item of cases) {
       controller.signal.throwIfAborted();
@@ -109,7 +109,7 @@ async function main() {
         outcome = await drive(stack, item.number, fault, model, canaries, controller.signal);
         try { model?.verify(); } catch (error) {
           const reason = error instanceof Error ? error.message : "模型劇本未完成";
-          outcome = { ...outcome, passed: false, failure: undefined, detail: !outcome.passed && !reason.startsWith("模型劇本第") ? reason + "\n" + outcome.detail : reason };
+          outcome = { ...outcome, passed: false, failure: undefined, detail: !outcome.passed && !model?.failed.aborted ? reason + "\n" + outcome.detail : reason };
         }
       } catch (error) {
         outcome = { passed: false, detail: error instanceof Error ? error.message : "流程中斷" };
@@ -119,12 +119,11 @@ async function main() {
       }
       const detail = redactCredentials(canaries.reduce((text, key) => text.replaceAll(key, "[已遮蔽]"), outcome.detail));
       const elapsed = Math.round((performance.now() - start) / 1000);
-      const known = !outcome.passed && !fault && !real ? classifyFlowFailure(item.number, outcome.failure) : undefined;
-      const verdict = outcome.passed ? "通過" : known ? `已知失敗（#${known}）` : "失敗";
-      await ledger.append({ ...row, status: outcome.passed ? "passed" : "failed", references: outcome.references, detail: `${verdict}；${elapsed} 秒；${detail}` });
-      console.log(`${item.id} ${verdict}（${elapsed} 秒）\n${detail}`);
-      passed.push(outcome.passed);
-      process.exitCode = flowExitCode(passed);
+      const verdict = flowVerdict(item.number, outcome.passed, fault || real ? undefined : outcome.failure);
+      await ledger.append({ ...row, status: verdict.status, references: outcome.references, detail: `${verdict.label}；${elapsed} 秒；${detail}` });
+      console.log(`${item.id} ${verdict.label}（${elapsed} 秒）\n${detail}`);
+      results.push(verdict);
+      process.exitCode = flowExitCode(results);
     }
   } finally { process.off("SIGINT", cancel); process.off("SIGTERM", cancel); console.log(`驗收總耗時 ${Math.round((performance.now() - started) / 1000)} 秒（不含排隊）`); }
 }
