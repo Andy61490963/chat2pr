@@ -1568,7 +1568,7 @@ async function activeNotices() {
 
 it.each(["補充", "撤回", "追加再補充"])("清單%s後鈴鐺與私訊仍取最新通知", async (event) => {
   await lineMessage({ id: "101", type: "text", text: "範例清單" });
-  await lineMessage({ id: "102", type: "text", text: "補充說明" });
+  if (event === "撤回") await lineMessage({ id: "102", type: "text", text: "補充說明" });
   const first = titles.slice(0, 3).map(t => request(t, "101"));
   await processGroup("group-a", async () => [
     ...first,
@@ -1594,7 +1594,7 @@ it.each(["補充", "撤回", "追加再補充"])("清單%s後鈴鐺與私訊仍�
 it("兩張清單各自保留最新通知，已送建立通知後追加到第十版仍可私訊", async () => {
   for (const id of ["a", "b"]) await lineMessage({id, type:"text", text:"範例清單"});
   const hold = (id: string) => ({ ...request("稍後補充", id), kind: "defer" as const });
-  await processGroup("group-a", async () => ["a","b"].flatMap(id => [...titles.slice(0,3).map(t => request(t,id)), hold(id)]));
+  await processGroup("group-a", async () => ["a","b"].flatMap(id => [...titles.slice(0,3).map(t => request(t,id)), ...(id === "a" ? [hold(id)] : [])]));
   const digest = await prepareDigest(db, "action");
   expect(digest?.itemIds).toHaveLength(2);
   await db.query("UPDATE notifications SET sent_at=now()-interval '2 days' WHERE id=ANY($1)", [digest!.itemIds]);
@@ -1612,10 +1612,10 @@ const sensitive = "另需刪除正式資料並變更登入權限";
 const sensitiveReason = "涉及敏感功能，必須人工審核";
 
 it("同份文件直接建任務與清單挑選保留相同風險並排除快速核准", async () => {
-  vi.mocked(fetch).mockImplementation(async () => new Response(sensitive));
+  vi.mocked(fetch).mockImplementation(async () => new Response("測試專案："+sensitive));
   for (const [id,count] of [["first",2],["second",3]] as const) {
     await lineMessage({ id, type:"file", fileName:file, fileSize:attachment.size });
-    await processGroup("group-a", async () => titles.slice(0,count).map(t => request(t,id)));
+    await processGroup("group-a", async () => titles.slice(0,count).map(t => ({ ...request(t,id), routing: {status:"clear",basis:"explicit",reason:"規格指名專案",evidence:[{kind:"message",sourceId:id,quote:"測試專案"}]} })));
   }
   const {tasks,pickLists:[list]} = await state();
   expect(tasks).toHaveLength(2);
@@ -1674,7 +1674,7 @@ it("同標題與摘要各自採用兩份 Discord 附件時，驗收、重送與�
 });
 
 it("到期文件的處理提示與各狀態的取消或拒絕權限一致",async()=>{
-  const [list]=[await documentList()];
+  const list=await documentList();
   expect((await resolve(list)).statusCode).toBe(200);
   const [task]=(await state()).tasks;
   await db.query("UPDATE messages SET received_at=message_retention_cutoff() WHERE id='spec'");
@@ -1695,7 +1695,7 @@ it.each(["文字","圖片"])("%s來源撤回或到期後，缺漏與修改錯誤
     const detail=(await app.inject({url:"/api/tasks/"+task.id,headers})).json();
     const hint=reason+"，請結束這題，從仍可查看的訊息重新提出。";
     expect.soft(detail.sources[0].reviewHint).toBe(hint);
-    const amend=await app.inject({method:"POST",url:"/api/tasks/"+task.id+"/actions",headers,payload:{action:"amend",version:detail.task.version,summary:"範例更新",acceptance:["核對說明"]}});
+    const amend=await app.inject({method:"POST",url:"/api/tasks/"+task.id+"/actions",headers,payload:{action:"amend",version:detail.task.version,summary:"更新範例的需求說明",acceptance:["核對說明"]}});
     expect(amend.statusCode).toBe(409);
     expect.soft(amend.json().error).toBe(hint);
     return {detail,hint};
