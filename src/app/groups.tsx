@@ -601,7 +601,7 @@ function GroupCard({
               <h3 className="font-semibold">{stopped ? groupLabels.stopped : groupLabels.error}（連續失敗 {g.triage_failures} 次）</h3>
               <p>{current ? triageReason(current) : noTriageDiagnostic}</p>
               {g.triage_pending != null && <p>仍有 {g.triage_pending} 則訊息等待。</p>}
-              <p>{current ? triageNextStep[current.code] : legacyTriageStep}</p>
+              <p>{current ? triageNextStep(current) : legacyTriageStep}</p>
               {stopped && <Button size="sm" variant="outline" className="min-h-11" disabled={busy}
                 onClick={() => void run(() => request(`/api/groups/${g.id}/retry`, "POST"), "已重新排入辨識")}>
                 重新辨識

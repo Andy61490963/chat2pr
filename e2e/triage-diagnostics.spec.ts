@@ -84,6 +84,14 @@ for (const width of [375, 1440]) {
   });
 }
 
+test("群組判讀遇到訂閱額度上限時說明何時手動重新辨識", async ({ page }) => {
+  const quota = { ...failure, stage: "model", code: "upstream_failure", upstreamKind: "quota" };
+  await mockDashboard(page, { state: { groups: [{ ...stopped, triage_last_stop: quota, triage_recent: [quota] }] } });
+  await page.goto("/groups");
+  await page.getByRole("button", { name: new RegExp(group.name) }).press("Enter");
+  await expect(page.getByRole("dialog").getByText(/額度恢復後再手動重新辨識/)).toBeVisible();
+});
+
 test("引擎離線時顯示執行器狀態與連線代碼", async ({ page }) => {
   const { missing, ...batch } = failure;
   const engine = { ...batch, stage: "model", code: "service_unavailable", runnerStatus: 500, connectionCode: "ENOENT" };

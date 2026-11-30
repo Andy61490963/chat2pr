@@ -95,5 +95,5 @@ export async function recordTriageFailure(db: Database, line: Line, groupId: str
   });
   if (row?.triage_failures === 3)
     await line.notify(null, "triage", `triage:${groupId}:${d.batchId}`,
-      `群組「${row.name}」已停止判讀。原因：${triageReason(d)}。仍有 ${row.pending} 則訊息等待。${triageNextStep[d.code]} 批次編號：${d.batchId}`);
+      `群組「${row.name}」已停止判讀。原因：${triageReason(d)}。仍有 ${row.pending} 則訊息等待。${triageNextStep(d)} 批次編號：${d.batchId}`);
 }

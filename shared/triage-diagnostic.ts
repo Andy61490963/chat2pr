@@ -30,7 +30,7 @@ export const triageReasons = {
   unknown: "未知原因",
 } as const;
 export type TriageCode = keyof typeof triageReasons;
-export const triageNextStep: Record<TriageCode, string> = {
+const nextSteps: Record<TriageCode, string> = {
   missing_sources: "請查看漏判的來源類型與數量。手動重新辨識可能成功，也可能再次漏判。",
   image_observations: "請查看備妥的張數及觀察漏掉、多出、重複的筆數，將這些數字與批次編號提供給維護者。",
   invalid_output: "請查看批次的回覆格式與欄位錯誤，再將批次編號提供給維護者。",
@@ -53,6 +53,20 @@ export const triageNextStep: Record<TriageCode, string> = {
   worker_image_invalid: "請維護者以目前版本重建工作映像，再重新辨識。",
   unknown: "請將批次編號及發生時間交給維護者查核。",
 };
+const usageSteps: Partial<Record<UpstreamFailure["kind"], string>> = {
+  quota: "請在系統頁查看訂閱額度，額度恢復後再手動重新辨識。",
+  quota_unavailable: "請先在系統頁確認能讀取訂閱額度，且額度可用後再手動重新辨識。",
+  usage_limit: "請將批次編號提供給維護者，核對本次工作用量上限。",
+  request_limit: "請將批次編號提供給維護者，核對請求的大小與輸入用量。",
+  response_limit: "請將批次編號提供給維護者，核對訂閱代理的回應大小上限。",
+  frame_limit: "請將批次編號提供給維護者，核對回應串流的單一事件大小上限。",
+  output_limit: "請將批次編號提供給維護者，核對本次工作的輸出用量上限。",
+  tool_limit: "請將批次編號提供給維護者，核對工具宣告數量上限。",
+};
+export function triageNextStep(d: { code: TriageCode } & TriageEvidence) {
+  if (d.code === "upstream_failure" && d.upstreamKind) return usageSteps[d.upstreamKind] ?? nextSteps[d.code];
+  return nextSteps[d.code];
+}
 export type SourceCounts = Record<"text" | "image" | "document" | "other", number>;
 export const connectionCodes = ["TIMEOUT", "ETIMEDOUT", "UND_ERR_HEADERS_TIMEOUT", "ECONNRESET", "ECONNREFUSED", "EPIPE", "EAI_AGAIN", "ENOTFOUND", "ENOENT"] as const;
 export const parseConnectionCode = (value: unknown) => connectionCodes.find(code => code === value);

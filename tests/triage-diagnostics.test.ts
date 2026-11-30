@@ -4,6 +4,7 @@ import { createHmac } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { db, fixture, reset, session, testUrl } from "./helpers.js";
 import { buildApp } from "../server/app.js";
+import { modelFailure } from "../server/triage-diagnostic.js";
 import { runTriageJob } from "../server/jobs.js";
 import { Budget } from "../server/budget.js";
 import { HttpRunner } from "../server/execution.js";
@@ -343,6 +344,22 @@ it.each([
   await expect(service(new CodexClassifier({ upload: async () => {}, call })).process(group)).rejects.toThrow();
   expect(call).not.toHaveBeenCalled();
   expect((await state()).groups[0]).toMatchObject({ triage_pending: 1, triage_recent: [{ stage: "images", code }] });
+});
+
+it.each([
+  ["quota", "額度恢復後再手動重新辨識"], ["quota_unavailable", "確認能讀取訂閱額度"],
+  ["usage_limit", "工作用量上限"], ["request_limit", "請求的大小與輸入用量"],
+  ["response_limit", "回應大小上限"], ["frame_limit", "單一事件大小上限"],
+  ["output_limit", "輸出用量上限"], ["tool_limit", "工具宣告數量上限"],
+])("訂閱用量類別 %s 的管理讀數和停止通知說明對應處理步驟", async (kind, action) => {
+  await ingest([{ type: "text", id: "txt", text: privateText }]);
+  await db.query("UPDATE groups SET first_pending_at=now()-interval '6 minutes',triage_failures=2");
+  const failure = modelFailure({ upstreamFailure: { kind } });
+  await expect(runTriageJob(db, service({ classify: async () => { throw failure; } }), group)).rejects.toBe(failure);
+  const notice = await db.one<{ text: string }>("SELECT text FROM notifications WHERE kind='triage'");
+  expect(notice.text.split("仍有")[1]).toContain(action);
+  const reading = (await systemHealth(db, true)).find(r => r.name === "triage");
+  expect(reading?.detail).toContain(action);
 });
 
 it("寫入前發現決定欄位不符時只留下決定與固定驗證代碼", async () => {
