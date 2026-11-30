@@ -1413,17 +1413,10 @@ export class Triage {
       };
       for (const d of decisions) {
         const pickRoot = pickByDecision.get(d);
-        let sourceIds = d.sourceIds;
-        if (pickRoot || d.relatedListItemId) {
-          const cited = citations.get(d) ?? d.sourceIds;
-          const selected = new Set([
-            ...cited, ...(d.contextSourceIds ?? []), ...(d.imageSourceIds ?? []),
-            ...messages.filter(m => cited.includes(m.id) && m.quoted_id).map(m => m.quoted_id),
-          ]);
-          const itemSources = d.sourceIds.filter(id => selected.has(id));
-          const textAncestor = pickRoot && !documentEvidence.size ? [pickRoot] : [];
-          sourceIds = [...new Set([...textAncestor, ...itemSources])];
-        }
+        const sourceIds = pickRoot && !documentEvidence.size
+          ? [...new Set([pickRoot, ...d.sourceIds])]
+          : d.sourceIds;
+        const documents = sourceIds.flatMap(id => documentEvidence.get(id) ?? []);
         const unsupported = messages.filter(
           (m) =>
             sourceIds.includes(m.id) &&
@@ -1751,7 +1744,7 @@ export class Triage {
                 : [],
             ),
             evidence: [
-              ...sourceIds.flatMap((id) => documentEvidence.get(id) ?? []),
+              ...documents,
               ...(lookup?.hits ?? []).flatMap((h) =>
                 selected.has(h.id) && ["message", "image"].includes(h.kind)
                   ? [{
@@ -1862,6 +1855,7 @@ export class Triage {
               hold ? null : "系統規則",
             ],
           );
+          await recordContextEvidence(c, t.id, "triage-selected", documents.filter(doc => !related.source_ids.includes(doc.source_id)));
           await saveTaskImageRefs(c, t, messages);
           await this.db.audit(
             t.id,
@@ -1979,6 +1973,7 @@ export class Triage {
               manual ? null : "系統規則",
             ],
           );
+          await recordContextEvidence(c, t.id, "triage-selected", documents);
           await saveTaskImageRefs(c, t, messages);
           if (manual) await approvalNotice(c, t);
           if (manual && t.question) await askInGroup(c, t);

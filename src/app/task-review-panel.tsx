@@ -34,6 +34,7 @@ import {
   DescriptionList,
 } from "@/components/ui/description-list";
 import {
+  Checkbox,
   Label,
   Tabs,
   TabsContent,
@@ -1498,15 +1499,18 @@ export function TaskReviewPanel({
               {reviewSources.length > 0 && (
                 <fieldset className="flex flex-col gap-2">
                   <legend className="text-sm font-medium">來源已變更，請檢視目前正文</legend>
-                  {reviewSources.map((source) => (
-                    <p key={source.id} className="whitespace-pre-wrap break-words text-sm">{source.text}</p>
-                  ))}
+                  <div role="region" aria-label="變更後的來源正文" tabIndex={0}
+                    className="flex max-h-40 flex-col gap-2 overflow-y-auto rounded-md bg-muted px-2 py-1.5 focus-visible:ring-2 focus-visible:ring-ring">
+                    {reviewSources.map((source) => (
+                      <p key={source.id} className="whitespace-pre-wrap wrap-anywhere text-sm">{source.text}</p>
+                    ))}
+                  </div>
                   {admin ? (
-                    <label className="flex min-h-11 items-center gap-2 text-sm">
-                      <input type="checkbox" checked={reviewed}
-                        onChange={(e) => setCheckedReview(e.target.checked ? reviewKey : null)} />
+                    <Label className="flex min-h-11 items-center gap-2" htmlFor="confirm-source-review">
+                      <Checkbox id="confirm-source-review" checked={reviewed}
+                        onCheckedChange={(value) => setCheckedReview(value === true ? reviewKey : null)} />
                       我已檢視上述來源，採用目前版本
-                    </label>
+                    </Label>
                   ) : <p className="text-sm">請管理者檢視並確認變更的來源。</p>}
                 </fieldset>
               )}

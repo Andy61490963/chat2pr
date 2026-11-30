@@ -1,3 +1,4 @@
+import { changedSourceHashes } from "./task-context.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Database, DbClient } from "./db.js";
@@ -194,17 +195,8 @@ export async function validateTaskSources(
   const task = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [taskId]);
   if (!task || task.version !== version)
     throw new AppError(409, "需求來源版本已更新");
-  const invalid = await db.one<{ reason: string }>(
-    `SELECT CASE WHEN m.id IS NULL THEN '來源訊息不存在或不屬於此群組'
-    WHEN m.revoked THEN '來源訊息已撤回' WHEN m.received_at<=message_retention_cutoff() THEN '來源訊息已到期'
-    ELSE '採用的歷史文字內容已變更' END AS reason
-    FROM unnest($1::text[]) s(id) LEFT JOIN messages m ON m.id=s.id AND m.group_id=$2
-    WHERE m.id IS NULL OR m.revoked OR m.received_at<=message_retention_cutoff()
-      OR EXISTS(SELECT 1 FROM task_context_evidence e WHERE e.task_id=$3 AND e.version=$4 AND e.phase='triage-selected' AND e.source_kind='message'
-        AND e.source_id=s.id AND (m.text IS NULL OR e.source_hash IS DISTINCT FROM encode(sha256(convert_to(m.text,'UTF8')),'hex'))) LIMIT 1`,
-    [task.source_ids, task.group_id, taskId, version],
-  );
-  if (invalid) throw new AppError(409, invalid.reason + "，請重新確認需求");
+  if ((await changedSourceHashes(db.pool, task, false)).size)
+    throw new AppError(409, "採用的歷史文字內容已變更，請重新確認需求");
 }
 export async function getTaskImages(
   db: Database,

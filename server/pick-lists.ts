@@ -314,7 +314,10 @@ export async function updatePickItem(
         [...prior.images, ...item.images].map((image) => [image.id, image]),
       ).values(),
     ],
-    evidence: [...prior.evidence, ...item.evidence],
+    evidence: [
+      ...prior.evidence,
+      ...item.evidence.filter(e => e.mechanism !== "direct" || !prior.source_ids.includes(e.source_id)),
+    ],
   };
   await c.query(
     "UPDATE pick_lists SET items=$2,version=version+1 WHERE id=$1",

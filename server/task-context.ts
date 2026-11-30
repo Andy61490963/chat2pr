@@ -1,3 +1,4 @@
+import type { Task } from "../shared/types.js";
 import { AppError } from "./policy.js";
 import type { Database, DbClient } from "./db.js";
 import type {
@@ -18,33 +19,51 @@ export const pendingSourceReview = `CASE WHEN EXISTS (
     AND e.source_id=m.id AND e.source_hash IS DISTINCT FROM ${messageHash})
   THEN ${readableToken} END`;
 
-export async function confirmedSourceHashes(
+/** 執行前與人工確認都從任務的實際來源出發。只有人工升版需要鎖住正文。 */
+export async function changedSourceHashes(
   c: DbClient,
-  taskId: string,
-  version: number,
-  group: string,
-  seen: { id: string; token: string }[],
+  task: Task,
+  lock: boolean,
 ) {
   const { rows } = await c.query<{
     id: string;
+    unavailable: string | null;
     old_hash: string | null;
     hash: string | null;
     token: string | null;
+    selected: boolean;
   }>(
-    `SELECT e.source_id AS id,e.source_hash AS old_hash,s.hash,s.token
-     FROM task_context_evidence e LEFT JOIN LATERAL (
-       SELECT ${messageHash} AS hash, ${readableToken} AS token FROM messages m
-       WHERE m.id=e.source_id AND m.group_id=$3 FOR SHARE
-     ) s ON true WHERE e.task_id=$1 AND e.version=$2 AND ${selectedText} ORDER BY e.source_id`,
-    [taskId, version, group],
+    `SELECT s.id, CASE WHEN m.id IS NULL THEN '來源訊息不存在或不屬於此群組'
+       WHEN m.revoked THEN '來源訊息已撤回' WHEN m.received_at<=message_retention_cutoff() THEN '來源訊息已到期'
+       END AS unavailable, e.source_id IS NOT NULL AS selected, e.source_hash AS old_hash,
+       CASE WHEN e.source_id IS NOT NULL THEN ${messageHash} END AS hash,
+       CASE WHEN e.source_id IS NOT NULL THEN ${readableToken} END AS token
+     FROM unnest($1::text[]) s(id)
+     LEFT JOIN LATERAL (SELECT id,text,revoked,received_at,document_error,content_revision FROM messages
+       WHERE id=s.id AND group_id=$2 ${lock ? "FOR SHARE" : ""}) m ON true
+     LEFT JOIN task_context_evidence e ON e.task_id=$3 AND e.version=$4 AND e.source_id=s.id AND ${selectedText}
+     ORDER BY s.id`,
+    [task.source_ids, task.group_id, task.id, task.version],
   );
   const changed = new Map<string, { token: string; hash: string }>();
   for (const source of rows) {
+    if (source.unavailable)
+      throw new AppError(409, source.unavailable + "，請重新確認需求");
+    if (!source.selected) continue;
     if (!source.hash || !source.token)
-      throw new AppError(409, "來源已撤回、到期或無法讀取，請重新檢視需求");
+      throw new AppError(409, "採用的來源正文無法讀取，請重新檢視需求");
     if (source.hash !== source.old_hash)
       changed.set(source.id, { token: source.token, hash: source.hash });
   }
+  return changed;
+}
+
+export async function confirmedSourceHashes(
+  c: DbClient,
+  task: Task,
+  seen: { id: string; token: string }[],
+) {
+  const changed = await changedSourceHashes(c, task, true);
   const reviewed = new Map(seen.map((s) => [s.id, s.token]));
   if (
     reviewed.size !== seen.length ||

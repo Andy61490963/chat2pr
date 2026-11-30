@@ -539,7 +539,7 @@ export class Tasks {
       } else if (action === "amend") {
         const a = Amendment.parse(body);
         if (a.sourceReview?.length && channel !== "dashboard") throw new AppError(403, "請到看板確認變更的來源");
-        const hashes = await confirmedSourceHashes(c, id, version, t.group_id, a.sourceReview ?? []);
+        const hashes = await confirmedSourceHashes(c, t, a.sourceReview ?? []);
         if (t.last_error?.startsWith("AI 等你回答")) {
           assertContextText(a.summary);
           for (const value of a.acceptance) assertContextText(value);
