@@ -131,6 +131,7 @@ it("正式 Octokit 以合成 RSA 取得安裝授權，HttpRunner 把指定版本
   const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
   fixture.githubPrivateKey = keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const github = await createGitHubProvider();
+  github.registerApp("26601", keys.publicKey);
   let signed = false;
   const githubOrigin = await listen((req, res) => {
     if (req.url === "/app/installations/" + github.fixture.installationId + "/access_tokens") {
@@ -157,6 +158,7 @@ it("正式 Octokit 以合成 RSA 取得安裝授權，HttpRunner 把指定版本
     validation_error: null, created_at: "2026-01-01",
   };
   const client = new GitHub();
+  expect(await client.repos()).toContainEqual(expect.objectContaining({ full_name: project.repo }));
   const sha = await client.base(project);
   expect(sha).toBe(github.fixture.baseSha);
   expect(runner.prepareSource).toBeUndefined();
@@ -166,7 +168,7 @@ it("正式 Octokit 以合成 RSA 取得安裝授權，HttpRunner 把指定版本
   expect(uploads[0]).toMatchObject({
     path: "/prepare?runId=lantern-run&image=lantern-worker", type: "application/octet-stream", authorized: true,
   });
-  const expected = await fetch(githubOrigin + "/repos/" + project.repo + "/tarball/" + sha);
+  const expected = await fetch(githubOrigin + "/repos/" + project.repo + "/tarball/" + sha, { headers: { authorization: "Bearer " + github.token } });
   expect(expected.status).toBe(200);
   expect(uploads[0].bytes).toEqual(Buffer.from(await expected.arrayBuffer()));
   expect(gunzipSync(uploads[0].bytes).includes(Buffer.from("tickets.test.mjs"))).toBe(true);

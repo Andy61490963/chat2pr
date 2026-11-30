@@ -1,5 +1,9 @@
+import { basicFixture, specification } from "./basic.js";
 import Fastify from "fastify";
-import { Agent, fetch as discordFetch } from "undici";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { z, ZodError } from "zod";
 import { discordId } from "../../../server/chat-platform.js";
 import { instanceName } from "../../../server/config.js";
@@ -29,7 +33,33 @@ const productionPorts = new Set([
   "5439",
 ]);
 // 直接連到已核對的數字位址，忽略程序或呼叫端設定的 HTTP 代理。
-const direct = { dispatcher: new Agent(), redirect: "error" } as const;
+function localRequest(request: Request): Promise<Response> {
+  const url = localUrl(new URL(request.url));
+  return new Promise((resolve, reject) => {
+    const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+    const outgoing = send(url, { method: request.method, headers: Object.fromEntries(request.headers),
+      signal: request.signal, agent: false }, incoming => {
+      const status = incoming.statusCode ?? 500;
+      if ([301, 302, 303, 307, 308].includes(status)) {
+        incoming.destroy();
+        reject(new Error("驗收路由拒絕重新導向"));
+        return;
+      }
+      const headers = new Headers();
+      for (const [key, values] of Object.entries(incoming.headersDistinct)) {
+        for (const value of values ?? []) headers.append(key, value);
+      }
+      const empty = request.method === "HEAD" || [204, 205, 304].includes(status);
+      if (empty) incoming.resume();
+      const response = new Response(empty ? null : Readable.toWeb(incoming) as ReadableStream<Uint8Array>, { status, headers });
+      Object.defineProperty(response, "url", { value: url.href });
+      resolve(response);
+    });
+    outgoing.on("error", reject);
+    if (request.body) void pipeline(Readable.fromWeb(request.body as import("node:stream/web").ReadableStream<Uint8Array>), outgoing).catch(reject);
+    else outgoing.end();
+  });
+}
 
 function isLoopback(url: URL) {
   return (
@@ -66,7 +96,6 @@ export function createAcceptanceFetch(
   origins: AcceptanceOrigins,
 ): typeof fetch {
   requireAcceptance();
-  const transport = globalThis.fetch;
   const chat = localOrigin(origins.chatOrigin);
   const github = localOrigin(origins.githubOrigin);
   const archive = localOrigin(origins.archiveOrigin);
@@ -91,7 +120,7 @@ export function createAcceptanceFetch(
       const tarball =
         source.origin === "https://api.github.com" &&
         /^\/repos\/[^/]+\/[^/]+\/tarball(?:\/|$)/.test(source.pathname);
-      let origin = tarball ? (archive ?? github) : routes.get(source.origin);
+      let origin = tarball ? (archive ?? github) : (source.origin === "https://cdn.discordapp.com" ? (source.pathname === specification.path && request.method === "GET" && !source.search ? chat : undefined) : routes.get(source.origin));
       if (
         source.origin === "https://github.com" &&
         source.pathname === "/login/oauth/access_token" &&
@@ -105,7 +134,7 @@ export function createAcceptanceFetch(
       target.pathname = source.pathname;
       target.search = source.search;
     }
-    return transport(new Request(target, request), direct);
+    return localRequest(new Request(target, request));
   };
 }
 
@@ -122,11 +151,11 @@ export interface ChatDelivery {
 
 const identifier = z.string().min(1);
 const lineMessages = z
-  .array(z.object({ type: z.literal("text"), text: identifier }))
+  .array(z.object({ type: z.literal("text"), text: identifier.max(5000) }))
   .min(1)
   .max(5);
 const discordMessage = z.object({
-  content: z.string(),
+  content: z.string().min(1).max(2000),
   flags: z.number().int().optional(),
   nonce: z.string().optional(),
   enforce_nonce: z.boolean().optional(),
@@ -142,8 +171,12 @@ interface DiscordInteraction {
 export async function startChatProvider() {
   requireAcceptance();
   const app = Fastify({ logger: false });
-  app.addHook("onRequest", async () => {
+  app.addHook("onRequest", async (req, res) => {
     requireAcceptance();
+    const path = req.url.split("?")[0];
+    const auth = req.headers.authorization;
+    if (path.startsWith("/v2/bot/") && auth !== "Bearer AcceptanceLineToken266") return res.code(401).send({});
+    if (path.startsWith("/api/v10/") && !/^\/api\/v10\/(interactions|webhooks)\//.test(path) && auth !== "Bot AcceptanceDiscord266") return res.code(401).send({});
   });
   app.setErrorHandler((error, _req, res) => {
     const status =
@@ -172,6 +205,7 @@ export async function startChatProvider() {
   const memberCount = 1;
   let used = 0;
   let quotaExhausted = false;
+  app.get(specification.path, () => specification.condition);
   const line = "/v2/bot";
   const profile = (userId: string) => ({ userId, displayName: "驗收成員" });
   app.get(line + "/info", () => ({
@@ -217,6 +251,7 @@ export async function startChatProvider() {
     const { to, messages } = z
       .object({ to: identifier, messages: lineMessages })
       .parse(req.body);
+    if (to !== basicFixture.line.groupId && to !== basicFixture.line.userId) return res.code(404).send({});
     const key = req.headers["x-line-retry-key"];
     if (typeof key === "string") {
       const accepted = pushes.get(key);
@@ -280,6 +315,7 @@ export async function startChatProvider() {
     });
   }
   app.put(discord + "/applications/:id/commands", (req) => req.body);
+  const channels = new Set<string>([basicFixture.discord.channelId]);
   const threads = new Set<string>();
   const gatewaySources = new Set<string>();
   app.post<{ Params: { channel: string; message: string } }>(
@@ -291,6 +327,7 @@ export async function startChatProvider() {
         return res.code(404).send({ message: "找不到公開的需求訊息" });
       if (threads.has(message)) return res.code(400).send({ message: "需求已有討論串" });
       threads.add(message);
+      channels.add(message);
       return res.code(201).send({ id: message, parent_id: channel, type: 11, name });
     },
   );
@@ -298,17 +335,20 @@ export async function startChatProvider() {
     discord + "/channels/:channel/messages/:message/reactions/:emoji/@me",
     (_req, res) => res.code(204).send(),
   );
-  app.post(discord + "/users/@me/channels", (req) => {
+  app.post(discord + "/users/@me/channels", (req, res) => {
     const { recipient_id } = z
       .object({ recipient_id: identifier })
       .parse(req.body);
+    if (recipient_id !== basicFixture.discord.userId) return res.code(404).send({});
     const id = dmChannels.get(recipient_id) ?? newId();
+    channels.add(id);
     dmChannels.set(recipient_id, id);
     return { id, type: 1 };
   });
   app.post<{ Params: { channel: string } }>(
     discord + "/channels/:channel/messages",
-    (req) => {
+    (req, res) => {
+      if (!channels.has(req.params.channel)) return res.code(404).send({});
       const { content, nonce, enforce_nonce } = discordMessage.parse(req.body);
       const channel = req.params.channel;
       const key = JSON.stringify([channel, nonce]);
@@ -335,7 +375,7 @@ export async function startChatProvider() {
           type: z.union([z.literal(4), z.literal(5)]),
           data: z
             .object({
-              content: z.string().optional(),
+              content: z.string().max(2000).optional(),
               flags: z.number().optional(),
             })
             .optional(),
@@ -402,7 +442,7 @@ export async function startChatProvider() {
   rest.options.api = origin + "/api";
   rest.options.makeRequest = (url, init) => {
     requireAcceptance();
-    return discordFetch(localUrl(new URL(url)), { ...init, ...direct });
+    return localRequest(new Request(localUrl(new URL(url)), init as RequestInit)) as ReturnType<typeof rest.options.makeRequest>;
   };
   return {
     origin,
@@ -411,6 +451,10 @@ export async function startChatProvider() {
       if (!instanceName().startsWith("verify-266-") || process.env.ACCEPTANCE_FLOW_REAL !== "0")
         throw new Error("LINE 額度故障僅可用於固定劇本");
       quotaExhausted = value;
+    },
+    async directChannel(user: string) {
+      const result = await rest.post("/users/@me/channels", { body: { recipient_id: user } });
+      return z.object({ id: identifier }).parse(result).id;
     },
     discord: new DiscordChatPlatform(rest),
     get records(): readonly ChatDelivery[] {
@@ -428,9 +472,11 @@ export async function startChatProvider() {
     registerDiscordInteraction(event: DiscordInteraction) {
       if (interactions.has(event.token))
         throw new Error("Discord 互動事件已登記");
+      channels.add(event.channelId);
       interactions.set(event.token, { ...event });
     },
     registerDiscordSource(channel: string, message: string) {
+      channels.add(channel);
       gatewaySources.add(channel + ":" + message);
     },
     async close() {

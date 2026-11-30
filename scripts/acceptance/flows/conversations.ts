@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { Decisions } from "../../../server/triage.js";
 import { endReasonLabels, triageNoTaskLabels } from "../../../shared/status-glossary.js";
 import type { RecordInput } from "../ledger.js";
-import { basicFixture, type BasicFlowContext } from "./basic.js";
+import { basicFixture, command, reviewSteps, sumEvidence, type BasicFlowContext } from "./basic.js";
 import type { ModelStep } from "./model-upstream.js";
 import { signedGitHubPrMerged, signedLineMessage } from "./signed-events.js";
 
@@ -60,21 +60,14 @@ function decision(
   };
 }
 function classification(...decisions: Decision[]): Extract<ModelStep, { kind: "text" }> {
-  return { kind: "text", text: JSON.stringify({ decisions }) };
+  return { kind: "text", prompt: decisions.flatMap(d => [...d.sourceIds, ...d.routing.evidence.map(e => e.quote)]), text: JSON.stringify({ decisions }) };
 }
-function command(cmd: string): ModelStep {
-  return { kind: "tool", name: "exec_command", arguments: { cmd, workdir: "/workspace" } };
-}
-function answerSteps(result: string): ModelStep[] {
+function answerSteps(result: string, ...prompt: string[]): ModelStep[] {
   return [
-    command("cat -n tickets.mjs"),
-    { kind: "text", text: `## 先看重點\n${result}\n\n## 程式依據\ntickets.mjs:2 從零開始累加每批張數。` },
+    command("cat -n tickets.mjs", prompt),
+    { kind: "text", output: [sumEvidence], text: `## 先看重點\n${result}\n\n## 程式依據\ntickets.mjs:2 從零開始累加每批張數。` },
   ];
 }
-const reviewSteps: ModelStep[] = [
-  command("cat /tmp/agentflow-review-*/manifest.json /tmp/agentflow-review-*/*.patch"),
-  { kind: "text", text: JSON.stringify({ passed: true, findings: [], notes: [] }) },
-];
 
 export function quotedLineMessage(secret: string, message: Message, quotedId?: string) {
   const request = signedLineMessage({
@@ -153,7 +146,8 @@ const Alerts = z.object({
 async function send(ctx: ConversationFlowContext, message: Message, steps: ModelStep[], quote?: string) {
   const old = await ctx.db.one("SELECT id FROM messages WHERE id=$1", [message.id]);
   assert(!old, "本次來源已存在，請使用全新驗收實例");
-  await ctx.setModelSteps(steps);
+  const [first, ...rest] = steps;
+  await ctx.setModelSteps([{ ...first, prompt: [...new Set([...(first.prompt ?? []), message.text])] }, ...rest]);
   const response = await ctx.webhook(quotedLineMessage(ctx.lineSecret, message, quote));
   assert.equal(response.statusCode, 200, `LINE 投遞失敗（HTTP ${response.statusCode}）`);
 }
@@ -304,9 +298,9 @@ function editSteps(change: DocumentChange): ModelStep[] {
   // 檔名與內容均為本檔的固定驗收素材。
   return [
     command(
-      `mkdir -p "$(dirname '${change.path}')" && printf '%s\\n' '${change.content}' > '${change.path}'`,
+      `mkdir -p "$(dirname '${change.path}')" && printf '%s\\n' '${change.content}' > '${change.path}' && cat '${change.path}'`, [requirement(change)],
     ),
-    { kind: "text", text: requirement(change) },
+    { kind: "text", output: [change.content], text: requirement(change) },
   ];
 }
 async function published(
@@ -421,7 +415,7 @@ async function pickTwo(ctx: ConversationFlowContext): Promise<Result> {
     pending(view, "change");
     assert.deepEqual(view.task.source_ids, [minutes.id]);
     await alert(ctx, view.task.id, "approval", ctx.repository);
-    await approve(ctx, view, [...editSteps(change), ...reviewSteps]);
+    await approve(ctx, view, [...editSteps(change), ...reviewSteps([requirement(change)], ["+" + change.content])]);
     const ready = await published(ctx, view.task.id, offset, change);
     assert.equal(ready.view.runs.length, 1);
     completed.push(ready.refs);
@@ -451,7 +445,7 @@ async function followup(ctx: ConversationFlowContext): Promise<Result> {
   const second = { id: "2660402", text: "那再加一批 4 張呢？" };
   await send(ctx, first, [
     classification(decision(first, ctx.projectId, "清點兩批票", "query")),
-    ...answerSteps("合計 5 張。"),
+    ...answerSteps("合計 5 張。", first.text),
   ]);
   const parentId = await taskFor(ctx, first);
   const parent = await answered(ctx, parentId, offset, "合計 5 張");
@@ -460,7 +454,7 @@ async function followup(ctx: ConversationFlowContext): Promise<Result> {
   await send(
     ctx,
     second,
-    [classification(decision(second, null, "追加一批後的票數", "query")), ...answerSteps("合計 9 張。")],
+    [classification(decision(second, null, "追加一批後的票數", "query")), ...answerSteps("合計 9 張。", second.text, first.text, "合計 5 張")],
     quote,
   );
   const childId = await taskFor(ctx, second);
@@ -494,6 +488,7 @@ async function answerQuestion(ctx: ConversationFlowContext): Promise<Result> {
     classification(decision(first, ctx.projectId, "清點紙本票", "query")),
     {
       kind: "text",
+      prompt: [first.text],
       text: "AGENTFLOW_NEEDS_INPUT: " + JSON.stringify({ questions: [{ kind: "information", question }] }),
     },
   ]);
@@ -510,7 +505,7 @@ async function answerQuestion(ctx: ConversationFlowContext): Promise<Result> {
   const asked = await received(ctx, offset, question, "回覆");
   const quote = await sentId(ctx, id, "group_question");
   const next = await offsetOf(ctx);
-  await send(ctx, reply, answerSteps("合計 8 張。"), quote);
+  await send(ctx, reply, answerSteps("合計 8 張。", first.text, reply.text), quote);
   const result = await answered(ctx, id, next, "合計 8 張");
   const { task, runs } = result.view;
   audit(result.view, "input_required", "question_answered", "started", "answered");
@@ -555,7 +550,7 @@ async function sensitiveApproval(ctx: ConversationFlowContext): Promise<Result> 
     [held.runs[0].id, id],
   );
   checkSensitiveCandidate(saved, held.task.version);
-  await approve(ctx, held, reviewSteps);
+  await approve(ctx, held, reviewSteps([requirement(sensitive)], ["+" + sensitive.content]));
   const ready = await published(ctx, id, offset, sensitive);
   assert.equal(ready.view.runs.length, 2);
   assert.deepEqual(ready.view.task.approved_paths, [sensitive.path]);
@@ -597,7 +592,7 @@ async function chooseProject(ctx: ConversationFlowContext): Promise<Result> {
   const assigned = await at(ctx, id, "awaiting_approval");
   checkProjectChoice(initial.task, assigned.task, ctx.projectId);
   pending(assigned, "query");
-  await approve(ctx, assigned, answerSteps("合計 7 張。"));
+  await approve(ctx, assigned, answerSteps("合計 7 張。", msg.text));
   const result = await answered(ctx, id, offset, "合計 7 張");
   assert.equal(result.view.projectReview.confirmation?.kind, "manual");
   audit(result.view, "triage", "assign", "approve", "started", "answered");
@@ -735,7 +730,7 @@ async function incrementalChild(ctx: ConversationFlowContext): Promise<Result> {
   const second = { id: "2660902", text: `另外追加一項：${requirement(queue)}。` };
   const initial = await beginChange(ctx, first, gate);
   const id = initial.task.id;
-  await approve(ctx, initial, [...editSteps(gate), ...reviewSteps]);
+  await approve(ctx, initial, [...editSteps(gate), ...reviewSteps([requirement(gate)], ["+" + gate.content])]);
   const parent = await published(ctx, id, offset, gate);
   const next = await offsetOf(ctx);
   const quote = await sentId(ctx, id, "group_ready");
@@ -756,7 +751,7 @@ async function incrementalChild(ctx: ConversationFlowContext): Promise<Result> {
   const waiting = await received(ctx, next, child.task.title, "等管理者確認");
   const original = await read(ctx, id);
   checkContinuation(parent.view.task, original.task, child.task, second.id);
-  await approve(ctx, child, [...editSteps(queue), ...reviewSteps]);
+  await approve(ctx, child, [...editSteps(queue), ...reviewSteps([requirement(queue)], ["+" + queue.content])]);
   const ready = await published(ctx, childId, next, gate, queue);
   assert.equal(ready.view.runs.length, 1);
   assert.equal(ready.view.task.version, child.task.version);

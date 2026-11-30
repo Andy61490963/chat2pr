@@ -1,3 +1,5 @@
+import { generateKeyPairSync } from "node:crypto";
+import { createAppAuth } from "@octokit/auth-app";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { buffer } from "node:stream/consumers";
@@ -14,13 +16,18 @@ vi.mock("../server/config.js", () => ({
 }));
 
 async function serve(options?: Parameters<typeof createGitHubProvider>[0]) {
-  const { fixture, state, handler, readPr, commitFixture, mergeFixturePr } = await createGitHubProvider(options);
+  const { fixture, state, handler, readPr, commitFixture, mergeFixturePr, registerApp } = await createGitHubProvider(options);
   const server = createServer(handler);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("未取得驗收埠號");
   const origin = "http://127.0.0.1:" + address.port;
-  const api = new Octokit({ baseUrl: origin });
+  const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  registerApp("26601", keys.publicKey);
+  const app = new Octokit({ baseUrl: origin, authStrategy: createAppAuth,
+    auth: { appId: "26601", privateKey: keys.privateKey.export({ type: "pkcs1", format: "pem" }).toString() } });
+  const { data: { token } } = await app.apps.createInstallationAccessToken({ installation_id: fixture.installationId });
+  const api = new Octokit({ baseUrl: origin, auth: token });
   const github = new GitHub();
   github.client = async () => api;
   const project: Project = {
@@ -39,7 +46,7 @@ async function serve(options?: Parameters<typeof createGitHubProvider>[0]) {
     last_error: null, mode: "change", answer: null, created_at: "2026-01-01", updated_at: "2026-01-01",
   };
   return {
-    api, github, project, task, fixture, state, origin, readPr, commitFixture, mergeFixturePr,
+    app, api, token, github, project, task, fixture, state, origin, readPr, commitFixture, mergeFixturePr,
     parts: github.parts(fixture.repo),
     async [Symbol.asyncDispose]() {
       await new Promise<void>((resolve, reject) => {
@@ -50,8 +57,8 @@ async function serve(options?: Parameters<typeof createGitHubProvider>[0]) {
   };
 }
 
-async function archive(origin: string, repo: string, sha: string) {
-  const response = await fetch(`${origin}/repos/${repo}/tarball/${sha}`);
+async function archive(origin: string, repo: string, sha: string, token: string) {
+  const response = await fetch(`${origin}/repos/${repo}/tarball/${sha}`, { headers: { authorization: "Bearer " + token } });
   expect(response.status).toBe(200);
   const tar = extract();
   tar.end(gunzipSync(Buffer.from(await response.arrayBuffer())));
@@ -69,26 +76,26 @@ async function archive(origin: string, repo: string, sha: string) {
 it("安裝、分支、context 與指定 SHA 封存使用同一份燈會票務 fixture", async () => {
   await using peer = await serve();
   const { api, github, project, parts, fixture } = peer;
-  expect((await api.apps.getRepoInstallation(parts)).data.id).toBe(fixture.installationId);
-  expect((await api.apps.listInstallations()).data.map(i => i.id)).toContain(fixture.installationId);
+  expect((await peer.app.apps.getRepoInstallation(parts)).data.id).toBe(fixture.installationId);
+  expect((await peer.app.apps.listInstallations()).data.map(i => i.id)).toContain(fixture.installationId);
   expect((await api.apps.listReposAccessibleToInstallation()).data.repositories[0]).toMatchObject({
     id: fixture.repositoryId, full_name: fixture.repo, default_branch: fixture.defaultBranch,
   });
-  expect((await api.apps.createInstallationAccessToken({ installation_id: fixture.installationId })).data.token)
+  expect((await peer.app.apps.createInstallationAccessToken({ installation_id: fixture.installationId })).data.token)
     .toBeTruthy();
   expect(await github.base(project)).toBe(fixture.baseSha);
   const context = await github.context(project);
   expect(context.sha).toBe(fixture.baseSha);
   expect(context.files["package.json"]).toContain("lantern-tickets");
-  const files = await archive(peer.origin, fixture.repo, fixture.baseSha);
+  const files = await archive(peer.origin, fixture.repo, fixture.baseSha, peer.token);
   const paths = ["package-lock.json", "package.json", "tickets.mjs", "tickets.test.mjs"];
   expect([...files.keys()].sort()).toEqual(paths);
   for (const path of paths) {
     const bytes = await readFile(new URL("../scripts/acceptance/fixtures/lantern-tickets/" + path, import.meta.url));
     expect(files.get(path)).toEqual(bytes);
   }
-  expect((await fetch(peer.origin + "/repos/other/unknown")).status).toBe(404);
-  expect((await fetch(peer.origin + "/repos/" + fixture.repo + "/tarball/unknown")).status).toBe(404);
+  expect((await fetch(peer.origin + "/repos/other/unknown", { headers: { authorization: "Bearer " + peer.token } })).status).toBe(404);
+  expect((await fetch(peer.origin + "/repos/" + fixture.repo + "/tarball/unknown", { headers: { authorization: "Bearer " + peer.token } })).status).toBe(404);
 });
 
 const summaryPath = "reports/摘要.bin";
@@ -103,8 +110,8 @@ it("在同一棵樹提交故障、發布修復 PR、合併後從新的 main 封�
   const { github, project, task, fixture } = peer;
   const broken = await peer.commitFixture({ "tickets.mjs": "故障版本", "README.md": "票務說明" });
   expect(await github.base(project)).toBe(broken);
-  const before = await archive(peer.origin, fixture.repo, fixture.baseSha);
-  const red = await archive(peer.origin, fixture.repo, broken);
+  const before = await archive(peer.origin, fixture.repo, fixture.baseSha, peer.token);
+  const red = await archive(peer.origin, fixture.repo, broken, peer.token);
   expect(red.get("tickets.test.mjs")).toEqual(before.get("tickets.test.mjs"));
   expect(red.get("tickets.mjs")?.toString()).toBe("故障版本");
   expect(before.get("tickets.mjs")?.toString()).toContain("total + tickets");
@@ -118,7 +125,7 @@ it("在同一棵樹提交故障、發布修復 PR、合併後從新的 main 封�
   expect(await github.base(project)).toBe(merged);
   expect(await github.pullState(project, pr.number)).toEqual({ state: "closed", merged: true });
   expect((await github.findPr(project, task.branch!))?.merged_at).toBeTruthy();
-  const green = await archive(peer.origin, fixture.repo, merged);
+  const green = await archive(peer.origin, fixture.repo, merged, peer.token);
   expect(green.get("tickets.mjs")).toEqual(before.get("tickets.mjs"));
   expect(green.get("README.md")).toEqual(red.get("README.md"));
   expect((await peer.readPr(pr.number))?.files).toEqual({ "tickets.mjs": before.get("tickets.mjs")!.toString() });
@@ -166,7 +173,7 @@ it("Issue 重試沿用編號；PR head 的 commit、tree、blob 與封存保留�
   const blob = tree.tree.find(f => f.path === summaryPath);
   expect(blob).toMatchObject({ mode: "100755", type: "blob", size: summary.length });
   expect((await api.git.getBlob({ ...parts, file_sha: blob!.sha! })).data.content).toBe(summary.toString("base64"));
-  const files = await archive(peer.origin, fixture.repo, sha);
+  const files = await archive(peer.origin, fixture.repo, sha, peer.token);
   expect([...files.keys()].sort()).toEqual(["package-lock.json", "package.json", summaryPath, "tickets.mjs"]);
   expect(files.get(summaryPath)).toEqual(summary);
   expect((await github.publish(project, task, changes, "重試")).number).toBe(pr.number);
@@ -184,8 +191,8 @@ it("Issue 重試沿用編號；PR head 的 commit、tree、blob 與封存保留�
   expect((await github.findPr(project, task.branch!))?.body).toContain("追加空摘要");
   expect((await github.compareCommits(project, fixture.baseSha, head.headSha)).aheadBy).toBe(2);
   expect((await github.compareCommits(project, head.headSha, head.headSha)).aheadBy).toBe(0);
-  expect((await archive(peer.origin, fixture.repo, head.headSha)).get(summaryPath)).toEqual(Buffer.alloc(0));
-  expect((await archive(peer.origin, fixture.repo, sha)).get(summaryPath)).toEqual(summary);
+  expect((await archive(peer.origin, fixture.repo, head.headSha, peer.token)).get(summaryPath)).toEqual(Buffer.alloc(0));
+  expect((await archive(peer.origin, fixture.repo, sha, peer.token)).get(summaryPath)).toEqual(summary);
   expect(await github.base(project)).toBe(fixture.baseSha);
 });
 
@@ -198,7 +205,7 @@ it("注入缺少 PR 時仍可查驗已提交的分支；解除故障後重試沿
   expect(state.pulls.size).toBe(0);
   expect(await peer.readPr(1)).toBeNull();
   const head = (await api.git.getRef({ ...parts, ref: "heads/" + task.branch })).data.object.sha;
-  expect((await archive(peer.origin, fixture.repo, head)).get(summaryPath)).toEqual(summary);
+  expect((await archive(peer.origin, fixture.repo, head, peer.token)).get(summaryPath)).toEqual(summary);
   await expect(api.git.updateRef({ ...parts, ref: "heads/" + task.branch, sha: fixture.baseSha, force: false }))
     .rejects.toMatchObject({ status: 422 });
   state.omitPullRequest = false;

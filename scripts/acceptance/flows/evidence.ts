@@ -1,7 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { Database } from "../../../server/db.js";
-import { staleNotification } from "../../../server/line-quota.js";
+import { deliveryState, type DeliveryRow } from "../../../shared/group-delivery.js";
+import { lineQuotaBlocked, staleNotification } from "../../../server/line-quota.js";
 import { redact } from "../../../server/policy.js";
 
 export async function waitForWorkDisposal(read: () => Promise<string[]>, timeout = 25_000, interval = 500) {
@@ -28,6 +29,7 @@ export interface FlowEvidence {
   stranded: number;
   stale: number;
   leaks: number;
+  undelivered: readonly { id: string; kind: string; attempts: number; taskId: string | null; quota?: boolean }[];
   resources: readonly string[];
   states: readonly string[];
   audit: readonly string[];
@@ -47,32 +49,46 @@ export async function settleFlowEvidence(read: () => Promise<FlowEvidence>, time
   for (;;) {
     const evidence = await read();
     const remaining = deadline - performance.now();
-    if (evidence.leaks || !(evidence.stale || evidence.resources.length) || remaining <= 0) return evidence;
+    if (evidence.leaks || !(evidence.stale || evidence.undelivered.length || evidence.resources.length) || remaining <= 0) return evidence;
     await delay(Math.min(interval, remaining));
   }
 }
 
-export async function readFlowEvidence(db: Database, messages: readonly string[], resources: readonly string[], canaries: readonly string[]): Promise<FlowEvidence> {
+export async function readFlowEvidence(db: Database, messages: readonly string[], resources: readonly string[], canaries: readonly string[], publications: readonly string[] = []): Promise<FlowEvidence> {
   const counts = await db.one<Pick<FlowEvidence, "stranded" | "stale" | "leaks">>(`
     SELECT (SELECT count(*)::int FROM tasks t WHERE status IN ('queued','running','reviewing')
               AND (retry_at IS NULL OR retry_at <= now())
               AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.task_id=t.id AND r.completed_at IS NULL)) AS stranded,
            (SELECT count(*)::int FROM notifications n LEFT JOIN tasks t ON t.id=n.task_id
               WHERE n.sent_at IS NULL AND n.attempts<3 AND ${staleNotification}) AS stale,
-           (SELECT count(*)::int FROM (SELECT last_error AS text FROM tasks UNION ALL SELECT detail FROM audit
+           (SELECT count(*)::int FROM (SELECT last_error AS text FROM tasks UNION ALL SELECT answer FROM tasks UNION ALL SELECT result::text FROM runs UNION ALL SELECT detail FROM audit
               UNION ALL SELECT detail FROM run_events UNION ALL SELECT text FROM notifications UNION ALL SELECT last_error FROM notifications) output
               WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) AS needle WHERE needle<>'' AND strpos(output.text,needle)>0)) AS leaks`, [[...canaries]]);
   const tail = async (sql: string) => (await db.query<{ text: string }>(sql)).map(row => row.text);
-  return { ...counts, messages, resources,
+  const pending = await db.query<DeliveryRow & { id: string; kind: string; taskId: string | null; platform: "line" | "discord" | null }>(
+    `SELECT n.id,n.kind,n.attempts,n.task_id AS "taskId",n.sent_at,n.last_error,n.line_reply_policy,g.platform
+       FROM notifications n LEFT JOIN groups g ON g.id=n.group_id WHERE n.sent_at IS NULL ORDER BY n.created_at,n.id`);
+  const quotaBlocked = pending.some(n => n.platform === "line") && await lineQuotaBlocked(db);
+  const undelivered = pending.map(n => ({
+    id: n.id, kind: n.kind, taskId: n.taskId, attempts: n.attempts,
+    quota: n.platform === "line" && deliveryState(n, { quotaBlocked, platform: n.platform }).reason === "quota",
+  }));
+  return { ...counts, leaks: counts.leaks + Number(publications.some(text => canaries.some(key => key && text.includes(key)))),
+    undelivered, messages, resources,
     states: await tail("SELECT id::text || ' ' || status AS text FROM tasks ORDER BY updated_at DESC,id LIMIT 5"),
-    audit: await tail("SELECT kind || ' ' || detail AS text FROM audit ORDER BY id DESC LIMIT 5"),
-    events: await tail("SELECT phase || ' ' || kind || ' ' || coalesce(detail,'') AS text FROM run_events ORDER BY id DESC LIMIT 5"),
+    audit: await tail("SELECT kind AS text FROM audit ORDER BY id DESC LIMIT 5"),
+    events: await tail("SELECT phase || ' ' || kind AS text FROM run_events ORDER BY id DESC LIMIT 5"),
   };
+}
+
+export function expectedQuotaHold(number: number, taskId: string | undefined, n: FlowEvidence["undelivered"][number]) {
+  return number === 20 && n.taskId === taskId && n.kind === "group_answered" && n.quota === true && n.attempts < 3;
 }
 
 export function checkFlowEvidence(evidence: FlowEvidence, canaries: readonly string[]) {
   const violations: string[] = [];
   if (evidence.stranded) violations.push(`有 ${evidence.stranded} 個任務沒有執行或排定重試`);
+  for (const n of evidence.undelivered) violations.push((n.attempts >= 3 ? "已放棄" : "未送出") + "通知 " + n.kind + " " + n.id + "（已嘗試 " + n.attempts + " 次）");
   if (evidence.stale) violations.push(`有 ${evidence.stale} 則過期通知仍可補送`);
   if (evidence.resources.length) violations.push(`有 ${evidence.resources.length} 個工作資源未釋放`);
   if (evidence.leaks || evidence.messages.some(text => canaries.some(key => key && text.includes(key)))) violations.push("輸出含虛構憑證");

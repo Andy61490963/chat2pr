@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createPublicKey, randomBytes } from "node:crypto";
 import { createServer, type RequestListener } from "node:http";
 import { dirname, resolve } from "node:path";
 import { MEMORY_STEADY_MS } from "../../../server/capacity.js";
@@ -24,6 +24,7 @@ export interface FlowApplicationOptions {
   workerImage: string;
   autoSetup?: boolean;
   setModelSteps?: OperationsControls["setModelSteps"];
+  containerExists: OperationsControls["containerExists"];
   restartRunner?: OperationsControls["restartRunner"];
 }
 
@@ -251,6 +252,12 @@ function fixtureGateway(chat: Chat) {
       if (event.type === "create") chat.registerDiscordSource(event.channel, event.id);
       await callbacks.event(event);
     },
+    async pair(code: string) {
+      if (!callbacks?.privateMessage) throw new Error("Discord 私訊入口尚未啟動");
+      const user = basicFixture.discord.userId;
+      const channel = await chat.directChannel(user);
+      await callbacks.privateMessage({ id: "100000000000000090", channel, user, text: "配對 " + code });
+    },
     async ready() {
       if (!callbacks) throw new Error("Discord 接收器尚未啟動");
       await callbacks.health("connected");
@@ -282,10 +289,17 @@ export async function pollFlowStep<T>(label: string, probe: () => Promise<T | un
 export async function prepareProject(db: Pick<Database, "settings" | "one" | "query">,
   admin: Awaited<ReturnType<typeof login>>, repo: string, image: string, autoSetup: boolean) {
   await admin("POST", "/api/integrations/check");
-  await admin("PUT", "/api/settings", {
-    ...await db.settings(), paused: false, code_downloads: false, auto_memory: false,
-    container_network: "isolated", ai_mode: "subscription", coding_effort: "high",
-  });
+  try {
+    await admin("PUT", "/api/settings", {
+      ...await db.settings(), paused: false, code_downloads: false, auto_memory: false,
+      container_network: "isolated", ai_mode: "subscription", coding_effort: "high",
+    });
+  } catch (error) {
+    const checks = await db.query<{ name: string; detail: string }>(
+      "SELECT name, detail FROM service_health WHERE name IN ('codex','github','line','runner') AND NOT ok ORDER BY name");
+    const failures = checks.map(row => row.name + " " + (row.detail.match(/HTTP [45]\d\d|\b[45]\d\d\b|content-length|JSON|fetch failed|未登入|timeout|未設定|aborted|Unexpected end/i)?.[0] ?? "檢查未通過"));
+    throw new Error((error instanceof Error ? error.message : "設定失敗") + " " + failures.join("、"));
+  }
   const { id } = z.object({ id: z.uuid() }).parse(await admin("POST", "/api/projects", {
     name: basicFixture.project, repo, base_branch: basicFixture.branch, image,
     enabled: false, setup_mode: autoSetup ? "auto" : "manual", sql_server: "never", sensitive_paths: [],
@@ -315,7 +329,7 @@ export async function prepareProject(db: Pick<Database, "settings" | "one" | "qu
 let active = false;
 
 /** 主控先套用 stack.env，再提供同一輪的 GitHub 及聊天替身。close 後由主控清理 stack。 */
-export async function startFlowApplication({ github, chat, workerImage, autoSetup = false, restartRunner, setModelSteps }: FlowApplicationOptions) {
+export async function startFlowApplication({ github, chat, workerImage, autoSetup = false, restartRunner, setModelSteps, containerExists }: FlowApplicationOptions) {
   if (active) throw new Error("同一程序已有使用驗收路由的 app");
   active = true;
   const resources = new AsyncDisposableStack();
@@ -328,6 +342,7 @@ export async function startFlowApplication({ github, chat, workerImage, autoSetu
     const s = keys.data;
     if (config().publicUrl !== env.origin || !workerImage.trim())
       throw new Error("驗收公開入口或工作映像設定錯誤");
+    github.registerApp(s.githubAppId, createPublicKey(s.githubPrivateKey));
     const oauth = flowGitHubOAuth({
       id: s.githubClientId, secret: s.githubClientSecret,
       callback: env.origin + "/auth/github/callback", owner: env.adminId,
@@ -408,7 +423,7 @@ export async function startFlowApplication({ github, chat, workerImage, autoSetu
       },
     };
     const operations: OperationsControls = {
-      setMemoryCeiling, setWorkerFault, discordEvent: gateway.event,
+      containerExists, setMemoryCeiling, setWorkerFault, discordEvent: gateway.event,
       setLineQuotaExhausted: chat.setLineQuotaExhausted,
       putSettings: body => admin("PUT", "/api/settings", body),
       async restartRunner(runId) {
@@ -422,7 +437,12 @@ export async function startFlowApplication({ github, chat, workerImage, autoSetu
         await setModelSteps(steps);
       },
     };
-    return { ctx, db, operations, close: () => resources.disposeAsync() };
+    async function pairNotifications() {
+      const { code } = z.object({ code: z.string().min(1) }).parse(await admin("POST", "/api/pairing", { platform: "discord" }));
+      await gateway.pair(code);
+      await admin("PUT", "/api/settings/admin-notifications", { admin_notify_platform: "discord" });
+    }
+    return { ctx, db, operations, pairNotifications, close: () => resources.disposeAsync() };
   } catch (error) {
     try { await resources.disposeAsync(); }
     catch (cleanupError) { throw new AggregateError([error, cleanupError], "驗收 app 啟動失敗且清理未完成"); }

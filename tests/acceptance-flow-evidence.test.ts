@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
-import { checkFlowEvidence, disposeRetainedWorkspaces, formatFlowFailure, waitForWorkDisposal, settleFlowEvidence, queueDiagnosis } from "../scripts/acceptance/flows/evidence.js";
+import { readFlowEvidence, expectedQuotaHold, checkFlowEvidence, disposeRetainedWorkspaces, formatFlowFailure, waitForWorkDisposal, settleFlowEvidence, queueDiagnosis } from "../scripts/acceptance/flows/evidence.js";
 
-const clean = { stranded: 0, stale: 0, leaks: 0, resources: [] as string[], states: ["answered"], audit: ["已回答"], events: ["驗證完成"], messages: ["共五張票"] };
+const clean = { undelivered: [], stranded: 0, stale: 0, leaks: 0, resources: [] as string[], states: ["answered"], audit: ["已回答"], events: ["驗證完成"], messages: ["共五張票"] };
 const canary = "ExampleKey266";
 
 it("等待派工時只保留容量頁的原因，不複製名稱或未核實的錯誤", () => {
@@ -56,7 +56,35 @@ it("失敗摘要指出步驟並保留四種線索，不會因截短而露出虛�
 
 it("未送達和已放棄的通知都會使結案失敗", () => {
   for (const attempts of [0, 3]) {
-    const evidence = { ...clean, undelivered: [{ id: 42, kind: "group_answered", attempts, taskId: "範例任務" }] };
+    const evidence = { ...clean, undelivered: [{ id: "42", kind: "group_answered", attempts, taskId: "範例任務" }] };
     expect(checkFlowEvidence(evidence, [])).toHaveLength(1);
   }
+});
+
+it("任務答案、執行結果及儲存庫發表內容命中憑證時只保存筆數", async () => {
+  const { reset, db, fixture } = await import("./helpers.js");
+  await reset();
+  try {
+    const project = await fixture();
+    const { id } = await db.one<{ id: string }>(
+      "INSERT INTO tasks(project_id,group_id,title,summary,dedupe_key,status,answer) VALUES($1,'group-a','票務','清點票數','票務','answered',$2) RETURNING id",
+      [project, canary]);
+    const read = (publications: string[] = []) => readFlowEvidence(db, [], [], [canary], publications);
+    expect((await read()).leaks).toBe(1);
+    await db.query("UPDATE tasks SET answer=NULL WHERE id=$1", [id]);
+    expect((await read()).leaks).toBe(0);
+    await db.query("INSERT INTO runs(task_id,version,model,deadline,result) VALUES($1,1,'模型',now(),jsonb_build_object('answer',$2::text))", [id, canary]);
+    expect((await read()).leaks).toBe(1);
+    const evidence = await read(["虛構的 PR 附帶" + canary]);
+    expect(evidence.leaks).toBe(2);
+    expect(formatFlowFailure("結案", evidence, [canary])).not.toContain(canary);
+  } finally { await db.close(); }
+});
+
+it("只豁免 F20 同任務因月額度保留且仍可重送的群組回答", () => {
+  const row = { id: "42", kind: "group_answered", attempts: 0, taskId: "本題", quota: true };
+  expect(expectedQuotaHold(20, "本題", row)).toBe(true);
+  for (const change of [{ kind: "group_ready" }, { taskId: "其他" }, { quota: false }, { attempts: 3 }])
+    expect(expectedQuotaHold(20, "本題", { ...row, ...change })).toBe(false);
+  expect(expectedQuotaHold(1, "本題", row)).toBe(false);
 });

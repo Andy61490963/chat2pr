@@ -49,6 +49,7 @@ export function instanceName(
 export function flowSubscriptionOrigin(env: NodeJS.ProcessEnv = process.env) {
   const origin = env.ACCEPTANCE_MODEL_ORIGIN;
   if (origin === undefined) return;
+  if (env.ACCEPTANCE_FLOW_REAL !== "0") throw new Error("指定劇本模型時必須明確設定 ACCEPTANCE_FLOW_REAL=0");
   if (!instanceName(env.AGENTFLOW_INSTANCE).startsWith("verify-") || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{3,4}$/.test(origin))
     throw new Error("劇本模型只能使用隔離驗收實例的本機專用埠");
   const port = Number(origin.slice(origin.lastIndexOf(":") + 1));

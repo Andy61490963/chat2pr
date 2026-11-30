@@ -21,6 +21,7 @@ import { signedLineMessage, type SignedWebhookRequest } from "./signed-events.js
  * webhook 遇到 unsend 無 replyToken 時照常投遞原始簽章本文。每案結束仍由主控等資源釋放並檢查共用不變式。
  */
 export interface OperationsControls {
+  containerExists(id: string): Promise<boolean>;
   setModelSteps(steps: readonly ModelStep[]): Promise<void>;
   discordEvent(event: DiscordMessageEvent): Promise<void>;
   restartRunner(runId: string): Promise<{ instance: string; previousPid: number; pid: number }>;
@@ -142,18 +143,19 @@ async function start(
       .tasks.filter((t) => t.group_id === group && t.source_ids.includes(source));
   assert.equal((await matching()).length, 0, "來源已用於其他任務");
   const offset = (await ctx.groupMessages(destination)).length;
-  const steps: ModelStep[] = [{ kind: "text", text: JSON.stringify(response) }];
+  const prompt = [quote.quote, ...response.decisions[0].acceptance];
+  const steps: ModelStep[] = [{ kind: "text", prompt: [source, quote.quote], text: JSON.stringify(response) }];
   if (hold)
     steps.push({
       kind: "tool",
-      name: "exec_command",
+      prompt, name: "exec_command",
       arguments: {
-        cmd: "sleep 60 && cat -n tickets.mjs",
+        cmd: "sleep 120 && cat -n tickets.mjs",
         workdir: "/workspace",
         yield_time_ms: 60000,
       },
     });
-  if (mode === "query") steps.push(...lineQuerySteps(ctx.projectId).slice(1));
+  if (mode === "query" && !hold && index !== 182) steps.push(...lineQuerySteps(ctx.projectId, prompt).slice(1));
   await controls.setModelSteps(steps);
   if (channel === "line") {
     await deliver(
@@ -287,9 +289,11 @@ async function activeCode(ctx: BasicFlowContext, task: Started) {
     assert(!run.completed_at, "注入前執行已結束");
     if (v.task.status !== "running" || run.status !== "code") return undefined;
     const seen = (await events(ctx, task, run)).filter((e) => e.phase === "code");
-    if (!seen.some((e) => e.kind === "container" && e.containerId)) return undefined;
+    const containerId = seen.find(e => e.kind === "container")?.containerId;
+    if (!containerId || !seen.some(e => e.kind === "command_start" && e.detail?.includes("sleep 120"))) return undefined;
+    assert(!seen.some(e => e.kind === "command_end" && e.detail?.includes("sleep 120")), "中止事件前長指令已結束");
     assert.equal(run.version, v.task.approved_version, "執行中的版本未核准");
-    return run;
+    return { ...run, containerId };
   });
 }
 
@@ -299,8 +303,10 @@ async function interrupt(c: Context, action: "cancel" | "message_edit" | "unsend
   const title = { cancel: "取消票數調查", message_edit: "編輯票數需求", unsend: "撤回票數來源" }[action];
   const task = await start(c, index, title, edit ? "discord" : "line", "query", true);
   const run = await activeCode(ctx, task);
+  assert(await controls.containerExists(run.containerId), "中止事件前找不到原容器");
   // 成員把原指令改成一般文字。指令頻道仍會使舊來源失效，且不另開第二輪判讀。
   const edited = "請改查 lantern-tickets 只有一批四張的情況。";
+  const eventAt = Date.now();
   if (action === "cancel") {
     const result = z.object({
       id: z.literal(task.taskId),
@@ -346,6 +352,14 @@ async function interrupt(c: Context, action: "cancel" | "message_edit" | "unsend
     "原執行已停止並清理",
     (v) => v.task.status === expected && !!v.runs[0]?.completed_at,
   );
+  await ctx.poll("確認原工作容器已移除", async () => {
+    assert(Date.now() - eventAt <= 22_000, "容器停止超過期限");
+    return await controls.containerExists(run.containerId) ? undefined : true;
+  });
+  const removedAt = Date.now();
+  const completedAt = Date.parse(v.runs[0].completed_at!);
+  assert(completedAt >= eventAt && completedAt - eventAt <= 22_000 && removedAt - eventAt <= 22_000, "原執行清理超過期限");
+  const timing = action + " 事件 " + new Date(eventAt).toISOString() + "，執行清理 " + v.runs[0].completed_at + "，容器移除確認 " + new Date(removedAt).toISOString();
   assert.equal(v.runs.length, 1, "中止後另開了執行");
   assert.equal(v.runs[0].id, run.id, "清理了其他執行");
   assert.equal(v.runs[0].outcome, expected, "原執行結果未反映中止");
@@ -371,15 +385,16 @@ async function interrupt(c: Context, action: "cancel" | "message_edit" | "unsend
     !(await task.messages()).some((s) => s.includes(v.task.title) && correctTotal.test(s)),
     "群組收到了中止前的舊答案",
   );
-  return { taskId: task.taskId, runId: run.id, groupMessages: [...receipts] };
+  return { taskId: task.taskId, runId: run.id, timing, groupMessages: [...receipts] };
 }
 
 async function restart(c: Context) {
   const task = await start(c, 161, "重啟期間的票數調查", "line", "query", true);
   const old = await activeCode(c.ctx, task);
   // 重啟若觸發暫時性錯誤，排程可使用同一需求版本真正重新查詢。
-  await c.controls.setModelSteps(lineQuerySteps(c.ctx.projectId).slice(1));
+  await c.controls.setModelSteps(lineQuerySteps(c.ctx.projectId, [line.text, "回答票數並引用程式"]).slice(1));
   const receipt = await c.controls.restartRunner(old.id);
+  const messageOffset = (await task.messages()).length;
   z.object({
     instance: z.literal(operationsInstance()),
     previousPid: z.int().positive(),
@@ -392,28 +407,19 @@ async function restart(c: Context) {
   );
   const recovered = v.runs.find((r) => r.id === old.id);
   assert(recovered?.completed_at && recovered.version === old.version, "重啟前的執行尚未回收");
-  if (v.task.status === "answered") {
-    assert.equal(v.runs.length, 2, "重啟後應有一次新的執行");
-    assert.equal(recovered.outcome, "queued", "中斷的執行沒有排定重試");
-    assert.notEqual(v.runs[0].id, old.id, "舊執行冒充重試");
-    audited(v, "started", "auto_retry", "started", "answered");
-    assert(
-      v.history.some((h) => h.kind === "auto_retry" && /執行器|連線中斷/.test(h.detail)),
-      "重試原因與執行器中斷不符",
-    );
-    return receivedAnswer(c.ctx, task);
-  }
-  const interrupted = recovered.outcome === "interrupted";
-  assert(interrupted || recovered.outcome === "failed", "中斷執行的結案原因不符");
-  assert.equal(v.runs.length, 1, "重啟後另一次無關錯誤遮蔽了原始中斷");
-  assert.match(v.task.last_error ?? "", /中斷|執行器.*連線/, "看板缺少執行中斷原因");
-  audited(v, "started", interrupted ? "interrupted" : "error");
-  await bell(c.ctx, task.taskId, interrupted ? "interrupted" : "failed", (s) => /中斷|連線/.test(s));
-  const msg = interrupted
-    ? await task.received("群組已收到需求", (s) => s.includes("收到"))
-    : await task.received("群組收到執行失敗通知", (s) => /中斷|連線/.test(s));
-  assert.equal(v.task.answer, null, "中斷執行仍產生答案");
-  return { taskId: task.taskId, runId: old.id, groupMessages: [msg] };
+  assert.equal(v.task.status, "answered", "執行器重啟後沒有自動重試並成功回答");
+  assert.equal(v.runs.length, 2, "重啟後應有一次新的執行");
+  assert.equal(recovered.outcome, "queued", "中斷的執行沒有排定重試");
+  assert.notEqual(v.runs[0].id, old.id, "舊執行冒充重試");
+  audited(v, "started", "auto_retry", "started", "answered");
+  assert(
+    v.history.some((h) => h.kind === "auto_retry" && /執行器|連線中斷/.test(h.detail)),
+    "重試原因與執行器中斷不符",
+  );
+  const { run, isAnswer } = await answered(c.ctx, task);
+  const message = await c.ctx.poll("重啟後群組收到本題成功答案", async () =>
+    (await task.messages()).slice(messageOffset).find(isAnswer));
+  return { taskId: task.taskId, runId: run.id, groupMessages: [message] };
 }
 
 async function memory(c: Context) {
@@ -638,7 +644,7 @@ export async function runOperationsFlow(
   number: number,
   ctx: BasicFlowContext,
   controls: OperationsControls,
-): Promise<{ taskId: string; runId?: string; groupMessages: string[] }> {
+): Promise<{ taskId: string; runId?: string; groupMessages: string[]; timings?: string[] }> {
   operationsInstance();
   const c = { ctx, controls };
   switch (number) {
@@ -647,7 +653,8 @@ export async function runOperationsFlow(
       const edited = await interrupt(c, "message_edit", 152);
       const revoked = await interrupt(c, "unsend", 153);
       return {
-        ...revoked,
+        taskId: revoked.taskId, runId: revoked.runId,
+        timings: [cancelled.timing, edited.timing, revoked.timing],
         groupMessages: [...cancelled.groupMessages, ...edited.groupMessages, ...revoked.groupMessages],
       };
     }

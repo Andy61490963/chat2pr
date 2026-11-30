@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, verify, type KeyObject } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { IncomingMessage, RequestListener } from "node:http";
 import { buffer } from "node:stream/consumers";
@@ -129,6 +129,22 @@ async function readBody(request: IncomingMessage): Promise<unknown> {
 
 /** 每次建立一個獨立的虛構儲存庫，由呼叫者把 handler 掛到驗收 HTTP 伺服器。 */
 export async function createGitHubProvider(options: { omitPullRequest?: boolean } = {}) {
+  let app: { id: string; key: KeyObject } | undefined;
+  const token = randomBytes(24).toString("hex");
+  let expires = 0;
+  function authorizedApp(auth: string) {
+    const match = /^bearer ([\w-]+)\.([\w-]+)\.([\w-]+)$/i.exec(auth);
+    if (!app || !match) return false;
+    try {
+      const [, header, payload, signature] = match;
+      const { alg } = JSON.parse(Buffer.from(header, "base64url").toString());
+      const { iss, iat, exp } = JSON.parse(Buffer.from(payload, "base64url").toString());
+      const now = Date.now() / 1000;
+      return alg === "RS256" && String(iss) === app.id && Number.isInteger(iat) && iat <= now &&
+        Number.isInteger(exp) && exp > now && exp <= now + 600 &&
+        verify("RSA-SHA256", Buffer.from(header + "." + payload), app.key, Buffer.from(signature, "base64url"));
+    } catch { return false; }
+  }
   const git = createObjects();
   const seed = await Promise.all(files.map(async (path): Promise<TreeEntry> => {
     const bytes = await readFile(new URL("../fixtures/lantern-tickets/" + path, import.meta.url));
@@ -227,6 +243,12 @@ export async function createGitHubProvider(options: { omitPullRequest?: boolean 
       const url = new URL(request.url ?? "/", "http://fixture.invalid");
       const path = decodeURIComponent(url.pathname);
       const query = url.searchParams;
+      const auth = request.headers.authorization ?? "";
+      const appRoute = path === "/app/installations" || path === "/app/installations/" + installationId + "/access_tokens" || path === "/repos/" + repo + "/installation";
+      if (appRoute ? !authorizedApp(auth) : expires <= Date.now() || !/^(?:bearer|token) /i.test(auth) || auth.slice(auth.indexOf(" ") + 1) !== token) {
+        request.resume();
+        return json({ message: "驗收 GitHub 授權無效" }, 401);
+      }
       const body = await readBody(request);
       if (method === "GET") {
         if (path === "/app/installations") return json([{ id: installationId }]);
@@ -234,7 +256,8 @@ export async function createGitHubProvider(options: { omitPullRequest?: boolean 
         if (path === "/repositories/" + repositoryId || path === "/repos/" + repo) return json(repository);
       }
       if (method === "POST" && path === "/app/installations/" + installationId + "/access_tokens") {
-        return json({ token: "ExampleInstallation266", expires_at: new Date(Date.now() + 3600000).toISOString() }, 201);
+        expires = Date.now() + 3600000;
+        return json({ token, expires_at: new Date(expires).toISOString() }, 201);
       }
       const prefix = "/repos/" + repo + "/";
       if (!path.startsWith(prefix)) throw new HttpError(404, "找不到驗收儲存庫");
@@ -399,5 +422,11 @@ export async function createGitHubProvider(options: { omitPullRequest?: boolean 
       return json({ message: "驗收替身處理失敗" }, 500);
     }
   };
-  return { handler, fixture, state, readPr, commitFixture, mergeFixturePr };
+  return { handler, fixture, state, readPr, commitFixture, mergeFixturePr, token,
+    registerApp(id: string, key: KeyObject) { app = { id, key }; },
+    publications() {
+      return [...state.issues.values(), ...state.pulls.values()].flatMap(row => [row.title, row.body])
+        .concat([...state.comments.values()].flat().map(row => row.body));
+    },
+  };
 }

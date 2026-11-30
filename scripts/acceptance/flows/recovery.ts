@@ -4,7 +4,7 @@ import { z } from "zod";
 import { discordId } from "../../../server/chat-platform.js";
 import type { Decisions } from "../../../server/triage.js";
 import { baselineFailurePlain, parseFailure } from "../../../shared/failure-text.js";
-import { basicFixture, discordChangeSteps, type BasicFlowContext } from "./basic.js";
+import { basicFixture, command, discordChangeSteps, reviewSteps, type BasicFlowContext } from "./basic.js";
 import type { ModelFault } from "./model-service.js";
 import type { ModelStep } from "./model-upstream.js";
 import { discordTaskInteraction, signedGitHubPrMerged } from "./signed-events.js";
@@ -34,6 +34,7 @@ export interface RecoveryFlowContext extends BasicFlowContext {
 /** F10 建立專案時就選自動設定，先用此回答通過綠色基底的專案驗證。 */
 export const recoverySetupStep: ModelStep = {
   kind: "text",
+  prompt: ["node --test", "package.json"],
   text: JSON.stringify({
     install: "npm ci --offline --ignore-scripts --no-audit --no-fund", test: "npm test",
     verification: "tests", explanation: "依據專案腳本執行全部票務測試。",
@@ -188,13 +189,11 @@ function request(projectId: string, second: boolean) {
     routing: { status: "clear", basis: "explicit", reason: "來源指定燈會專案。", evidence: [{ kind: "message", ...quote }] },
     targetBranch: { name: branch, basis: "explicit", reason: "來源指定 main。", evidence: [quote] },
   }] } satisfies z.output<typeof Decisions>;
-  return { packet, classify: { kind: "text", text: JSON.stringify(response) } satisfies ModelStep, review,
-    code: [command("sed -i 's/return batches.reduce/return (batches ?? []).reduce/' tickets.mjs && echo 'test(\"票批為空值\", () => assert.equal(countTickets(null), 0));' >> tickets.test.mjs"),
-      { kind: "text", text: "已處理空值票批並補上對應測試。" } satisfies ModelStep] };
-}
-
-function command(cmd: string): ModelStep {
-  return { kind: "tool", name: "exec_command", arguments: { cmd, workdir: "/workspace" } };
+  const prompt = [text, ...response.decisions[0].acceptance];
+  return { packet, classify: { kind: "text", prompt: [sourceId, text], text: JSON.stringify(response) } satisfies ModelStep,
+    review: reviewSteps(prompt, ["+  return (batches ?? []).reduce", '+test("票批為空值"'], "票批為空值"),
+    code: [command("sed -i 's/return batches.reduce/return (batches ?? []).reduce/' tickets.mjs && echo 'test(\"票批為空值\", () => assert.equal(countTickets(null), 0));' >> tickets.test.mjs && cat tickets.mjs tickets.test.mjs", prompt),
+      { kind: "text", output: ["return (batches ?? []).reduce", "assert.equal(countTickets(null), 0)"], text: "已處理空值票批並補上對應測試。" } satisfies ModelStep] };
 }
 
 async function submit(ctx: RecoveryFlowContext, work: ReturnType<typeof request>) {
@@ -276,8 +275,9 @@ async function baseline(ctx: RecoveryFlowContext, pending: Detail, work: ReturnT
   const repair = taskSchema.parse(await ctx.admin("POST", `/api/tasks/${id}/baseline-repair`, {}));
   assert(repair.baseline_repair && repair.id !== id && repair.summary.includes(brokenTest), "修復任務缺少原任務的失敗清單");
   const repairPending = await observe(ctx, repair.id, "awaiting_approval");
-  await ctx.setModelSteps([recoverySetupStep, command("sed -i 's/total - tickets/total + tickets/' tickets.mjs"),
-    { kind: "text", text: "已恢復票數加總。" }, ...work.review]);
+  await ctx.setModelSteps([recoverySetupStep, command("sed -i 's/total - tickets/total + tickets/' tickets.mjs && cat tickets.mjs", [repair.title, brokenTest]),
+    { kind: "text", output: ["return batches.reduce((total, tickets) => total + tickets, 0)"], text: "已恢復票數加總。" },
+    ...reviewSteps([repair.title, brokenTest], ["-  return batches.reduce((total, tickets) => total - tickets", "+  return batches.reduce((total, tickets) => total + tickets"])]);
   await approve(ctx, repairPending);
   const ready = await observe(ctx, repair.id, "ready");
   assert.equal(ready.task.base_sha, brokenSha);
@@ -312,7 +312,7 @@ async function hit(ctx: RecoveryFlowContext, label: string) {
 
 async function timeout(ctx: RecoveryFlowContext, variant: "resume" | "timeout-again",
   pending: Detail, work: ReturnType<typeof request>, inbox: Receiver) {
-  await ctx.setModelFault(work.code, { kind: "stall" });
+  await ctx.setModelFault(work.code, { kind: "stall", maxRequests: variant === "resume" ? 1 : 2 });
   await approve(ctx, pending);
   await hit(ctx, "獨立審查的訂閱請求已抵達掛起的上游");
   // 第一個審查請求仍在等待自己的期限；只有新的請求會使用重新設定的回覆。
@@ -348,7 +348,7 @@ async function backoff(ctx: RecoveryFlowContext, pending: Detail, work: ReturnTy
   const schedule: Retry[] = [];
   const faults = [{ kind: "error", status: 502 }, { kind: "disconnect" }] as const;
   for (const [index, fault] of faults.entries()) {
-    await ctx.setModelFault([], fault);
+    await ctx.setModelFault([], { ...fault, maxRequests: 5 });
     if (!index) await approve(ctx, pending);
     await hit(ctx, index ? "重試遭遇未完成的 Responses 串流" : "首次修改遭遇上游 502");
     const wait = await observe(ctx, pending.task.id, "queued", index + 1);

@@ -171,6 +171,7 @@ function fixture(entry: "normal" | "active" | "approval" | "memory" = "normal") 
     },
   } satisfies BasicFlowContext;
   const controls = {
+    containerExists: vi.fn(async () => [...details.values()].some(v => v.runs.some(run => !run.completed_at))),
     setModelSteps: vi.fn<OperationsControls["setModelSteps"]>(async (steps) => {
       const first = steps[0];
       if (first?.kind === "text") decision = Decisions.parse(JSON.parse(first.text)).decisions[0];
@@ -254,6 +255,7 @@ function current(f: Fixture) {
 }
 
 const activeEvents = [
+  { kind: "command_start", phase: "code", detail: "sleep 120 && cat -n tickets.mjs" },
   { kind: "container", phase: "code", containerId: "a".repeat(64), detail: null },
 ];
 
@@ -533,6 +535,7 @@ it.each([true, false])("準備專案時將自動設定選擇送到建立 API，�
     query: vi.fn(),
   };
   const admin = vi.fn<Parameters<typeof prepareProject>[1]>(async (_method, path) =>
+    path === "/api/integrations/check" ? ["codex", "github", "line", "runner"].map(name => ({ name, ok: true })) :
     path === "/api/projects" ? { id: project } : { ok: true },
   );
   expect(await prepareProject(db, admin, "lantern-example/lantern-tickets", "lantern-worker", auto)).toBe(
@@ -549,4 +552,33 @@ it.each([true, false])("準備專案時將自動設定選擇送到建立 API，�
 it("F15 指令自行跑完才清理會超過期限", async () => {
   const f = interruptedFixture(false, 120_000);
   await expect(runOperationsFlow(15, f.ctx, f.controls)).rejects.toThrow("期限");
+});
+
+it.each([true, false])("F16 必須由新執行回答，群組訊息也要在重啟後送達（%s）", async (deliverAfter) => {
+  const f = fixture("active");
+  const read = f.ctx.admin.getMockImplementation()!;
+  f.ctx.admin.mockImplementation(async (m, p, b) => p.endsWith("/events") ? { events: activeEvents } : read(m, p, b));
+  let resultId: ReturnType<typeof randomUUID> | undefined;
+  let message = "";
+  f.controls.restartRunner.mockImplementation(async () => {
+    const v = current(f);
+    message = v.task.title + "：合計 5 張";
+    const old = v.runs[0];
+    Object.assign(old, { completed_at: new Date().toISOString(), outcome: "queued" });
+    resultId = randomUUID();
+    v.runs.unshift({ ...old, id: resultId, outcome: "answered" });
+    Object.assign(v.task, { status: "answered", answer: "tickets.mjs 合計 5 張" });
+    v.history.push({ kind: "auto_retry", detail: "執行器連線中斷" }, { kind: "started", detail: "" }, { kind: "answered", detail: "" });
+    f.alerts.push({ task_id: v.task.id, kind: "answered", text: message });
+    f.receive(line.groupId, message);
+    return { instance, previousPid: 101, pid: 102 };
+  });
+  const poll = f.ctx.poll;
+  f.ctx.poll = async (label, probe) => {
+    if (deliverAfter && label.includes("重啟後群組")) f.receive(line.groupId, message);
+    return poll(label, probe);
+  };
+  const result = runOperationsFlow(16, f.ctx, f.controls);
+  if (deliverAfter) expect((await result).runId).toBe(resultId);
+  else await expect(result).rejects.toThrow("重啟後群組");
 });

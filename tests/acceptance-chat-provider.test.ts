@@ -38,30 +38,30 @@ it("用完每月額度時 HTTP push 回 monthly limit，免費 reply 仍送達�
   vi.stubEnv("AGENTFLOW_INSTANCE", "verify-266-line-20");
   vi.stubEnv("ACCEPTANCE_FLOW_REAL", "0");
   const chat = await chatFixture();
-  const line = new LineChatPlatform("Fixtureline");
+  const line = new LineChatPlatform("AcceptanceLineToken266");
   await chat.setLineQuotaExhausted(true);
-  const quota = await fetchLineQuota("Fixtureline");
+  const quota = await fetchLineQuota("AcceptanceLineToken266");
   expect(quota.used).toBe(quota.limit);
   const push = await fetch("https://api.line.me/v2/bot/message/push", { method: "POST",
-    headers: { "content-type": "application/json" }, body: JSON.stringify({ to: "C-lantern", messages: [{ type: "text", text: "推送" }] }) });
+    headers: { authorization: "Bearer AcceptanceLineToken266", "content-type": "application/json" }, body: JSON.stringify({ to: ("C" + "1".repeat(32)), messages: [{ type: "text", text: "推送" }] }) });
   expect(push.status).toBe(429);
   expect(await push.json()).toMatchObject({ message: expect.stringMatching(/monthly limit/i) });
-  chat.registerLineReply("Fixturefree", "C-lantern");
+  chat.registerLineReply("Fixturefree", ("C" + "1".repeat(32)));
   expect((await line.replyToMessage({ replyToken: "Fixturefree" }, ["收到"])).status).toBe(200);
-  expect(await chat.groupMessages("C-lantern")).toEqual(["收到"]);
+  expect(await chat.groupMessages(("C" + "1".repeat(32)))).toEqual(["收到"]);
   await chat.setLineQuotaExhausted(false);
-  expect((await fetchLineQuota("Fixtureline")).used).toBe(0);
+  expect((await fetchLineQuota("AcceptanceLineToken266")).used).toBe(0);
   vi.stubEnv("ACCEPTANCE_FLOW_REAL", "1");
   await expect(chat.setLineQuotaExhausted(true)).rejects.toThrow("固定劇本");
 });
 
 it("LINE 批次回覆與 Discord 頻道發送按群組保留送達順序，重送不重複入帳", async () => {
   const chat = await chatFixture();
-  const line = new LineChatPlatform("Fixtureline");
+  const line = new LineChatPlatform("AcceptanceLineToken266");
   const discord = chat.discord;
-  const channel = "100000000000000111";
-  chat.registerLineReply("Fixturereply", "C-lantern");
-  const pushed = await line.sendToGroup("C-lantern", "第一則", "Fixtureretry");
+  const channel = "100000000000000002";
+  chat.registerLineReply("Fixturereply", ("C" + "1".repeat(32)));
+  const pushed = await line.sendToGroup(("C" + "1".repeat(32)), "第一則", "Fixtureretry");
   const sent = await discord.sendToGroup(
     "discord:" + channel,
     "另一群",
@@ -76,7 +76,7 @@ it("LINE 批次回覆與 Discord 頻道發送按群組保留送達順序，重�
     await discord.sendToGroup("discord:" + channel, "另一群", "Fixturenonce"),
   ).toEqual(sent);
   expect(
-    (await line.sendToGroup("C-lantern", "第一則", "Fixtureretry"))
+    (await line.sendToGroup(("C" + "1".repeat(32)), "第一則", "Fixtureretry"))
       .newlyAccepted,
   ).toBe(false);
   expect(
@@ -91,15 +91,15 @@ it("LINE 批次回覆與 Discord 頻道發送按群組保留送達順序，重�
       text,
     ]),
   ).toEqual([
-    [1, "C-lantern", "push", "第一則"],
+    [1, ("C" + "1".repeat(32)), "push", "第一則"],
     [2, "discord:" + channel, "message", "另一群"],
-    [3, "C-lantern", "reply", "第二則"],
-    [4, "C-lantern", "reply", "第三則"],
+    [3, ("C" + "1".repeat(32)), "reply", "第二則"],
+    [4, ("C" + "1".repeat(32)), "reply", "第三則"],
   ]);
   const ids = chat.records.map((record) => record.messageId);
   expect(ids).toEqual([pushed.messageId, sent.messageId, ...batch.ids!]);
   expect(new Set(ids).size).toBe(4);
-  expect(await chat.groupMessages("C-lantern")).toEqual([
+  expect(await chat.groupMessages(("C" + "1".repeat(32)))).toEqual([
     "第一則",
     "第二則",
     "第三則",
@@ -108,7 +108,7 @@ it("LINE 批次回覆與 Discord 頻道發送按群組保留送達順序，重�
   expect(JSON.stringify(chat.records)).not.toMatch(/Fixture/);
   await discord.react("discord:" + channel, sent.messageId);
   await discord.sendToAdmin(
-    "discord:100000000000000011",
+    "discord:100000000000000004",
     "私訊",
     "Fixtureadmin",
   );
@@ -119,10 +119,10 @@ it("LINE 批次回覆與 Discord 頻道發送按群組保留送達順序，重�
 it("LINE 帳號、成員及群組資料可讀，只有推播消耗額度", async () => {
   await chatFixture();
   const bot = "https://api.line.me/v2/bot";
-  const before = await fetchLineQuota("Fixtureline");
+  const before = await fetchLineQuota("AcceptanceLineToken266");
   expect(before.used).toBe(0);
   expect(before.limit).toBeGreaterThan(0);
-  const read = async (path: string) => (await fetch(bot + path)).json();
+  const read = async (path: string) => (await fetch(bot + path, { headers: { authorization: "Bearer AcceptanceLineToken266" } })).json();
   expect(await read("/info")).toMatchObject({
     displayName: expect.any(String),
   });
@@ -140,16 +140,16 @@ it("LINE 帳號、成員及群組資料可讀，只有推播消耗額度", async
     });
   }
   const { count } = await read("/group/C-lantern/members/count");
-  await new LineChatPlatform("Fixtureline").sendToGroup(
-    "C-lantern",
+  await new LineChatPlatform("AcceptanceLineToken266").sendToGroup(
+    ("C" + "1".repeat(32)),
     "點燈",
     "Fixturekey",
   );
-  expect(await fetchLineQuota("Fixtureline")).toEqual({
+  expect(await fetchLineQuota("AcceptanceLineToken266")).toEqual({
     limit: before.limit,
     used: count,
   });
-  expect((await fetch(bot + "/unknown")).status).toBe(404);
+  expect((await fetch(bot + "/unknown", { headers: { authorization: "Bearer AcceptanceLineToken266" } })).status).toBe(404);
 });
 
 it("Discord 延後回覆、讀取、編輯原訊息與後續訊息沿用來源頻道", async () => {
@@ -283,19 +283,13 @@ it("GitHub API、封存與本機請求各自抵達指定服務，保留方法、
 });
 
 it("已登記的 GitHub 替身可直接供應 tarball，雙斜線路徑也留在本機", async () => {
-  const transport = vi.fn<typeof fetch>(async () => new Response("驗收"));
-  vi.stubGlobal("fetch", transport);
-  const origin = "http://127.0.0.1:15461";
+  const api = Fastify();
+  onTestFinished(() => api.close());
+  api.get("/*", req => ({ path: req.url }));
+  const origin = await api.listen({ port: 0, host: "127.0.0.1" });
   const routed = createAcceptanceFetch({ githubOrigin: origin });
-  for (const path of [
-    "/repos/demo/lantern/tarball/abc",
-    "//example.invalid/archive?step=2",
-  ]) {
-    await routed("https://api.github.com" + path);
-    const [input] = transport.mock.lastCall!;
-    expect(input instanceof Request ? input.url : input.toString()).toBe(
-      origin + path,
-    );
+  for (const path of ["/repos/demo/lantern/tarball/abc", "//example.invalid/archive?step=2"]) {
+    expect(await (await routed("https://api.github.com" + path)).json()).toEqual({ path });
   }
 });
 

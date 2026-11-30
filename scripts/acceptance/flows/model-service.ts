@@ -3,11 +3,22 @@ import { once } from "node:events";
 import { createModelUpstreamHandler, type ModelStep } from "./model-upstream.js";
 import { modelAccount, modelToken } from "./subscription.js";
 
-export type ModelFault = Extract<ModelStep, { kind: "error" | "disconnect" }> | { kind: "stall" };
+export type ModelFault = (Extract<ModelStep, { kind: "error" | "disconnect" }> | { kind: "stall" }) & { maxRequests?: number };
 
 export async function startModelService(alwaysUnavailable: boolean) {
-  let handler = createModelUpstreamHandler([]), requests = 0;
+  let failure: string | undefined;
+  const failed = new AbortController();
+  const reject = (reason: string) => {
+    failure ??= reason;
+    failed.abort(failure);
+  };
+  let handler = createModelUpstreamHandler([], reject), requests = 0;
   let prefix = 0, hits = 0, exhausted = false, repeat: ModelFault | undefined;
+  function verify() {
+    if (failure) throw new Error(failure);
+    if (prefix) throw new Error("模型劇本仍有 " + prefix + " 個未使用步驟");
+    if (repeat && !hits) throw new Error("指定故障沒有收到請求");
+  }
   const server = createServer(async (request, reply) => {
     if (request.method === "GET" && request.url === "/account") {
       const models = ["gpt-6.1-sol", "gpt-5.4-mini"].map((id, index) => ({ id, name: id, description: "驗收用模型", isDefault: index === 0, efforts: ["low", "medium", "high"], defaultEffort: "medium" }));
@@ -29,15 +40,22 @@ export async function startModelService(alwaysUnavailable: boolean) {
         }
         body = Buffer.concat(parts);
         const payload = body.length ? JSON.parse(body.toString("utf8")) : {};
-        if (!alwaysUnavailable && payload?.instructions === "只輸出數字 1。" && payload.input?.[0]?.content?.[0]?.text === "1") {
+        const [probe] = Array.isArray(payload?.input) ? payload.input : [];
+        if (!alwaysUnavailable && payload.instructions === "只輸出數字 1。" && payload.input?.length === 1 &&
+            probe?.role === "user" && probe.content?.length === 1 && probe.content[0]?.type === "input_text" && probe.content[0].text === "1") {
           await createModelUpstreamHandler([{ kind: "text", text: "1" }])(request, reply);
           return;
         }
-      } catch { reply.writeHead(400).end(); return; }
+      } catch { reject("模型請求格式錯誤"); reply.writeHead(400).end(); return; }
       requests++;
       if (prefix > 0) prefix--;
       else if (repeat) {
         hits++;
+        if (hits > (repeat.maxRequests ?? 1)) {
+          reject("故障階段收到超出預期的模型請求");
+          reply.writeHead(422).end();
+          return;
+        }
         if (repeat.kind === "stall") { request.resume(); return; }
         if (repeat.kind === "error" && repeat.status === 429) exhausted = true;
         createModelUpstreamHandler([repeat])(request, reply);
@@ -54,8 +72,10 @@ export async function startModelService(alwaysUnavailable: boolean) {
   return {
     origin: `http://127.0.0.1:${address.port}`,
     script(steps: readonly ModelStep[], fault?: ModelFault) {
-      handler = createModelUpstreamHandler(steps); prefix = steps.length; repeat = fault; hits = 0; exhausted = false;
+      verify();
+      handler = createModelUpstreamHandler(steps, reject); prefix = steps.length; repeat = fault; hits = 0; exhausted = false;
     },
+    verify, failed: failed.signal,
     faultHits: () => hits,
     requests: () => requests,
     close: () => new Promise<void>((done, fail) => { server.close(error => error ? fail(error) : done()); server.closeAllConnections(); }),

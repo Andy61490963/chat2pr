@@ -2,14 +2,14 @@ import { once } from "node:events";
 import { Database } from "../../../server/db.js";
 import { Containers } from "../../../server/containers.js";
 import { startFlowApplication } from "./application.js";
-import { runLineQuery, runDiscordChange } from "./basic.js";
+import { basicFixture, specification, runLineQuery, runDiscordChange } from "./basic.js";
 import { conversationFlows, type ConversationNumber } from "./conversations.js";
 import { installModelSteps, installModelFault, modelFaultHits, restartOwnRunner } from "./script-control.js";
 import { recoverySetupStep, runRecoveryFlow, type RecoveryNumber } from "./recovery.js";
 import { runOperationsFlow } from "./operations.js";
 import { startChatProvider } from "./chat-provider.js";
 import { createGitHubProvider } from "./github-provider.js";
-import { checkFlowEvidence, disposeRetainedWorkspaces, formatFlowFailure, queueDiagnosis, readFlowEvidence, settleFlowEvidence, waitForWorkDisposal, type RetainedRun } from "./evidence.js";
+import { checkFlowEvidence, expectedQuotaHold, disposeRetainedWorkspaces, formatFlowFailure, queueDiagnosis, readFlowEvidence, settleFlowEvidence, waitForWorkDisposal, type RetainedRun } from "./evidence.js";
 
 async function resources(instance: string) {
   const docker = new Containers(instance).docker;
@@ -29,9 +29,16 @@ async function main() {
   const chat = await startChatProvider();
   let app: Awaited<ReturnType<typeof startFlowApplication>> | undefined;
   const db = new Database(process.env.DATABASE_URL!);
+  const github = await createGitHubProvider({ omitPullRequest: input.fault === "pr" });
+  input.canaries.push(github.token);
+  let quotaTask: string | undefined;
+  let quotaIds: string[] = [];
   const capture = async () => {
     const outstanding = async () => [...await resources(instance)].filter(id => !baseline.has(id));
-    return readFlowEvidence(db, chat.records.map(row => row.text), await outstanding(), input.canaries);
+    const evidence = await readFlowEvidence(db, chat.records.map(row => row.text), await outstanding(), input.canaries, github.publications());
+    quotaIds = evidence.undelivered.filter(n => expectedQuotaHold(input.number, quotaTask, n)).map(n => n.id);
+    evidence.undelivered = evidence.undelivered.filter(n => !quotaIds.includes(n.id));
+    return evidence;
   };
   const dispose = async (runs: RetainedRun[]) => {
     const { HttpRunner } = await import("../../../server/execution.js");
@@ -49,10 +56,9 @@ async function main() {
   const onMessage = (packet: { event?: string }) => { void diagnose(packet).catch(() => {}); };
   process.on("message", onMessage);
   try {
-    const github = await createGitHubProvider({ omitPullRequest: input.fault === "pr" });
     step = "登入、啟用專案及驗證基底";
     if (input.number === 10) await installModelSteps([recoverySetupStep]);
-    app = await startFlowApplication({ chat, github, workerImage: "line-agentflow-worker:local", autoSetup: input.number === 10, setModelSteps: installModelSteps, restartRunner: restartOwnRunner });
+    app = await startFlowApplication({ chat, github, containerExists: async id => (await resources(instance)).has("容器 " + id), workerImage: "line-agentflow-worker:local", autoSetup: input.number === 10, setModelSteps: installModelSteps, restartRunner: restartOwnRunner });
     const { ctx } = app;
     const ack = once(process, "message");
     process.send({ event: "project", id: ctx.projectId });
@@ -61,10 +67,17 @@ async function main() {
     ctx.poll = (label, probe) => { step = label; process.send?.({ event: "step", detail: label }); return poll(label, probe); };
     step = `投遞情境 ${input.number} 的來源事件`;
     const result = input.number === 1 ? await runLineQuery(ctx) : input.number === 2 ? await runDiscordChange(ctx) :
+      input.number === 21 ? await runDiscordChange(ctx, () => app!.operations.discordEvent({
+        type: "create", id: specification.id, channel: basicFixture.discord.channelId, author: { id: basicFixture.discord.userId, name: "驗收志工" },
+        botId: basicFixture.discord.applicationId, name: "燈會／票務", text: "/任務 " + specification.text, images: [],
+        documents: [{ name: specification.name, url: "https://cdn.discordapp.com" + specification.path, size: Buffer.byteLength(specification.condition) }],
+      })) :
       input.number <= 9 ? await conversationFlows[input.number as ConversationNumber]({ ...ctx, setModelSteps: installModelSteps }) :
       input.number <= 14 ? await runRecoveryFlow(input.number as RecoveryNumber, { ...ctx, setModelSteps: installModelSteps, setModelFault: installModelFault, modelFaultHits, commitFixture: github.commitFixture, mergeFixturePr: github.mergeFixturePr }) :
       await runOperationsFlow(input.number, ctx, app.operations);
     step = "核對結案不變式";
+    quotaTask = result.taskId;
+    await app.pairNotifications();
     const runs = await retainedRuns();
     const retained = new Set<string>();
     await disposeRetainedWorkspaces(instance, runs, async (_id, workspace) => {
@@ -75,16 +88,16 @@ async function main() {
     await dispose(runs);
     const evidence = await settleFlowEvidence(capture);
     if (checkFlowEvidence(evidence, input.canaries).length) throw new Error("結案不變式未通過");
-    const { groupMessages, ...references } = result;
-    return { passed: true, references, detail: formatFlowFailure("完成", { ...evidence, messages: groupMessages }, input.canaries) };
+    const { groupMessages, timings, ...references } = { timings: [] as string[], ...result };
+    return { passed: true, references, detail: [...timings, ...quotaIds.map(id => "月額度情境待送通知 " + id), formatFlowFailure("完成", { ...evidence, messages: groupMessages }, input.canaries)].join("\n") };
   } catch (error) {
     let label = `${step}：${error instanceof Error ? error.message : "未知錯誤"}`;
     if (step !== "核對結案不變式") {
       try { await dispose(await retainedRuns()); } catch { label += "；本次工作副本未確認清除"; }
     }
-    const evidence = await settleFlowEvidence(capture).catch(() => ({ stranded: 0, stale: 0, leaks: 0, resources: [], states: ["無法讀取診斷"], audit: [], events: [], messages: chat.records.map(record => record.text) }));
+    const evidence = await settleFlowEvidence(capture).catch(() => ({ undelivered: [], stranded: 0, stale: 0, leaks: 0, resources: [], states: ["無法讀取診斷"], audit: [], events: [], messages: chat.records.map(record => record.text) }));
     const queue = evidence.stranded && app ? queueDiagnosis(await app.ctx.admin("GET", "/api/capacity").catch(() => null)) : "";
-    return { passed: false, detail: [formatFlowFailure(label, evidence, input.canaries), queue].filter(Boolean).join("\n") };
+    return { passed: false, failure: checkFlowEvidence(evidence, input.canaries).length ? undefined : { step, cause: error instanceof Error ? error.message : "未知錯誤" }, detail: [formatFlowFailure(label, evidence, input.canaries), queue].filter(Boolean).join("\n") };
   } finally {
     process.off("message", onMessage);
     try { await app?.close(); } finally { try { await chat.close(); } finally { await db.close(); } }

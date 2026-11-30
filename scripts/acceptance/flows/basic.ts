@@ -72,10 +72,10 @@ const discordSource = discordId(discord.interactionId);
 const discordGroup = discordId(discord.channelId);
 const total = /(?<![\d十百千萬])(?:5|五)\s*張/u;
 
-function classify(projectId: string, mode: "query" | "change"): ModelStep {
+function classify(projectId: string, mode: "query" | "change", attached = false): ModelStep {
   const query = mode === "query";
-  const sourceId = query ? line.messageId : discordSource;
-  const summary = query ? line.text : discord.text;
+  const sourceId = query ? line.messageId : attached ? discordId(specification.id) : discordSource;
+  const summary = query ? line.text : attached ? specification.text : discord.text;
   const quote = { sourceId, quote: summary };
   const response = {
     decisions: [
@@ -114,52 +114,55 @@ function classify(projectId: string, mode: "query" | "change"): ModelStep {
       },
     ],
   } satisfies z.output<typeof Decisions>;
-  return { kind: "text", text: JSON.stringify(response) };
+  return { kind: "text", prompt: attached ? [sourceId, summary, specification.condition] : [sourceId, summary], text: JSON.stringify(response) };
 }
 
-function command(cmd: string): ModelStep {
-  return {
-    kind: "tool",
-    name: "exec_command",
-    arguments: { cmd, workdir: "/workspace" },
-  };
+export function command(cmd: string, prompt: readonly string[]): ModelStep {
+  return { kind: "tool", name: "exec_command", arguments: { cmd, workdir: "/workspace" }, prompt };
 }
 
-export function lineQuerySteps(projectId: string): ModelStep[] {
+export const sumEvidence = "batches.reduce((total, tickets) => total + tickets, 0)";
+
+export function reviewSteps(prompt: readonly string[], patch: readonly string[], test?: string): ModelStep[] {
   return [
-    classify(projectId, "query"),
-    command("cat -n tickets.mjs tickets.test.mjs"),
-    {
-      kind: "text",
-      text: "## 先看重點\n兩批燈會票合計 5 張。\n\n## 程式依據\n`tickets.mjs:2` 從 0 開始累加每批票數，因此 2 加 3 等於 5。",
-    },
+    { ...command("cat /tmp/agentflow-review-*/manifest.json && cat /tmp/agentflow-review-*/*.patch", [...prompt, "你是獨立程式審查員"]),
+      reviewTests: ["尚未出票時總數為零", "fail 0", ...(test ? [test] : [])] },
+    { kind: "text", output: ['"basis": "readonly-baseline"', ...patch],
+      text: JSON.stringify({ passed: true, findings: [], notes: [] }) },
   ];
 }
 
-export function discordChangeSteps(projectId: string): ModelStep[] {
+export function lineQuerySteps(projectId: string, prompt: readonly string[] = [line.text, "回答兩批票的合計張數並引用程式位置"]): ModelStep[] {
   return [
-    classify(projectId, "change"),
-    command(
-      [
-        "sed -i 's/function countTickets(batches)/function countTickets(batches = [])/' tickets.mjs && cat >> tickets.test.mjs <<'EOF'",
-        "",
-        'test("省略批次時總票數為零", () => {',
-        "  assert.equal(countTickets(), 0);",
-        "});",
-        "EOF",
-      ].join("\n"),
-    ),
-    {
-      kind: "text",
-      text: "countTickets() 現在將省略的批次視為空清單，總票數為 0。已補上無參數呼叫的測試。",
-    },
-    command(
-      "cat /tmp/agentflow-review-*/manifest.json /tmp/agentflow-review-*/*.patch",
-    ),
-    {
-      kind: "text",
-      text: JSON.stringify({ passed: true, findings: [], notes: [] }),
-    },
+    classify(projectId, "query"),
+    command("cat -n tickets.mjs tickets.test.mjs", prompt),
+    { kind: "text", output: [sumEvidence, "assert.equal(countTickets([2, 3]), 5)"],
+      text: "## 先看重點\n兩批燈會票合計 5 張。\n\n## 程式依據\n`tickets.mjs:2` 從 0 開始累加每批票數，因此 2 加 3 等於 5。" },
+  ];
+}
+
+export const specification = {
+  id: "100000000000000021",
+  name: "票務規格.md",
+  condition: "霧藍七號的未出票批次按零張計算",
+  text: "請修改 lantern-tickets 的 main 分支，依附件調整預設票數並新增測試。",
+  path: "/attachments/" + discord.channelId + "/100000000000000022/tickets.md",
+};
+
+export function discordChangeSteps(projectId: string, attached = false): ModelStep[] {
+  const first = classify(projectId, "change", attached);
+  const prompt = [attached ? specification.text : discord.text, "省略批次時回傳 0", "既有票數加總仍正確"];
+  if (attached) prompt.push(specification.condition);
+  return [
+    first,
+    command([
+      "sed -i 's/function countTickets(batches)/function countTickets(batches = [])/' tickets.mjs && cat >> tickets.test.mjs <<'EOF'",
+      "", 'test("省略批次時總票數為零", () => {', "  assert.equal(countTickets(), 0);", "});", "EOF",
+      "cat tickets.mjs tickets.test.mjs",
+    ].join("\n"), prompt),
+    { kind: "text", output: ["function countTickets(batches = [])", "assert.equal(countTickets(), 0)"],
+      text: "countTickets() 現在將省略的批次視為空清單，總票數為 0。已補上無參數呼叫的測試。" },
+    ...reviewSteps(prompt, ["+export function countTickets(batches = [])", "+  assert.equal(countTickets(), 0)"], "省略批次時總票數為零"),
   ];
 }
 
@@ -284,6 +287,7 @@ function checkSource(
   view: z.output<typeof Detail>,
   ctx: BasicFlowContext,
   mode: "change" | "query",
+  source = mode === "query" ? line.messageId : discordSource,
 ) {
   const { task, projectReview } = view;
   assert.equal(task.mode, mode, "任務種類錯誤");
@@ -292,11 +296,9 @@ function checkSource(
     mode === "query" ? line.groupId : discordGroup,
     "任務群組錯誤",
   );
-  assert.deepEqual(
-    task.source_ids,
-    [mode === "query" ? line.messageId : discordSource],
-    "任務未對應本次訊息",
-  );
+  const document = source + ":document:100000000000000022";
+  assert(task.source_ids.includes(source) && task.source_ids.every(id =>
+    id === source || (source === discordId(specification.id) && id === document)), "任務未對應本次訊息");
   assert.equal(task.project_id, ctx.projectId, "任務專案錯誤");
   assert.equal(projectReview.repo, ctx.repository, "看板儲存庫錯誤");
   assert.equal(task.target_branch, basicFixture.branch, "看板目標分支錯誤");
@@ -394,13 +396,14 @@ export async function runLineQuery(ctx: BasicFlowContext) {
   return { taskId, runId: run.id, groupMessages: [answer] };
 }
 
-export async function runDiscordChange(ctx: BasicFlowContext) {
+export async function runDiscordChange(ctx: BasicFlowContext, attachment?: () => Promise<void>) {
+  const source = attachment ? discordId(specification.id) : discordSource;
   const parentOffset = (await ctx.groupMessages(discordGroup)).length;
-  const taskId = await startTask(ctx, discordGroup, discordSource, () =>
-    ctx.gateway(discordTaskInteraction(discord)),
+  const taskId = await startTask(ctx, discordGroup, source, attachment ?? (() =>
+    ctx.gateway(discordTaskInteraction(discord))),
   );
   const pending = await detailAt(ctx, taskId, "awaiting_approval", []);
-  checkSource(pending, ctx, "change");
+  checkSource(pending, ctx, "change", source);
   const { task, projectReview } = pending;
   const thread = task.discord_thread_id;
   assert(thread && thread !== discordGroup, "需求沒有專屬討論串");
@@ -437,7 +440,7 @@ export async function runDiscordChange(ctx: BasicFlowContext) {
     "running",
     "reviewing",
   ]);
-  checkSource(ready, ctx, "change");
+  checkSource(ready, ctx, "change", source);
   assert(
     ready.projectReview.confirmed &&
       ready.projectReview.confirmation?.kind === "manual",
