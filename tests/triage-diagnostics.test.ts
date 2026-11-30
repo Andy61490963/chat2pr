@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import sharp from "sharp";
-import { db, fixture, reset, session } from "./helpers.js";
+import { execFileSync } from "node:child_process";
+import { db, fixture, reset, session, testUrl } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { runTriageJob } from "../server/jobs.js";
 import { Budget } from "../server/budget.js";
@@ -68,7 +69,7 @@ const ignore = (sourceIds: string[]) => ({
 });
 const complete: Classifier = { classify: async ({ messages }) => [ignore(messages.map(m => m.id))] };
 
-it("舊圖、文件與文字連續三輪均送出全部來源，漏判分類與停止快照跨重試和成功保留", async () => {
+async function mixedBatch() {
   const png = await sharp({ create: { width: 1, height: 1, channels: 3, background: "white" } }).png().toBuffer();
   const image = Buffer.alloc(300000);
   png.copy(image);
@@ -81,6 +82,10 @@ it("舊圖、文件與文字連續三輪均送出全部來源，漏判分類與�
   await db.query("UPDATE messages SET received_at=now()-interval '3 days' WHERE id=ANY($1)", [
     Array.from({ length: 7 }, (_, i) => "img" + i),
   ]);
+}
+
+it("舊圖、文件與文字連續三輪均送出全部來源，漏判分類與停止快照跨重試和成功保留", async () => {
+  await mixedBatch();
   let omit = true;
   const calls: { messages: number; images: number; bytes: number; documents: number; documentTexts: number; oldImages: number }[] = [];
   const model = new CodexClassifier({
@@ -118,6 +123,7 @@ it("舊圖、文件與文字連續三輪均送出全部來源，漏判分類與�
     at: expect.any(String), batchId: expect.stringMatching(/^[0-9a-f-]{36}$/), elapsedMs: expect.any(Number),
     stage: "validate", code: "missing_sources",
     sources: { image: 11, document: 4, text: 9, other: 0 },
+    sourceImagesWithBytes: 11, sourceImageBytes: 3300000,
     suppliedImages: 6, imageBytes: 1800000, documentTexts: 0, omittedByCount: 5, omittedByBytes: 0,
     missing: { image: 1, document: 1, text: 1, other: 0 },
   });
@@ -127,6 +133,17 @@ it("舊圖、文件與文字連續三輪均送出全部來源，漏判分類與�
   expect(notices[0].text).toMatch(/漏判.*24 則/);
   safe([g.triage_recent, stop, notices, (await state()).alerts]);
   await db.migrate();
+  // 全新程序從指定測試資料庫讀取，排除依賴工作物件或連線內暫存的情況。
+  const restart = execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { Client } from "pg";
+    const client = new Client({ connectionString: process.env.TEST_DATABASE_URL });
+    await client.connect();
+    try {
+      const { rows } = await client.query("SELECT triage_failures,triage_recent,triage_last_stop FROM groups WHERE id='group-a'");
+      process.stdout.write(JSON.stringify(rows[0]));
+    } finally { await client.end(); }
+  `], { env: { ...process.env, TEST_DATABASE_URL: testUrl }, encoding: "utf8" });
+  expect(JSON.parse(restart)).toEqual({ triage_failures: 3, triage_recent: g.triage_recent, triage_last_stop: stop });
   expect((await retry()).statusCode).toBe(200);
   expect((await state()).groups[0]).toMatchObject({ triage_failures: 0, triage_pending: 24, triage_last_stop: stop });
   await expect(service(model).process(group)).rejects.toThrow("未完整處理");
@@ -145,16 +162,16 @@ it.each([
   ["暫時性服務錯誤", new AppError(503, exception), "service_unavailable"],
   ["未知例外即使文字提及逾時", new Error("逾時 503 " + exception), "unknown"],
 ] as const)("%s 只保留可信原因與批次欄位", async (_name, failure, code) => {
-  await ingest([{ id: "txt", type: "text", text: privateText }]);
+  await mixedBatch();
   const triage = service(new CodexClassifier({ upload: async () => {}, call: async () => { throw failure; } }));
   await expect(triage.process(group)).rejects.toThrow();
   const g = (await state()).groups[0];
-  expect(g.triage_recent[0]).toMatchObject({ stage: "model", code, sources: { text: 1 } });
+  expect(g.triage_recent[0]).toMatchObject({ stage: "model", code, sources: { text: 9, image: 11, document: 4 }, suppliedImages: 6 });
   safe([g.triage_recent, await db.one("SELECT triage_error,triage_recent FROM groups")]);
 });
 
 it("模型輸出格式錯誤不保存原文，只有管理者可讀批次與按重新辨識", async () => {
-  await ingest([{ id: "txt", type: "text", text: privateText }]);
+  await mixedBatch();
   const triage = service(new CodexClassifier({ upload: async () => {}, async call<T>() {
     return { exitCode: 0, stdout: JSON.stringify({ final: output + exception }), stderr: "" } as T;
   } }));
@@ -182,13 +199,19 @@ it("健康狀態保留啟用中的停止群組數、等候數與額度讀數，�
   await db.query("INSERT INTO groups(id,name,enabled,trigger_mode,triage_failures) VALUES('b','範例群組乙',true,'auto',0),('c','範例停用群組',false,'auto',3)");
   await db.query("INSERT INTO group_projects SELECT 'b',project_id,now() FROM group_projects WHERE group_id=$1", [group]);
   await ingest([{ id: "b1", type: "text", text: "乙群需求" }], "b");
-  await service(complete).process("b");
-  await db.query("INSERT INTO service_health(name,ok,detail) VALUES('triage',true,'最近一次判讀成功')");
+  await db.query("UPDATE groups SET first_pending_at=now()-interval '6 minutes' WHERE id='b'");
+  await runTriageJob(db, service(complete), "b");
+  expect(await db.one("SELECT ok,detail FROM service_health WHERE name='triage'"))
+    .toEqual({ ok: true, detail: "最近一次判讀成功" });
   const reading = async () => (await systemHealth(db)).find(r => r.name === "triage");
   expect(await reading()).toMatchObject({ ok: false, detail: expect.stringMatching(/1 個群組.*1 則/) });
   await db.query("UPDATE service_health SET ok=false,detail='判讀額度暫停（429）',probe_info=jsonb_build_object('triageReading','control') WHERE name='triage'");
   expect((await reading())?.detail).toMatch(/429.*1 個群組/);
   expect((await state()).groups.find((g: { id: string }) => g.id === group).triage_last_stop).toBeNull();
+  await ingest([{ id: "a2", type: "text", text: privateText }]);
+  await db.query("UPDATE groups SET triage_failures=3 WHERE id='b'");
+  expect((await reading())?.detail).toMatch(/429.*2 個群組.*2 則/);
+  expect(await dueTriageGroups(db)).toEqual([]);
 });
 
 it("舊版共用健康讀數含例外原文時，不會將它當成這次停止的原因", async () => {
@@ -226,7 +249,7 @@ it.each([
   ["圖片過多", "too_many_images", "image_count"],
   ["未識別的拒絕", "exampleother", "unknown"],
 ])("服務明確拒絕%s時使用結構化代碼，訊息文字不可決定分類", async (_name, apiCode, expected) => {
-  await ingest([{ id: "txt", type: "text", text: privateText }]);
+  await mixedBatch();
   vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: { code: apiCode, message: "image_too_large " + exception } }),
     { status: 400, headers: { "Content-Type": "application/json" } }));
   await expect(service(new OpenAIClassifier(new Budget(db))).process(group)).rejects.toThrow();
