@@ -4,6 +4,7 @@ import { db, fixture, reset, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { runTriageJob } from "../server/jobs.js";
 import { Budget } from "../server/budget.js";
+import { HttpRunner } from "../server/execution.js";
 import { GitHub } from "../server/github.js";
 import { Line } from "../server/line.js";
 import { AppError } from "../server/policy.js";
@@ -230,7 +231,20 @@ it.each([
     { status: 400, headers: { "Content-Type": "application/json" } }));
   await expect(service(new OpenAIClassifier(new Budget(db))).process(group)).rejects.toThrow();
   const g = (await state()).groups[0];
-  expect(g.triage_recent[0].code).toBe(expected);
+  expect(g.triage_recent[0]).toMatchObject({ code: expected, stage: "model" });
+  safe(g.triage_recent);
+});
+
+it.each([
+  ["連線期限", new DOMException(exception, "TimeoutError"), "timeout"],
+  ["連線中斷", new Error(exception, { cause: { code: "ECONNRESET" } }), "service_unavailable"],
+  ["未識別錯誤", new Error("TimeoutError " + exception), "unknown"],
+] as const)("執行器傳輸層的%s經過實際轉譯後仍有正確分類", async (_name, error, code) => {
+  await ingest([{ id: "txt", type: "text", text: privateText }]);
+  const runner = new HttpRunner(() => "ExampleToken310", async () => { throw error; });
+  await expect(service(new CodexClassifier(runner)).process(group)).rejects.toThrow();
+  const g = (await state()).groups[0];
+  expect(g.triage_recent[0]).toMatchObject({ stage: "model", code });
   safe(g.triage_recent);
 });
 
