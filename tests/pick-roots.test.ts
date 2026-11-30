@@ -314,6 +314,7 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
     )
       expect(actual).toEqual(expected);
   }
+  const counts = {查詢:0, 關聯任務:0, 關聯清單:0, 釐清:0, 空正文文件:0, 混合清單:0, 文字:0, 圖片:0, 可讀文件:0, 失敗文件:0, 引用:0, 循環:0, 背景:0, 補附件:0, 無關文件:0};
   let mainLists = 0,
     newLists = 0,
     gained = 0;
@@ -335,6 +336,7 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
       const attached = msgs.filter((m) =>
         commands.some((c) => attachedTo(c, m)),
       );
+      if (attached.some(m => !ids.includes(m.id))) counts.補附件++;
       return change(
         random(6) ? j : 0,
         ...new Set([...ids, ...attached.map((m) => m.id)]),
@@ -342,6 +344,31 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
     });
     const main = mainPickRoots("auto", msgs, items);
     const current = pickRoots("auto", msgs, items);
+    counts.查詢 += items.filter(d => d.taskType === "query").length;
+    counts.關聯任務 += items.filter(d => d.relatedTaskId).length;
+    counts.關聯清單 += items.filter(d => d.relatedListItemId).length;
+    counts.釐清 += items.filter(d => d.kind === "clarification").length;
+    for (const m of msgs) {
+      if (m.type === "text") counts.文字++;
+      if (m.type === "image") counts.圖片++;
+      if (m.type === "document") {
+        if (m.text === null) counts.空正文文件++;
+        if (m.document_error || !m.text) counts.失敗文件++;
+        else counts.可讀文件++;
+      }
+      if (m.contextOnly) counts.背景++;
+      if (m.quoted_id) counts.引用++;
+      const seen = new Set<string>();
+      let next: string | null = m.id;
+      while (next && !seen.has(next)) {
+        seen.add(next);
+        next = msgs.find(row=>row.id===next)?.quoted_id ?? null;
+      }
+      if (next) counts.循環++;
+    }
+    const roots = new Set(current.values());
+    const hasRoot = (type:string) => msgs.some(m=>m.type===type && roots.has(m.id));
+    if (hasRoot("text") && hasRoot("document")) counts.混合清單++;
     mainLists += new Set(main.values()).size;
     newLists += new Set(current.values()).size;
     gained += current.size - main.size;
@@ -352,6 +379,7 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
         );
     }
     const noise = { ...doc("無關文件", "1"), quoted_id: "0" };
+    counts.無關文件++;
     sameRoots(pickRoots("auto", [...msgs, noise], items), current);
     const noDocs = msgs.filter((m) => m.type !== "document");
     const textItems = items.map((d) => ({
@@ -362,6 +390,9 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
     sameRoots(pickRoots("auto", noDocs, textItems), expected);
     sameRoots(pickRoots("auto", [...noDocs, noise], textItems), expected);
   }
+  process.stderr.write(`差分類型：${JSON.stringify(counts)}\n`);
+  for (const [kind,count] of Object.entries(counts)) expect.soft(count, kind).toBeGreaterThan(0);
+  expect(counts.混合清單).toBeGreaterThanOrEqual(8000);
   expect(mainLists).toBeGreaterThan(1000);
   expect(newLists).toBeGreaterThan(1000);
   expect(gained).toBeGreaterThan(1000);
