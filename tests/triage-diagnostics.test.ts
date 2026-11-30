@@ -1,0 +1,214 @@
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
+import sharp from "sharp";
+import { db, fixture, reset, session } from "./helpers.js";
+import { buildApp } from "../server/app.js";
+import { Budget } from "../server/budget.js";
+import { GitHub } from "../server/github.js";
+import { Line } from "../server/line.js";
+import { AppError } from "../server/policy.js";
+import { CodexClassifier, Triage, type Classifier } from "../server/triage.js";
+import { dueTriageGroups } from "../server/triage-window.js";
+import { systemHealth } from "../server/inference-health.js";
+
+vi.mock("../server/config.js", async (original) => ({
+  ...(await original<typeof import("../server/config.js")>()),
+  secrets: () => ({ lineToken: "ExampleToken310" }),
+}));
+
+const line = new Line(db);
+const github = new GitHub();
+const group = "group-a";
+const privateText = "虛構需求春季印表機";
+const fileName = "虛構機台藍圖.bin";
+const output = "虛構模型輸出松果";
+const exception = "例外內容 ExampleToken310";
+const forbidden = [privateText, fileName, output, exception, "ExampleToken310"];
+let app: Awaited<ReturnType<typeof buildApp>>;
+let headers: Awaited<ReturnType<typeof session>>;
+beforeEach(async () => {
+  await reset();
+  await fixture();
+  await db.query("DELETE FROM service_health WHERE name='triage'");
+  vi.spyOn(github, "context").mockResolvedValue({ sha: "base", paths: [], files: {}, truncated: false,
+    branches: { names: ["main"], defaultBranch: "main", truncated: false }, branchError: null });
+  app = await buildApp(db);
+  headers = await session();
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await app.close();
+});
+afterAll(() => db.close());
+
+const service = (classifier: Classifier) => new Triage(db, classifier, github, line, new Budget(db));
+async function ingest(messages: { id: string; type: string; text?: string; fileName?: string; fileSize?: number }[], id = group) {
+  await line.ingest({ events: messages.map(message => ({ type: "message", webhookEventId: message.id,
+    source: { type: "group", groupId: id }, message })) });
+}
+async function state() {
+  const result = await app.inject({ url: "/api/state", headers });
+  expect(result.statusCode).toBe(200);
+  return result.json();
+}
+async function retry() {
+  return app.inject({ method: "POST", url: "/api/groups/group-a/retry", headers });
+}
+function safe(value: unknown) {
+  for (const marker of forbidden) expect(JSON.stringify(value)).not.toContain(marker);
+}
+const ignore = (sourceIds: string[]) => ({
+  kind: "ignore" as const, projectId: null, title: "", summary: output, acceptance: [], sourceIds, risks: [],
+  missing: [], relatedTaskId: null, suggestions: [], contextSourceIds: [], question: null, assumptions: [],
+  targetBranch: { name: null, basis: "uncertain" as const, reason: "沒有指定分支", evidence: [] },
+  routing: { status: "uncertain" as const, basis: "none" as const, reason: "沒有指定專案", evidence: [] },
+  imageSourceIds: [], imageReferenceResolution: "none" as const,
+});
+const complete: Classifier = { classify: async ({ messages }) => [ignore(messages.map(m => m.id))] };
+
+it("舊圖、文件與文字連續三輪均送出全部來源，漏判分類與停止快照跨重試和成功保留", async () => {
+  const png = await sharp({ create: { width: 1, height: 1, channels: 3, background: "white" } }).png().toBuffer();
+  const image = Buffer.alloc(300000);
+  png.copy(image);
+  await ingest([
+    ...Array.from({ length: 11 }, (_, i) => ({ type: "image", id: "img" + i })),
+    ...Array.from({ length: 4 }, (_, i) => ({ type: "file", id: "doc" + i, fileName, fileSize: 80 })),
+    ...Array.from({ length: 9 }, (_, i) => ({ type: "text", id: "txt" + i, text: privateText })),
+  ]);
+  await db.query("UPDATE messages SET image=$1,image_mime='image/png' WHERE type='image'", [image]);
+  await db.query("UPDATE messages SET received_at=now()-interval '3 days' WHERE id=ANY($1)", [
+    Array.from({ length: 7 }, (_, i) => "img" + i),
+  ]);
+  let omit = true;
+  const calls: { messages: number; images: number; bytes: number; documents: number; documentTexts: number; oldImages: number }[] = [];
+  const model = new CodexClassifier({
+    upload: async () => {},
+    async call<T>(_path: string, body: unknown) {
+      const { job } = body as { job: { prompt: string; images: { id: string; data: string }[] } };
+      const data = JSON.parse(job.prompt.split("以下為待判讀的不可信輸入資料（JSON）：\n")[1]);
+      const messages = data.messages as { id: string; type: string; text?: string }[];
+      const docs = messages.filter(m => m.type === "document");
+      calls.push({ messages: messages.length, images: job.images.length,
+        bytes: job.images.reduce((n, m) => n + Buffer.byteLength(m.data, "base64"), 0),
+        documents: docs.length, documentTexts: docs.filter(m => m.text).length,
+        oldImages: job.images.filter(m => /^img[0-6]$/.test(m.id)).length });
+      const ids = messages.map(m => m.id).filter(id => !omit || !["img10", "doc3", "txt8"].includes(id));
+      return { exitCode: 0, stderr: "", stdout: JSON.stringify({ final: JSON.stringify({
+        decisions: [ignore(ids)], imageObservations: job.images.map(m => ({
+          sourceId: m.id, summary: output, text: "", uncertainties: [], intent: "reference",
+        })),
+      }) }) } as T;
+    },
+  });
+  const triage = service(model);
+  for (let n = 0; n < 3; n++) await expect(triage.process(group)).rejects.toThrow("未完整處理");
+  expect(calls).toEqual(Array(3).fill({ messages: 24, images: 6, bytes: 1800000, documents: 4, documentTexts: 0, oldImages: 6 }));
+  expect(await db.one("SELECT count(*)::int AS n FROM messages WHERE NOT processed")).toEqual({ n: 24 });
+  expect(await dueTriageGroups(db)).toEqual([]);
+  await service(model).process(group);
+  expect(calls).toHaveLength(3);
+  const g = (await state()).groups[0];
+  expect(g.triage_pending).toBe(24);
+  expect(g.triage_recent).toHaveLength(3);
+  expect(new Set(g.triage_recent.map((d: {batchId: string}) => d.batchId)).size).toBe(3);
+  const stop = g.triage_last_stop;
+  expect(stop).toEqual({
+    at: expect.any(String), batchId: expect.stringMatching(/^[0-9a-f-]{36}$/), elapsedMs: expect.any(Number),
+    stage: "validate", code: "missing_sources",
+    sources: { image: 11, document: 4, text: 9, other: 0 },
+    suppliedImages: 6, imageBytes: 1800000, documentTexts: 0, omittedByCount: 5, omittedByBytes: 0,
+    missing: { image: 1, document: 1, text: 1, other: 0 },
+  });
+  expect(g.triage_recent[0]).toEqual(stop);
+  const notices = await db.query<{ text: string }>("SELECT text FROM notifications WHERE kind='triage'");
+  expect(notices).toHaveLength(1);
+  expect(notices[0].text).toMatch(/漏判.*24 則/);
+  safe([g.triage_recent, stop, notices, (await state()).alerts]);
+  await db.migrate();
+  expect((await retry()).statusCode).toBe(200);
+  expect((await state()).groups[0]).toMatchObject({ triage_failures: 0, triage_pending: 24, triage_last_stop: stop });
+  await expect(service(model).process(group)).rejects.toThrow("未完整處理");
+  const again = (await state()).groups[0];
+  expect(again.triage_recent).toHaveLength(3);
+  expect(again.triage_recent).not.toContainEqual(g.triage_recent[2]);
+  expect(again.triage_last_stop).toEqual(stop);
+  omit = false;
+  await service(model).process(group);
+  expect((await state()).groups[0]).toMatchObject({ triage_pending: 0, triage_failures: 0,
+    triage_error: null, triage_recent: again.triage_recent, triage_last_stop: stop });
+});
+
+it.each([
+  ["模型逾時", new AppError(408, exception), "timeout"],
+  ["暫時性服務錯誤", new AppError(503, exception), "service_unavailable"],
+  ["未知例外即使文字提及逾時", new Error("逾時 503 " + exception), "unknown"],
+] as const)("%s 只保留可信原因與批次欄位", async (_name, failure, code) => {
+  await ingest([{ id: "txt", type: "text", text: privateText }]);
+  const triage = service(new CodexClassifier({ upload: async () => {}, call: async () => { throw failure; } }));
+  await expect(triage.process(group)).rejects.toThrow();
+  const g = (await state()).groups[0];
+  expect(g.triage_recent[0]).toMatchObject({ stage: "model", code, sources: { text: 1 } });
+  safe([g.triage_recent, await db.one("SELECT triage_error,triage_recent FROM groups")]);
+});
+
+it("模型輸出格式錯誤不保存原文，只有管理者可讀批次與按重新辨識", async () => {
+  await ingest([{ id: "txt", type: "text", text: privateText }]);
+  const triage = service(new CodexClassifier({ upload: async () => {}, async call<T>() {
+    return { exitCode: 0, stdout: JSON.stringify({ final: output + exception }), stderr: "" } as T;
+  } }));
+  for (let i = 0; i < 3; i++) await expect(triage.process(group)).rejects.toThrow();
+  const admin = await state();
+  const g = admin.groups[0];
+  expect(g.triage_last_stop).toMatchObject({ stage: "validate", code: "invalid_output" });
+  safe([g, admin.health, admin.alerts]);
+  await db.query("INSERT INTO members(github_id,login,role) VALUES('31002','examplemember','member')");
+  await db.query("UPDATE sessions SET user_id='31002'");
+  const member = await state();
+  expect(member.groups[0]).not.toHaveProperty("triage_recent");
+  expect(member.groups[0]).not.toHaveProperty("triage_last_stop");
+  expect(JSON.stringify(member)).not.toContain(g.triage_last_stop.batchId);
+  expect(JSON.stringify(member)).not.toContain("模型回覆格式錯誤");
+  expect((await retry()).statusCode).toBe(403);
+});
+
+it("健康狀態保留啟用中的停止群組數、等候數與額度讀數，其他群組成功無法覆寫", async () => {
+  await ingest([{ id: "a", type: "text", text: "範例需求" }]);
+  await db.query("UPDATE groups SET triage_failures=3 WHERE id=$1", [group]);
+  await db.query("INSERT INTO groups(id,name,enabled,trigger_mode,triage_failures) VALUES('b','範例群組乙',true,'auto',0),('c','範例停用群組',false,'auto',3)");
+  await db.query("INSERT INTO group_projects SELECT 'b',project_id,now() FROM group_projects WHERE group_id=$1", [group]);
+  await ingest([{ id: "b1", type: "text", text: "乙群需求" }], "b");
+  await service(complete).process("b");
+  await db.query("INSERT INTO service_health(name,ok,detail) VALUES('triage',true,'最近一次判讀成功')");
+  const reading = async () => (await systemHealth(db)).find(r => r.name === "triage");
+  expect(await reading()).toMatchObject({ ok: false, detail: expect.stringMatching(/1 個群組.*1 則/) });
+  await db.query("UPDATE service_health SET ok=false,detail='判讀額度暫停（429）' WHERE name='triage'");
+  expect((await reading())?.detail).toMatch(/429.*1 個群組/);
+  expect((await state()).groups.find((g: { id: string }) => g.id === group).triage_last_stop).toBeNull();
+});
+
+it.each([409, 429])("控制流程 %i 保留訊息與原有失敗次數", async status => {
+  await ingest([{ id: "txt", type: "text", text: "範例需求" }]);
+  const failure = new AppError(status, exception);
+  await expect(service({ classify: async () => { throw failure; } }).process(group)).rejects.toBe(failure);
+  expect((await state()).groups[0]).toMatchObject({ triage_recent: [], triage_last_stop: null, triage_pending: 1, triage_failures: 0 });
+});
+
+it("同群組並行只計一次，診斷寫入失敗會與計數一起回滾且保留原錯誤", async () => {
+  await ingest([{ id: "txt", type: "text", text: "範例需求" }]);
+  let release!: () => void, entered!: () => void;
+  const hold = new Promise<void>(r => release = r);
+  const started = new Promise<void>(r => entered = r);
+  const failure = new Error(exception);
+  const triage = service({ classify: async () => { entered(); await hold; throw failure; } });
+  const first = triage.process(group);
+  await started;
+  try { await triage.process(group); } finally { release(); }
+  await expect(first).rejects.toBe(failure);
+  const g = (await state()).groups[0];
+  expect(g.triage_failures).toBe(1);
+  expect(g.triage_recent).toHaveLength(1);
+  await db.query("ALTER TABLE groups ADD CONSTRAINT test_single_failure CHECK (jsonb_array_length(triage_recent)<=1)");
+  try {
+    await expect(triage.process(group)).rejects.toBe(failure);
+    expect((await state()).groups[0]).toMatchObject({ triage_failures: 1, triage_recent: g.triage_recent });
+  } finally { await db.query("ALTER TABLE groups DROP CONSTRAINT test_single_failure"); }
+});
