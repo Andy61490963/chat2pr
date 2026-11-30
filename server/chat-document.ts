@@ -12,6 +12,15 @@ const tooLarge = "文件超過 8 MiB，請拆分後重新上傳";
 const unavailable = "無法下載文件，請重新上傳";
 export const documentsPerTask = 4;
 
+export function hasDocumentText(m: Message): m is Message & { text: string } {
+  return m.type === "document" && !!m.text && !m.document_error;
+}
+
+export function attachedTo(message: Message, source: Message) {
+  return !!(message.quoted_id && (message.quoted_id === source.id || message.quoted_id === source.discord_message_id)) ||
+    (source.type === "document" && source.discord_message_id === message.id);
+}
+
 async function download(line: ContentSource, m: Message) {
   let response: Response;
   if (m.id.startsWith("discord:")) {

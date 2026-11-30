@@ -1,5 +1,5 @@
 import { loadChatImage } from "./chat-image.js";
-import { documentsPerTask, loadChatDocument } from "./chat-document.js";
+import { attachedTo, documentsPerTask, hasDocumentText, loadChatDocument } from "./chat-document.js";
 import { Assumptions, Question, clarifyDecision } from "./clarification.js";
 import { askInGroup } from "./answers.js";
 import {
@@ -40,7 +40,7 @@ import {
 import { Retrieval, recordLookup, type Lookup } from "./retrieval.js";
 import OpenAI from "openai";
 import { z } from "zod";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Database } from "./db.js";
 import { Budget, prices } from "./budget.js";
 import { GitHub } from "./github.js";
@@ -460,10 +460,6 @@ export class ModeClassifier implements Classifier {
       throw error;
     }
   }
-}
-function attachedTo(message: Message, source: Message) {
-  return !!(message.quoted_id && (message.quoted_id === source.id || message.quoted_id === source.discord_message_id)) ||
-    (source.type === "document" && source.discord_message_id === message.id);
 }
 
 /** 一則 Discord 訊息及其所有附件同輪判讀。後面的獨立指令留在佇列，不占用這輪的文件額度。 */
@@ -1353,6 +1349,13 @@ export class Triage {
         throw new AppError(409, "來源訊息已改變，重新彙整");
       await saveImageObservations(c, messages, observations);
       const pickByDecision = pickRoots(group.trigger_mode, messages, decisions);
+      const documentEvidence = new Map(messages.filter(hasDocumentText).map((m) => [m.id, {
+        mechanism: "direct" as const,
+        source_kind: "message" as const,
+        source_id: m.id,
+        source_time: m.received_at,
+        source_hash: createHash("sha256").update(m.text).digest("hex"),
+      }]));
       const lists = new Map<string, PickItem[]>();
       const reviewedTasks = new Set<string>();
       const selectedSources = new Map<string, string[]>();
@@ -1402,7 +1405,7 @@ export class Triage {
           (m) =>
             d.sourceIds.includes(m.id) &&
             (!["text", "image", "document"].includes(m.type) ||
-              (m.type === "document" && (!m.text || !!m.document_error)) ||
+              (m.type === "document" && !hasDocumentText(m)) ||
               (m.type === "image" && !m.image)),
         );
         const ignored =
@@ -1728,20 +1731,21 @@ export class Triage {
                   ]
                 : [],
             ),
-            evidence: (lookup?.hits ?? []).flatMap((h) =>
-              selected.has(h.id) && ["message", "image"].includes(h.kind)
-                ? [
-                    {
+            evidence: [
+              ...sourceIds.flatMap((id) => documentEvidence.get(id) ?? []),
+              ...(lookup?.hits ?? []).flatMap((h) =>
+                selected.has(h.id) && ["message", "image"].includes(h.kind)
+                  ? [{
                       mechanism: "vector" as const,
                       source_kind: h.kind,
                       source_id: h.id,
                       source_time: h.source_time,
                       source_hash: h.source_hash,
                       score: h.score,
-                    },
-                  ]
-                : [],
-            ),
+                    }]
+                  : [],
+              ),
+            ],
             routingEvidence: routingSources.flatMap((s) =>
               routingIds.has(s.id)
                 ? [
@@ -1961,8 +1965,10 @@ export class Triage {
           if (manual && t.question) await askInGroup(c, t);
         }
       }
-      for (const [root, items] of lists)
-        await savePickList(c, group.id, root, items);
+      for (const [root, items] of lists) {
+        const hasDocument = items.some((item) => item.source_ids.some((id) => documentEvidence.has(id)));
+        await savePickList(c, group.id, root, sourceRevisions.get(root)!, items, hasDocument);
+      }
       if (lookup) {
         if (!reviewedTasks.size) await recordLookup(c, lookup, null);
         for (const taskId of reviewedTasks)

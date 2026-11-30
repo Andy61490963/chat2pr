@@ -47,6 +47,38 @@ describe("從同一則根訊息收成待挑選清單", () => {
     expect(pickRoots("auto", messages, items).size).toBe(0);
   });
 
+  it("無正文、擷取失敗的文件、圖片及只供參考的舊文件不會自行成為清單", () => {
+    for (const source of [
+      { type: "document", text: null },
+      { type: "document", text: "錯誤說明", document_error: "文件無法讀取" },
+      { type: "image", text: "範例圖片", image: Buffer.from("example") },
+      { type: "document", text: "先前規格", contextOnly: true },
+    ]) {
+      const doc = { ...messages[0], ...source };
+      expect(pickRoots("auto", [doc], [1, 2, 3].map((i) => change(i, doc.id))).size).toBe(0);
+    }
+  });
+
+  it("說明文字同時提到兩份文件時，只引用說明的項目不歸入任一份文件", () => {
+    const docs = ["a", "b"].map((id) => ({ ...messages[0], id, type: "document", text: "範例規格" }));
+    const items = docs.flatMap(({ id }) => [
+      change(1, id), change(2, id), change(3, "meeting", id),
+    ]);
+    const note = change(4, "meeting");
+    const roots = pickRoots("auto", [...messages, ...docs], [...items, note]);
+    expect([...roots.values()]).toEqual(["a", "a", "a", "b", "b", "b"]);
+    expect(roots.has(note)).toBe(false);
+  });
+
+  it("兩份規格各自回覆同一則文字時，保留各自的文件來源", () => {
+    const docs = ["a", "b"].map((id) => ({
+      ...messages[0], id, type: "document", text: "範例規格", quoted_id: "meeting",
+    }));
+    const items = docs.flatMap(({ id }) => [1, 2, 3].map((i) => change(i, id)));
+    expect([...pickRoots("auto", [...messages, ...docs], items).values()])
+      .toEqual(["a", "a", "a", "b", "b", "b"]);
+  });
+
   it("查詢、補充、重複結果、歷史來源與指令模式都不補足門檻", () => {
     const first = change(1, "meeting");
     const second = change(2, "meeting");

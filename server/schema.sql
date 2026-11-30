@@ -809,9 +809,12 @@ CREATE TABLE IF NOT EXISTS pick_lists (
  version int NOT NULL DEFAULT 1,
  items jsonb NOT NULL,
  created_at timestamptz NOT NULL DEFAULT now(),
- closed_at timestamptz,
- UNIQUE (group_id, root_id)
+ closed_at timestamptz
 );
+-- Discord 更換文件時保留根訊息識別碼；新版可另建清單，同一版仍只建一次。
+ALTER TABLE pick_lists ADD COLUMN IF NOT EXISTS root_revision integer NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS pick_list_root_version ON pick_lists(group_id,root_id,root_revision);
+ALTER TABLE pick_lists DROP CONSTRAINT IF EXISTS pick_lists_group_id_root_id_key;
 CREATE INDEX IF NOT EXISTS pending_pick_lists ON pick_lists(group_id,created_at) WHERE closed_at IS NULL;
 
 -- 管理者拒絕或結束任務時選的原因（代碼見 shared/status-glossary.ts 的 endReasonLabels）。

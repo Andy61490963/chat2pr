@@ -4,6 +4,7 @@ import type { PickList } from "../shared/pick-list.js";
 import type { ContextEvidenceInput } from "../shared/context-evidence.js";
 import type { Group, Message, Task, TriageDecision } from "../shared/types.js";
 import { requireAdmin } from "./auth.js";
+import { attachedTo, hasDocumentText } from "./chat-document.js";
 import type { Database, DbClient } from "./db.js";
 import { notifyGroupDirect } from "./group-replies.js";
 import { imageHash, saveTaskImageRefs } from "./image-context.js";
@@ -42,6 +43,25 @@ type StoredList = {
   items: PickItem[];
 };
 
+function documentRootsForText(messages: Message[], decisions: TriageDecision[]) {
+  const cited = new Set(decisions.flatMap((d) => d.sourceIds));
+  const texts = messages.filter((m) => !m.contextOnly && m.type === "text" && cited.has(m.id));
+  const roots = new Map<string, string | null>();
+  for (const doc of messages.filter(hasDocumentText)) {
+    const captions = texts.filter((m) => attachedTo(m, doc));
+    // 舊文件只供參考。本批引用它的說明可共用第一則新訊息作根。
+    const root = doc.contextOnly ? captions[0]?.id : doc.id;
+    if (!root) continue;
+    const linked = new Set(decisions.filter((d) => d.sourceIds.includes(doc.id)).flatMap((d) => d.sourceIds));
+    for (const m of texts) {
+      if (!captions.includes(m) && (!linked.has(m.id) || attachedTo(doc, m))) continue;
+      // 同一段文字與多份獨立文件都有關聯時，不能替只引用文字的項目猜一份文件。
+      roots.set(m.id, roots.has(m.id) && roots.get(m.id) !== root ? null : root);
+    }
+  }
+  return roots;
+}
+
 export function pickRoots(
   mode: Group["trigger_mode"],
   messages: Message[],
@@ -51,28 +71,29 @@ export function pickRoots(
   if (mode !== "auto") return joined;
   const roots = new Map(
     messages
-      .filter((m) => !m.contextOnly && m.type === "text")
+      .filter((m) => !m.contextOnly && (m.type === "text" || hasDocumentText(m)))
       .map((m) => [m.id, m]),
   );
+  const changes = decisions.filter((d) =>
+    ["request", "clarification"].includes(d.kind) && d.taskType !== "query" &&
+    !d.relatedTaskId && !d.relatedListItemId,
+  );
+  const byDocument = documentRootsForText(messages, changes);
+  const documents = [...roots.values()].filter((m) => m.type === "document");
   const buckets = new Map<string, Map<TriageDecision, string>>();
-  for (const d of decisions) {
-    if (
-      !["request", "clarification"].includes(d.kind) ||
-      d.taskType === "query" ||
-      d.relatedTaskId ||
-      d.relatedListItemId
-    )
-      continue;
-    let root = d.sourceIds.find((id) => roots.has(id));
-    // 同一段清單的分則訊息可用 LINE 回覆連回同一則根訊息。
+  for (const d of changes) {
+    const first = d.sourceIds.find((id) => roots.has(id));
+    if (!first) continue;
+    const doc = documents.find((m) => d.sourceIds.includes(m.id));
+    let root = doc?.id ?? byDocument.get(first) ?? first;
+    // 同一段清單的分則訊息可用回覆連回根訊息。
     const visited = new Set<string>();
-    while (root && !visited.has(root)) {
+    while (roots.get(root)?.type === "text" && !visited.has(root)) {
       visited.add(root);
       const parent = roots.get(root)?.quoted_id;
       if (!parent || !roots.has(parent) || visited.has(parent)) break;
       root = parent;
     }
-    if (!root) continue;
     const items = buckets.get(root) ?? new Map<TriageDecision, string>();
     items.set(
       d,
@@ -144,24 +165,32 @@ export async function savePickList(
   c: DbClient,
   groupId: string,
   rootId: string,
+  rootRevision: number,
   items: PickItem[],
+  hasDocument: boolean,
 ) {
   const {
     rows: [list],
   } = await c.query<{ id: string }>(
-    "INSERT INTO pick_lists(group_id,root_id,items) VALUES($1,$2,$3) ON CONFLICT(group_id,root_id) DO NOTHING RETURNING id",
-    [groupId, rootId, JSON.stringify(items)],
+    `INSERT INTO pick_lists(group_id,root_id,root_revision,items) VALUES($1,$2,$3,$4)
+     ON CONFLICT(group_id,root_id,root_revision) DO NOTHING RETURNING id`,
+    [groupId, rootId, rootRevision, JSON.stringify(items)],
   );
-  if (list)
-    await notifyGroupDirect(
-      c,
-      groupId,
-      null,
-      "triage",
-      `pick-list:${list.id}`,
-      `收到 ${items.length} 項待辦，管理者挑選後才會開始處理。`,
-      rootId,
+  if (!list) return;
+  if (hasDocument)
+    await c.query(
+      "INSERT INTO notifications(kind,dedupe_key,text) VALUES('approval',$1,$2)",
+      [`pick-list:${list.id}`, `規格文件整理出 ${items.length} 項待辦，請到看板收件匣挑選要建立的任務。`],
     );
+  await notifyGroupDirect(
+    c,
+    groupId,
+    null,
+    "triage",
+    `pick-list:${list.id}`,
+    `收到 ${items.length} 項待辦，管理者挑選後才會開始處理。`,
+    rootId,
+  );
 }
 
 export async function updatePickItem(
