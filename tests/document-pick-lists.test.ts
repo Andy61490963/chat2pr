@@ -1,3 +1,4 @@
+import { taskDocuments } from "../server/chat-document.js";
 import { readFile } from "node:fs/promises";
 import { recordContextEvidence } from "../server/task-context.js";
 import { createHash, createHmac } from "node:crypto";
@@ -601,7 +602,7 @@ it.each([2, 3])(
     expect((await resolve(pickLists[0])).statusCode).toBe(200);
     const [task] = (await state()).tasks;
     expect(task.source_ids).toContain(used);
-    expect(task.source_ids).not.toContain(parent + ":document:301");
+    expect(task.source_ids).toContain(parent + ":document:301");
     await expect(
       validateTaskSources(db, task.id, task.version),
     ).resolves.toBeUndefined();
@@ -927,6 +928,10 @@ it.each(["撤回", "到期", "沒有正文", "讀取失敗"])(
       },
     });
     expect(res.statusCode).toBe(409);
+    if (kind === "撤回" || kind === "到期") {
+      expect(res.body).toContain("來源訊息已"+kind);
+      await expect(validateTaskSources(db,task.id,task.version)).rejects.toThrow("來源訊息已"+kind);
+    }
     expect((await state()).tasks[0].version).toBe(task.version);
   },
 );
@@ -968,21 +973,186 @@ it("從原本雙欄唯一鍵升級後保留已結束清單，同一來源只允�
   }
 });
 
-it("同層未引用的不可讀附件不會成為清單項目的來源或缺漏", async () => {
-  const other = {
-    ...attachment,
-    name: "不支援的範例.bin",
-    url: attachment.url.replace("/301/", "/308/"),
-  };
-  await discordDocument("讀取範例文件", [attachment, other]);
-  const parent = discordId("302");
-  const used = parent + ":document:301";
-  await processGroup(discordGroup, async () =>
-    titles.slice(0, 3).map((title) => request(title, parent, used)),
-  );
-  const [list] = (await state()).pickLists;
+it.each([
+  "LINE 引用文件",
+  "LINE 補充時再次引用文件",
+  "Discord 一份文件",
+  "Discord 兩份文件",
+  "Discord 不可讀附件",
+  "Discord 補充項目",
+])(
+  "%s 直接建立與清單挑選有相同的來源、執行文件、缺漏與文件證據",
+  async (scenario) => {
+    const line = scenario.startsWith("LINE");
+    const supplement = scenario.includes("補充");
+    const unreadable = scenario === "Discord 不可讀附件";
+    const two = scenario === "Discord 兩份文件" || unreadable;
+    const second = {
+      ...attachment,
+      name: unreadable ? "範例附件.bin" : "第二份規格.txt",
+      url: attachment.url.replace("/301/example.txt", "/308/other.txt"),
+    };
+    const otherText = "第二份範例正文";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async (url: string) =>
+          new Response(url === second.url ? otherText : content),
+      ),
+    );
+    const parent = line ? "note" : discordId("302");
+    const docParent = supplement ? (line ? "again" : discordId("309")) : parent;
+    const docId = line ? "spec" : docParent + ":document:301";
+    const otherId = docParent + ":document:308";
+    const expectedDocs = [
+      { name: file, text: content },
+      ...(two && !unreadable ? [{ name: second.name, text: otherText }] : []),
+    ];
+    const group = line ? "group-a" : discordGroup;
+
+    async function run(count: number) {
+      if (line) {
+        await lineDocument();
+        await lineMessage({
+          id: parent,
+          type: "text",
+          text: "請依文件調整",
+          quotedMessageId: docId,
+        });
+      } else
+        await discordDocument(
+          "請整理範例需求",
+          supplement ? [] : two ? [attachment, second] : [attachment],
+        );
+      const checkRows = async () => {
+        const rows = await db.query<{ id: string; document_url: string }>(
+          "SELECT id,document_url FROM messages WHERE group_id=$1 AND type='document' ORDER BY id",
+          [group],
+        );
+        expect(rows.map((r) => r.id)).toEqual(two ? [docId, otherId] : [docId]);
+        if (two)
+          expect(rows.map((r) => r.document_url)).toEqual([
+            attachment.url,
+            second.url,
+          ]);
+      };
+      if (line || !supplement) await checkRows();
+      await processGroup(group, async () =>
+        titles.slice(0, count).map((t) => ({
+          ...request(t, parent),
+          kind: supplement ? ("clarification" as const) : ("request" as const),
+        })),
+      );
+      const initial = await state();
+      expect(initial.tasks).toHaveLength(count === 2 ? 2 : 0);
+      expect(initial.pickLists).toHaveLength(count === 2 ? 0 : 1);
+      if (supplement) {
+        if (line)
+          await lineMessage({
+            id: docParent,
+            type: "text",
+            text: "依同一份文件補充",
+            quotedMessageId: docId,
+          });
+        else
+          await ingestDiscord(db, {
+            type: "create",
+            channel,
+            id: "309",
+            name: "範例頻道",
+            author: { id: "303", name: "小林" },
+            botId: "304",
+            text: "請補上這份規格",
+            images: [],
+            documents: [attachment],
+          });
+        await checkRows();
+        await processGroup(group, async () => [
+          {
+            ...request(titles[0], docParent),
+            relatedTaskId:
+              initial.tasks.find((t) => t.title === titles[0])?.id ?? null,
+            relatedListItemId: initial.pickLists[0]?.items[0].id ?? null,
+          },
+        ]);
+      }
+      if (count === 3)
+        expect((await resolve((await state()).pickLists[0])).statusCode).toBe(
+          200,
+        );
+      const task = (await state()).tasks.find((t) => t.title === titles[0])!;
+      const evidence = await db.query(
+        "SELECT source_id,source_hash FROM task_context_evidence WHERE task_id=$1 AND version=$2 AND phase='triage-selected' AND mechanism='direct' AND source_kind='message' ORDER BY source_id",
+        [task.id, task.version],
+      );
+      return {
+        sources: [...task.source_ids].sort(),
+        documents: await taskDocuments(db, task),
+        missing: task.missing,
+        evidence,
+      };
+    }
+    const direct = await run(2);
+    await reset();
+    project = await fixture();
+    headers = await session();
+    const picked = await run(3);
+    expect(picked).toEqual(direct);
+    expect(picked.sources).toEqual(
+      [
+        ...new Set([parent, docParent, docId, ...(two ? [otherId] : [])]),
+      ].sort(),
+    );
+    expect(picked.documents).toEqual(expectedDocs);
+    expect(picked.evidence).toEqual(
+      expectedDocs.map((doc, i) => ({
+        source_id: i === 0 ? docId : otherId,
+        source_hash: createHash("sha256").update(doc.text).digest("hex"),
+      })),
+    );
+    if (unreadable)
+      expect(picked.missing).toContainEqual(
+        expect.stringContaining(second.name),
+      );
+    else expect(picked.missing).toEqual([]);
+  },
+);
+
+it("未採用的舊文字證據已到期，執行與修改都只核對任務來源", async () => {
+  const list = await documentList();
   expect((await resolve(list)).statusCode).toBe(200);
   const [task] = (await state()).tasks;
-  expect(task.source_ids).toEqual([parent, used]);
-  expect(task.missing).toEqual([]);
+  await db.query(
+    "INSERT INTO messages(id,group_id,type,text,received_at) VALUES('older','group-a','text','過去的範例',message_retention_cutoff())",
+  );
+  await recordContextEvidence(
+    db.pool,
+    task.id,
+    "triage-selected",
+    [
+      {
+        mechanism: "vector",
+        source_kind: "message",
+        source_id: "older",
+        source_hash: createHash("sha256").update("過去的範例").digest("hex"),
+      },
+    ],
+    task.version,
+  );
+  expect(task.source_ids).toEqual(["spec"]);
+  await expect(
+    validateTaskSources(db, task.id, task.version),
+  ).resolves.toBeUndefined();
+  const res = await app.inject({
+    method: "POST",
+    url: `/api/tasks/${task.id}/actions`,
+    headers,
+    payload: {
+      action: "amend",
+      version: task.version,
+      summary: "已確認範例來源",
+      acceptance: ["檢查新版"],
+    },
+  });
+  expect(res.statusCode).toBe(200);
 });
