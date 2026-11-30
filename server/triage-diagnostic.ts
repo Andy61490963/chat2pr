@@ -63,14 +63,23 @@ export function modelFailure(error: unknown): unknown {
 }
 
 export async function recordTriageFailure(db: Database, line: Line, groupId: string, d: TriageDiagnostic) {
-  // 同一列的計數與兩份快照一次更新。即使重跑遷移、其他群組成功或舊紀錄輪替，上次停止仍獨立保留。
-  const row = await db.one<{ name: string; triage_failures: number; pending: number }>(
-    `UPDATE groups g SET triage_failures=triage_failures+1,triage_error='需求辨識失敗',
-       triage_retry_at=now()+interval '60 seconds',triage_recent=jsonb_build_array($2::jsonb)||(triage_recent-2),
-       triage_last_stop=CASE WHEN triage_failures=2 THEN $2::jsonb ELSE triage_last_stop END
-     WHERE id=$1 AND enabled AND triage_failures<3 RETURNING name,triage_failures,${pendingTriageCount} AS pending`,
-    [groupId, JSON.stringify(d)],
-  );
+  const increment = `UPDATE groups g SET triage_failures=triage_failures+1,triage_error='需求辨識失敗',
+    triage_retry_at=now()+interval '60 seconds'`;
+  const eligible = `WHERE id=$1 AND enabled AND triage_failures<3 RETURNING name,triage_failures,${pendingTriageCount} AS pending`;
+  const row = await db.transaction(async client => {
+    type Updated = { name: string; triage_failures: number; pending: number };
+    await client.query("SAVEPOINT diagnostic");
+    try {
+      return (await client.query<Updated>(`${increment},
+        triage_recent=jsonb_build_array($2::jsonb)||(triage_recent-2),
+        triage_last_stop=CASE WHEN triage_failures=2 THEN $2::jsonb ELSE triage_last_stop END
+        ${eligible}`, [groupId, JSON.stringify(d)])).rows[0];
+    } catch {
+      // 同一交易回到更新前；斷線時無法回到保存點，不會在另一條連線重複計數。
+      await client.query("ROLLBACK TO SAVEPOINT diagnostic");
+      return (await client.query<Updated>(`${increment} ${eligible}`, [groupId])).rows[0];
+    }
+  });
   if (row?.triage_failures === 3)
     await line.notify(null, "triage", `triage:${groupId}:${d.batchId}`,
       `群組「${row.name}」已停止判讀。原因：${triageReasons[d.code]}。仍有 ${row.pending} 則訊息等待。${triageNextStep[d.code]} 批次編號：${d.batchId}`);

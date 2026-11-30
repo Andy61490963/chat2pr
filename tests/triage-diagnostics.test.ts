@@ -194,6 +194,7 @@ it("模型輸出格式錯誤不保存原文，只有管理者可讀批次與按�
   await db.query("INSERT INTO members(github_id,login,role) VALUES('31002','examplemember','member')");
   await db.query("UPDATE sessions SET user_id='31002'");
   const member = await state();
+  expect(member.groups[0]).not.toHaveProperty("triage_pending");
   expect(member.groups[0]).not.toHaveProperty("triage_recent");
   expect(member.groups[0]).not.toHaveProperty("triage_last_stop");
   expect(JSON.stringify(member)).not.toContain(g.triage_last_stop.batchId);
@@ -305,7 +306,17 @@ it("批次容量超限只省略圖檔；模型漏掉該來源時仍記漏判與�
   expect(g.triage_pending).toBe(4);
 });
 
-it("同群組並行只計一次，診斷寫入失敗會與計數一起回滾且保留原錯誤", async () => {
+it.each([[false, 1], [true, 3]] as const)("判讀途中群組狀態變成啟用 %s、失敗 %i 次時保留原計數", async (enabled, failures) => {
+  await ingest([{ id: "txt", type: "text", text: privateText }]);
+  const failure = new Error(exception);
+  await expect(service({ classify: async () => {
+    await db.query("UPDATE groups SET enabled=$1,triage_failures=$2", [enabled, failures]);
+    throw failure;
+  } }).process(group)).rejects.toBe(failure);
+  expect(await db.one("SELECT triage_failures,triage_recent FROM groups")).toEqual({ triage_failures: failures, triage_recent: [] });
+});
+
+it("同群組並行只計一次，診斷欄位寫入失敗仍計數並退避六十秒且保留原錯誤", async () => {
   await ingest([{ id: "txt", type: "text", text: "範例需求" }]);
   let release!: () => void, entered!: () => void;
   const hold = new Promise<void>(r => release = r);
@@ -322,6 +333,7 @@ it("同群組並行只計一次，診斷寫入失敗會與計數一起回滾且�
   await db.query("ALTER TABLE groups ADD CONSTRAINT test_single_failure CHECK (jsonb_array_length(triage_recent)<=1)");
   try {
     await expect(triage.process(group)).rejects.toBe(failure);
-    expect((await state()).groups[0]).toMatchObject({ triage_failures: 1, triage_recent: g.triage_recent });
+    expect((await state()).groups[0]).toMatchObject({ triage_failures: 2, triage_error: "需求辨識失敗", triage_recent: g.triage_recent });
+    expect(await db.one("SELECT triage_retry_at BETWEEN now()-interval '2 seconds'+interval '60 seconds' AND now()+interval '60 seconds' AS backed_off FROM groups")).toEqual({ backed_off: true });
   } finally { await db.query("ALTER TABLE groups DROP CONSTRAINT test_single_failure"); }
 });
