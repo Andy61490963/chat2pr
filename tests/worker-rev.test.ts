@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import type Docker from "dockerode";
-import { Containers, WORKER_REV } from "../server/containers.js";
+import { Containers, WORKER_REV, readOnlyWorkspace, containerPolicy } from "../server/containers.js";
 
 function withLabels(labels: Record<string, string>) {
   const c = new Containers("verify-worker-rev");
@@ -42,4 +42,11 @@ it("worker/ 的內容變了就必須升 WORKER_REV（指紋與版本號一致）
     "worker/ 有變更：請在 server/containers.ts 與 worker/Dockerfile 升 WORKER_REV，再執行 npm run worker:fingerprint",
   ).toBe(workerFingerprint());
   expect(recorded.rev, "worker/fingerprint.json 的版本號與 WORKER_REV 不一致").toBe(WORKER_REV);
+});
+
+it("規劃程式碼與審查都掛載唯讀工作區，一般開發照常可寫",()=>{
+  const mounts=(phase:string,job:Record<string,unknown>)=>containerPolicy("fixture","none",readOnlyWorkspace(phase,job)).Binds;
+  expect(mounts("code",{query:true,specPlan:true})).toContain("fixture:/workspace:ro");
+  expect(mounts("review",{})).toContain("fixture:/workspace:ro");
+  expect(mounts("code",{})).toContain("fixture:/workspace");
 });

@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import { Containers, candidatePath } from "./containers.js";
+import { Containers, candidatePath, readOnlyWorkspace } from "./containers.js";
 import { FULL_ACCESS_ENV } from "./containers.js";
 import { ProbeTargets, probeTargets } from "./network-probe.js";
 import { SshLoginInput, testSshLogin } from "./ssh-login.js";
@@ -566,7 +566,7 @@ app.post("/phase", async (req, reply) => {
                 : "none",
           ai ? JSON.stringify(job) : undefined,
           Math.min(remaining, reviewDeadline?.remaining() ?? remaining),
-          b.phase === "review" || planning,
+          readOnlyWorkspace(b.phase, b.job),
           true,
           observe,
           {

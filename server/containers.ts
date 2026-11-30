@@ -104,6 +104,10 @@ export class ContainerDeadline {
 export const WORKER_REV = "2026-11-30";
 /** 完全存取時唯一允許傳進工作容器的環境變數：專案登記的資料庫連線與 SSH 主機。 */
 export const FULL_ACCESS_ENV = /^AGENTFLOW_(DB_[A-Z]+|SSH_HOSTS)=/;
+export function readOnlyWorkspace(phase: string, job?: Record<string, unknown>) {
+  return phase === "review" || (phase === "code" && job?.specPlan === true);
+}
+
 export const containerPolicy = (
   volume: string,
   network: string,
