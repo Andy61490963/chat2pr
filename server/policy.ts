@@ -125,12 +125,16 @@ const allowed: Record<Action, TaskStatus[]> = {
   // 拒絕或取消後反悔：回到待審核重新確認，不會直接開始執行。
   reopen: ["rejected", "cancelled"],
 };
+export function canTransition(status: TaskStatus, action: Action) {
+  return allowed[action].includes(status);
+}
+
 export function canEndTask(status: TaskStatus) {
-  return allowed.cancel.includes(status) || allowed.reject.includes(status);
+  return canTransition(status, "cancel") || canTransition(status, "reject");
 }
 
 export function assertTransition(status: TaskStatus, action: Action) {
-  if (!allowed[action].includes(status))
+  if (!canTransition(status, action))
     throw new AppError(409, "任務狀態已改變，請重新整理");
 }
 export { containsCredential } from "../shared/credentials.js";

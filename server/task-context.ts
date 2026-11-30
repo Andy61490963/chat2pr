@@ -1,5 +1,5 @@
 import type { Task } from "../shared/types.js";
-import { AppError, canEndTask } from "./policy.js";
+import { AppError, canEndTask, canTransition } from "./policy.js";
 import type { Database, DbClient } from "./db.js";
 import type {
   ContextEvidence,
@@ -18,17 +18,23 @@ const adoptedDocument = `EXISTS (SELECT 1 FROM task_context_evidence e WHERE e.t
 export const nextDocumentStep = "，請結束這題，從新版文件重新提出。";
 export const nextMessageStep = "，請結束這題，從仍可查看的訊息重新提出。";
 
-// $5 由任務目前可執行的動作決定。尚在取件的文件仍擋住確認及執行。
-export const sourceReviewHint = `CASE
+// 只依政策選取固定文案；等待取件與永久失效都會擋住確認及執行。
+export function sourceReviewHint(status: Task["status"]) {
+  const canEnd = canEndTask(status);
+  const waiting = canTransition(status, "amend")
+    ? "系統正在讀取文件，請稍後重新開啟任務，再確認來源。"
+    : "系統正在讀取文件。";
+  return `CASE
   WHEN m.revoked OR m.received_at<=message_retention_cutoff() THEN
     (CASE WHEN m.revoked THEN '來源訊息已撤回' ELSE '來源訊息已到期' END) ||
-    (CASE WHEN NOT $5::boolean THEN '。' WHEN m.type='document' OR ${adoptedDocument}
+    (CASE WHEN NOT ${canEnd} THEN '。' WHEN m.type='document' OR ${adoptedDocument}
      THEN '${nextDocumentStep}' ELSE '${nextMessageStep}' END)
   WHEN m.type='document' AND m.text IS NULL AND m.document_error IS NULL
-    THEN '系統正在讀取文件，請稍後重新開啟任務，再確認來源。'
+    THEN '${waiting}'
   WHEN ${adoptedDocument} AND (nullif(btrim(m.text),'') IS NULL OR m.document_error IS NOT NULL)
-    THEN '採用的來源正文無法讀取' || (CASE WHEN $5 THEN '${nextDocumentStep}' ELSE '。' END)
+    THEN '採用的來源正文無法讀取' || '${canEnd ? nextDocumentStep : "。"}'
   END`;
+}
 
 // 與畫面正文在同一列讀取。內容相同但已另行編輯也需要重新檢視。
 export const pendingSourceReview = `CASE WHEN EXISTS (
@@ -51,7 +57,7 @@ export async function changedSourceHashes(
     token: string | null;
     selected: boolean;
   }>(
-    `SELECT s.id, ${sourceReviewHint} AS review_hint, m.id IS NULL AS absent, e.source_id IS NOT NULL AS selected, e.source_hash AS old_hash,
+    `SELECT s.id, ${sourceReviewHint(task.status)} AS review_hint, m.id IS NULL AS absent, e.source_id IS NOT NULL AS selected, e.source_hash AS old_hash,
        CASE WHEN e.source_id IS NOT NULL THEN ${messageHash} END AS hash,
        CASE WHEN e.source_id IS NOT NULL THEN ${readableToken} END AS token
      FROM unnest($1::text[]) s(id)
@@ -59,7 +65,7 @@ export async function changedSourceHashes(
        WHERE id=s.id AND group_id=$2 ${lock ? "FOR SHARE" : ""}) m ON true
      LEFT JOIN task_context_evidence e ON e.task_id=$3 AND e.version=$4 AND e.source_id=s.id AND ${selectedText}
      ORDER BY s.id`,
-    [task.source_ids, task.group_id, task.id, task.version, canEndTask(task.status)],
+    [task.source_ids, task.group_id, task.id, task.version],
   );
   const changed = new Map<string, { token: string; hash: string }>();
   for (const source of rows) {

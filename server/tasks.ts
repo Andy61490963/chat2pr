@@ -24,7 +24,7 @@ import {
 import { Database, type DbClient } from "./db.js";
 import { GitHub } from "./github.js";
 import { TargetBranch } from "./task-branch.js";
-import { AppError, assertTransition, canEndTask, containsCredential } from "./policy.js";
+import { AppError, assertTransition, containsCredential } from "./policy.js";
 import { assertContextText } from "./project-context.js";
 import { notifyGroup } from "./group-replies.js";
 import { taskQueue } from "./capacity.js";
@@ -686,7 +686,7 @@ export class Tasks {
         SourceMessage & { user_id: string | null; quoted_id: string | null }
       >(
         `SELECT id,type,quoted_id,received_at,${pendingSourceReview} AS "reviewToken",
-          ${sourceReviewHint} AS "reviewHint",
+          ${sourceReviewHint(task.status)} AS "reviewHint",
           CASE
             WHEN revoked THEN 'revoked'
             WHEN received_at>message_retention_cutoff() THEN 'readable'
@@ -698,7 +698,7 @@ export class Tasks {
           CASE WHEN NOT revoked AND received_at>message_retention_cutoff() AND user_id IS NOT NULL THEN '成員 '||left(md5(group_id||':'||user_id),6) END AS sender,
           CASE WHEN NOT revoked AND received_at>message_retention_cutoff() THEN user_id END AS user_id
           FROM messages m WHERE group_id=$1 AND id=ANY($2) ORDER BY received_at`,
-        [task.group_id, task.source_ids, task.id, task.version, canEndTask(task.status)],
+        [task.group_id, task.source_ids, task.id, task.version],
       ),
       this.db.query(
         "SELECT * FROM audit WHERE task_id=$1 ORDER BY created_at,id",
