@@ -563,7 +563,7 @@ app.post("/phase", async (req, reply) => {
                 : "none",
           ai ? JSON.stringify(job) : undefined,
           Math.min(remaining, reviewDeadline?.remaining() ?? remaining),
-          b.phase === "review",
+          b.phase === "review" || (b.phase === "code" && b.job?.specPlan === true),
           true,
           observe,
           {

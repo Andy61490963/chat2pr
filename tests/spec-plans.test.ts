@@ -146,6 +146,19 @@ it.each(["撤回","改版","分支"])("規劃中%s後不會交付舊結果，失
   if(kind!=="分支") expect(stale.invalidItems).toEqual([list.items[1].id]);
 });
 
+it("規劃工作只能從草稿檢查，無法從一般任務取得、補問或推播",async()=>{
+  const list=await seed(3), p=await start(list.source);
+  await work(p,i=>output(i.items));
+  const {id}=await db.one<{id:string}>("SELECT id FROM tasks WHERE spec_plan_id=$1",[p.id]);
+  const dashboard=await app.inject({url:"/api/state",headers});
+  expect(dashboard.json().tasks.map((t:{id:string})=>t.id)).not.toContain(id);
+  const detail=await app.inject({url:"/api/tasks/"+id,headers});
+  expect(detail.statusCode).toBe(404);
+  const r=await post("/api/tasks/"+id+"/followup",{question:"接著查詢範例報表",version:1});
+  expect([404,409]).toContain(r.statusCode);
+  await new Line(db).notify(id,"failed","exampleNotice","範例中斷");
+  expect(await db.query("SELECT id FROM notifications WHERE task_id=$1",[id])).toEqual([]);
+});
 it("無文件證據或正文不可讀時回覆具體原因，保留來源",async()=>{
   const list=await seed(3);
   await db.query("UPDATE pick_lists SET items=jsonb_set(items,'{0,evidence}','[]')");

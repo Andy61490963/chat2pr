@@ -185,7 +185,7 @@ export class Tasks {
         [ids],
       );
       const { rows } = await c.query<Task>(
-        "SELECT * FROM tasks WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+        "SELECT * FROM tasks WHERE spec_plan_id IS NULL AND id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
         [ids],
       );
       let ended = 0;

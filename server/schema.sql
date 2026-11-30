@@ -828,6 +828,13 @@ CREATE TABLE IF NOT EXISTS spec_plan_claims (
 );
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS spec_plan_id uuid REFERENCES spec_plans(id) ON DELETE CASCADE
  CHECK(spec_plan_id IS NULL OR (mode='query' AND parent_id IS NULL AND pr_number IS NULL AND issue_number IS NULL));
+-- 排隊、額度與中斷回收各有通知入口；規劃工作的進度只在管理草稿顯示。
+CREATE OR REPLACE FUNCTION skip_spec_plan_notice() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.task_id IS NOT NULL AND EXISTS(SELECT 1 FROM tasks WHERE id=NEW.task_id AND spec_plan_id IS NOT NULL) THEN RETURN NULL; END IF;
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER spec_plan_notice BEFORE INSERT ON notifications FOR EACH ROW EXECUTE FUNCTION skip_spec_plan_notice();
 ALTER TABLE pick_lists DROP CONSTRAINT IF EXISTS pick_lists_group_id_root_id_key;
 CREATE INDEX IF NOT EXISTS pending_pick_lists ON pick_lists(group_id,created_at) WHERE closed_at IS NULL;
 

@@ -99,6 +99,7 @@ import { noChangeInstruction, noChangeResult } from "./change-result.js";
 import { threadHistory } from "./followup.js";
 import { ENVIRONMENT_EXIT, environmentFailure, sqlServerTestCommand } from "./sqlserver-test.js";
 import { askInGroup } from "./answers.js";
+import { SpecPlans } from "./spec-plans.js";
 import { provideSystemInstall, systemInstallNote } from "./system-install.js";
 import { egressDomains, type InstallReport } from "../shared/install-plan.js";
 import { createCheck, testCheck } from "./checks.js";
@@ -464,6 +465,7 @@ export class Execution {
       ]);
       if (
         !task ||
+        task.spec_plan_id ||
         !["queued", "running"].includes(task.status) ||
         task.approved_version !== task.version
       )
@@ -1034,6 +1036,8 @@ export class Execution {
     // 監看計時器發現該停止的原因（暫停、設定變更、逾時…）；執行器之後只會回「工作已取消」。
     let stopReason: unknown, checkStop: (() => Promise<void>) | undefined;
     let failureProject: Project | undefined;
+    let planWork: Task | undefined;
+    const plans = new SpecPlans(this.db, this.github);
     // 下一次執行會接續的候選：留下它的執行，以及接續時從驗證（verify）還是自動修復（repair）開始。
     // 失敗說明依它如實描述；判定候選不能用時先標記，再做其他事，中途停止也不會再被接續。
     let pending: { run: string; next: "verify" | "repair" } | undefined;
@@ -1134,6 +1138,7 @@ export class Execution {
         task.approved_version !== task.version
       )
         return;
+      if (task.spec_plan_id) planWork = task;
       // 暫時性錯誤的自動重試要等退避時間過了才派，時間以資料庫為準。
       const backoff = await this.db.one<{ waiting: boolean }>(
         "SELECT COALESCE(retry_at>now(),false) AS waiting FROM tasks WHERE id=$1",
@@ -1163,7 +1168,7 @@ export class Execution {
           "UPDATE tasks SET status='awaiting_approval',approved_version=NULL,version=version+1,last_error='目標專案尚未確認或確認已失效，請到看板確認',updated_at=now() WHERE id=$1 AND version=$2 AND status='queued' RETURNING *",
           [task.id, task.version],
         );
-        if (pending) await approvalNotice(this.db.pool, pending);
+        if (pending && !planWork) await approvalNotice(this.db.pool, pending);
         return;
       }
       const project = await this.db.one<Project>(
@@ -1219,7 +1224,7 @@ export class Execution {
              AND EXISTS(SELECT 1 FROM settings WHERE id=1 AND revision=$4 AND NOT (value->>'paused')::boolean) RETURNING id`,
           [task.id, e.message, task.version, snapshot.revision],
         );
-        if (retained.length) {
+        if (retained.length && !planWork) {
           await this.line.notify(
             task.id,
             "budget",
@@ -1374,7 +1379,7 @@ export class Execution {
         pending = { run: resume.run, next: resume.feedback ? "repair" : "verify" };
       // 只有接續保留的修改才沿用它的基底；其他重試（基底驗證或安裝失敗等）改用目標分支最新的 commit（#261）。
       task.base_sha = resume?.baseSha ?? continuation?.headSha ?? head;
-      const issue = await this.syncIssue(task.id);
+      const issue = planWork ? { number: null, url: null } : await this.syncIssue(task.id);
       task.issue_number = issue.number;
       task.issue_url = issue.url;
       task.branch =
@@ -1422,12 +1427,12 @@ export class Execution {
         await assertCurrent();
         await this.runner.upload(runId, project.image, archive);
       }
-      const hasSnapshot = await this.provideSnapshot(project, runId);
-      const relatedSources = await this.provideRelated(task, project, runId);
+      const hasSnapshot = !planWork && await this.provideSnapshot(project, runId);
+      const relatedSources = planWork ? [] : await this.provideRelated(task, project, runId);
       await assertCurrent();
       const collectExclude = effectiveCollectExcludes(project.collect_excludes);
-      // 完全存取：每個階段都開全網路，並把專案登記的資料庫連線交給容器；所有輸出遮蔽密碼。
-      const full = project.full_access === true;
+      // 規劃只讀固定版本的程式碼，無須專案資料庫或 SSH 連線。
+      const full = !planWork && project.full_access === true;
       const access = full
         ? await fullAccessEnvironment(this.db, project.id)
         : noFullAccess;
@@ -1458,7 +1463,7 @@ export class Execution {
               phase: name,
               timeoutMs: phaseTimeoutMs,
               // 管理者選擇完全開放（或專案開啟完全存取）時，開發、測試、審查容器可直接連網際網路與公司內網。
-              open: s.container_network === "open" || full,
+              open: !planWork && (s.container_network === "open" || full),
               ...(full
                 ? {
                     full: true,
@@ -1526,6 +1531,29 @@ export class Execution {
         }
         return r;
       };
+      const modelJob = {
+        mode: subscription ? "subscription" : "api",
+        token: subscription ? undefined : credential,
+        model: subscription ? (s.codex_model ?? undefined) : s.coding_model,
+        effort: s.coding_effort,
+        proxyUrl: process.env.WORKER_PROXY_URL ?? "http://app:4310/internal/proxy/v1",
+      };
+      if (planWork) {
+        const input = await plans.withWork(task, head, async (_c, p, source) => ({
+          items: source.items, sources: source.sources, baseCommit: p.base_sha,
+        }));
+        const images = await getTaskImages(this.db, task.id, task.version);
+        const result = await phase("code", { job: {
+          ...modelJob, query: true, specPlan: true, packages: false, open: false,
+          prompt: JSON.stringify(input), images, timeoutMs: Math.max(1000, deadline - Date.now()),
+        } });
+        if (result.exitCode !== 0) throw new AppError(422, "唯讀規劃未完成，請重新規劃。");
+        let raw: unknown;
+        try { raw = JSON.parse(result.stdout).final; } catch { /* 完整驗證會拒收缺少正文的結果。 */ }
+        await assertCurrent();
+        await plans.deliver(task, await this.github.base(project), raw);
+        return;
+      }
       let setup: { plan: SetupPlan; cached: boolean } | undefined;
       if (project.setup_mode === "auto") {
         await assertCurrent();
@@ -1830,17 +1858,12 @@ export class Execution {
                   : "開始唯一一次自動修復",
         );
         const job = {
-          mode: subscription ? "subscription" : "api",
-          token: subscription ? undefined : credential,
-          model: subscription ? (s.codex_model ?? undefined) : s.coding_model,
-          effort: s.coding_effort,
+          ...modelJob,
           // 開發階段可經下載來源白名單出口下載套件；可在設定關閉。
           packages: s.code_downloads !== false,
           open: s.container_network === "open" || full,
           fullAccess: full,
           query: task.mode === "query",
-          proxyUrl:
-            process.env.WORKER_PROXY_URL ?? "http://app:4310/internal/proxy/v1",
           prompt,
           images,
           feedback,
@@ -2331,6 +2354,16 @@ ${querySummary(answer)}`,
           : `「${task.title}」已修改完成，等管理者檢視後合併：\n${pr.html_url}`,
       );
     } catch (e) {
+      if (planWork) {
+        const cause = stopReason ?? e;
+        if (cause instanceof PausedStop || (cause instanceof AppError && cause.statusCode === 429)) {
+          await this.db.query("UPDATE tasks SET status=$3,updated_at=now() WHERE id=$1 AND version=$2 AND status IN ('running','queued')",
+            [taskId,planWork.version,cause instanceof PausedStop ? "queued" : "budget_wait"]);
+        } else {
+          await plans.fail(planWork,cause);
+        }
+        return;
+      }
       if (e instanceof NeedsProjectInput && runId) {
         const questions = e.questions.map((q) => safeDetail(q.question));
         await this.db.transaction(async (c) => {

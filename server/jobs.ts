@@ -473,7 +473,7 @@ export async function startJobs(
           { singletonKey: `knowledge:${k.project_id}`, singletonSeconds: 300 },
         );
       for (const t of await db.query<{ id: string }>(
-        "SELECT id FROM tasks WHERE (issue_version IS NULL OR issue_version<version) AND status='queued' AND missing='[]'::jsonb AND project_id IS NOT NULL AND task_project_confirmed(id) ORDER BY created_at LIMIT 10",
+        "SELECT id FROM tasks WHERE spec_plan_id IS NULL AND (issue_version IS NULL OR issue_version<version) AND status='queued' AND missing='[]'::jsonb AND project_id IS NOT NULL AND task_project_confirmed(id) ORDER BY created_at LIMIT 10",
       ))
         await boss.send(
           "issues",

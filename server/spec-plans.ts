@@ -185,6 +185,18 @@ export class SpecPlans {
     if(!result) throw conflict("規劃工作或來源已更新，已停止交付。");
     return result.value;
   }
+  async fail(task:Task,cause:unknown) {
+    const prior=await this.find(task.spec_plan_id!);
+    await this.db.transaction(async c=>{
+      const {p}=await this.current(c,prior,prior.base_sha);
+      if(p.status!=="planning" || p.work_id!==task.id) return;
+      const reason=cause instanceof AppError && cause.statusCode===422 && cause.message.startsWith("規劃結果")
+        ? cause.message : cause instanceof AppError && cause.statusCode===408 ? "規劃超過時間限制，請重新規劃。" : "唯讀規劃未完成，請重新規劃。";
+      await c.query("UPDATE tasks SET status='failed',last_error=$2,updated_at=now() WHERE id=$1 AND version=$3",[task.id,reason,task.version]);
+      await c.query("UPDATE spec_plans SET status='failed',detail=$2,version=version+1 WHERE id=$1",[p.id,reason]);
+      await this.db.audit(null,"spec_plan_failed","規格計畫 "+p.id+"："+reason,c);
+    });
+  }
   async deliver(task:Task,head:string,raw:unknown) {
     await this.withWork(task,head,async(c,p,input)=>{
       const steps=readDraft(raw,input.items,p.prior_risks);

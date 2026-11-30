@@ -234,6 +234,12 @@ export async function buildApp(
   // 所以這行必須在任何 register*／app.get 之前：輸入格式錯誤才會一律回「輸入格式錯誤」與 details，
   // 不會落到 Fastify 預設的 { error: "Bad Request" }（看板只會顯示英文狀態名稱）。
   app.setErrorHandler(replyError);
+  app.addHook("preHandler", async req => {
+    if (!req.routeOptions.url?.startsWith("/api/tasks/:id")) return;
+    const parsed = z.uuid().safeParse((req.params as {id?:string}).id);
+    if (parsed.success && await db.one("SELECT 1 FROM tasks WHERE id=$1 AND spec_plan_id IS NOT NULL",[parsed.data]))
+      throw new AppError(404,"找不到任務");
+  });
   registerChat(app, db);
   registerPickLists(app, db);
   registerSpecPlans(app, db);
@@ -554,6 +560,7 @@ export async function buildApp(
       failures,
       validations,
       pendingLists,
+      specPlans,
       stalls,
     ] = await Promise.all([
       diskPaused(db),
@@ -564,8 +571,8 @@ export async function buildApp(
         by_status: Partial<Record<TaskStatus, number>>;
         merged_week: number;
       }>(
-        `SELECT (SELECT count(*)::int FROM tasks) AS tasks,(SELECT count(*)::int FROM audit WHERE $1::boolean OR task_id IS NOT NULL) AS activity,
-           coalesce((SELECT jsonb_object_agg(status,n) FROM (SELECT status,count(*)::int AS n FROM tasks GROUP BY status) s),'{}') AS by_status,
+        `SELECT (SELECT count(*)::int FROM tasks WHERE spec_plan_id IS NULL) AS tasks,(SELECT count(*)::int FROM audit WHERE $1::boolean OR task_id IS NOT NULL) AS activity,
+           coalesce((SELECT jsonb_object_agg(status,n) FROM (SELECT status,count(*)::int AS n FROM tasks WHERE spec_plan_id IS NULL GROUP BY status) s),'{}') AS by_status,
            (SELECT count(*)::int FROM tasks WHERE status='merged'
              AND updated_at >= $2::timestamptz AND updated_at < $3::timestamptz) AS merged_week`,
         [admin, week.since, week.until],
@@ -584,7 +591,7 @@ export async function buildApp(
            (g.platform='line' AND g.id IN (SELECT n.group_id FROM notifications n
              WHERE n.group_id IS NOT NULL AND n.sent_at IS NULL AND n.attempts<3 AND n.line_reply_policy IS NULL)) AS has_pending_line_push,
            COALESCE((SELECT array_agg(gp.project_id ORDER BY gp.created_at) FROM group_projects gp WHERE gp.group_id=g.id),'{}') AS project_ids,
-           (SELECT count(*)::int FROM tasks t WHERE t.group_id=g.id AND t.status IN ('queued','budget_wait','failed','running','reviewing')) AS affected_tasks,
+           (SELECT count(*)::int FROM tasks t WHERE t.group_id=g.id AND t.spec_plan_id IS NULL AND t.status IN ('queued','budget_wait','failed','running','reviewing')) AS affected_tasks,
            -- 修改任務一律人工核准，有核准者的需求版本就代表管理者核准過。
            (SELECT json_build_object('created',count(*),
               'approved',count(*) FILTER (WHERE EXISTS (SELECT 1 FROM task_versions v WHERE v.task_id=t.id AND v.approved_by IS NOT NULL)),
@@ -599,9 +606,9 @@ export async function buildApp(
       // 其餘只給最近 N 筆。進行中的執行只帶階段與時間四欄，執行細節由任務詳情提供。
       db.query<TaskWithEndAudit>(
         `WITH picked AS (
-           (SELECT id FROM tasks WHERE status=ANY($2::text[]) ORDER BY updated_at DESC LIMIT $3)
+           (SELECT id FROM tasks WHERE spec_plan_id IS NULL AND status=ANY($2::text[]) ORDER BY updated_at DESC LIMIT $3)
            UNION
-           (SELECT id FROM tasks ORDER BY updated_at DESC LIMIT $1))
+           (SELECT id FROM tasks WHERE spec_plan_id IS NULL ORDER BY updated_at DESC LIMIT $1))
          SELECT t.*,r.status AS run_phase,r.started_at AS run_started_at,r.deadline AS run_deadline,r.heartbeat_at AS run_heartbeat_at,
            ${taskEndColumns}
          FROM tasks t JOIN picked p ON p.id=t.id
@@ -638,6 +645,7 @@ export async function buildApp(
       ),
       validationProgress?.() ?? [],
       admin ? pickLists(db) : [],
+      admin ? db.query(`SELECT id,group_id AS "groupId",branch,version FROM spec_plans WHERE status<>'discarded' ORDER BY created_at DESC`) : [],
       stuckTasks(db),
     ]);
     const progressByProject = new Map(
@@ -691,6 +699,7 @@ export async function buildApp(
       groups,
       tasks: tasks.map(withTaskEnd),
       pickLists: pendingLists,
+      specPlans,
       stuckTasks: stalls.items,
       stuckTasksTotal: stalls.total,
       rag,
@@ -908,7 +917,7 @@ export async function buildApp(
     const rows = await db.query<TaskWithEndAudit & { cursor_time: string }>(
       `WITH picked AS (
          SELECT t.* FROM tasks t
-         WHERE ($1::text[] IS NULL OR t.status=ANY($1))
+         WHERE t.spec_plan_id IS NULL AND ($1::text[] IS NULL OR t.status=ANY($1))
            AND ($2::text IS NULL OR t.group_id=$2)
            AND ($3::text IS NULL OR coalesce(t.project_id::text,'none')=$3)
            AND ($4::text IS NULL OR strpos(lower(t.title||' '||t.summary),lower($4))>0)
