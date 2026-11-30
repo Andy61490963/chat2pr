@@ -2,17 +2,18 @@ import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import sharp from "sharp";
 import { db, fixture, reset, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
+import { runTriageJob } from "../server/jobs.js";
 import { Budget } from "../server/budget.js";
 import { GitHub } from "../server/github.js";
 import { Line } from "../server/line.js";
 import { AppError } from "../server/policy.js";
-import { CodexClassifier, Triage, type Classifier } from "../server/triage.js";
+import { CodexClassifier, OpenAIClassifier, Triage, type Classifier } from "../server/triage.js";
 import { dueTriageGroups } from "../server/triage-window.js";
 import { systemHealth } from "../server/inference-health.js";
 
 vi.mock("../server/config.js", async (original) => ({
   ...(await original<typeof import("../server/config.js")>()),
-  secrets: () => ({ lineToken: "ExampleToken310" }),
+  secrets: () => ({ lineToken: "ExampleToken310", openaiKey: "ExampleToken310" }),
 }));
 
 const line = new Line(db);
@@ -36,6 +37,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   await app.close();
 });
 afterAll(() => db.close());
@@ -190,6 +192,48 @@ it.each([409, 429])("控制流程 %i 保留訊息與原有失敗次數", async s
   const failure = new AppError(status, exception);
   await expect(service({ classify: async () => { throw failure; } }).process(group)).rejects.toBe(failure);
   expect((await state()).groups[0]).toMatchObject({ triage_recent: [], triage_last_stop: null, triage_pending: 1, triage_failures: 0 });
+});
+
+it("沒有送出判讀的佇列工作保留上一次額度狀態，普通例外不進入健康讀數", async () => {
+  const fail = new Error(exception);
+  await ingest([{ id: "txt", type: "text", text: privateText }]);
+  const due = () => db.query("UPDATE groups SET first_pending_at=now()-interval '6 minutes',triage_retry_at=NULL");
+  await due();
+  await expect(runTriageJob(db, service({classify: async () => { throw fail; }}), group)).rejects.toBe(fail);
+  safe(await db.one("SELECT * FROM service_health WHERE name='triage'"));
+  await due();
+  await runTriageJob(db, service({classify: async () => { throw new AppError(429, exception); }}), group);
+  const quota = await db.one("SELECT ok,detail,checked_at FROM service_health WHERE name='triage'");
+  expect(quota).toMatchObject({ ok: false, detail: expect.stringContaining("429") });
+  safe(quota);
+  await db.query("UPDATE groups SET triage_failures=3 WHERE id=$1", [group]);
+  await runTriageJob(db, service(complete), group);
+  expect(await db.one("SELECT ok,detail,checked_at FROM service_health WHERE name='triage'")).toEqual(quota);
+});
+
+it.each([
+  ["圖片太大", "image_too_large", "image_size"],
+  ["圖片過多", "too_many_images", "image_count"],
+  ["未識別的拒絕", "exampleother", "unknown"],
+])("服務明確拒絕%s時使用結構化代碼，訊息文字不可決定分類", async (_name, apiCode, expected) => {
+  await ingest([{ id: "txt", type: "text", text: privateText }]);
+  vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: { code: apiCode, message: "image_too_large " + exception } }),
+    { status: 400, headers: { "Content-Type": "application/json" } }));
+  await expect(service(new OpenAIClassifier(new Budget(db))).process(group)).rejects.toThrow();
+  const g = (await state()).groups[0];
+  expect(g.triage_recent[0].code).toBe(expected);
+  safe(g.triage_recent);
+});
+
+it("批次容量超限只省略圖檔；模型漏掉該來源時仍記漏判與容量數量", async () => {
+  await ingest(Array.from({ length: 4 }, (_, i) => ({ id: "pic" + i, type: "image" })));
+  await db.query("UPDATE messages SET image=decode(repeat('00',8*1024*1024),'hex'),image_mime='image/png'");
+  const triage = service({ classify: async ({ messages }) => [ignore(messages.filter(m => m.image).map(m => m.id))] });
+  await expect(triage.process(group)).rejects.toThrow("未完整處理");
+  const g = (await state()).groups[0];
+  expect(g.triage_recent[0]).toMatchObject({ code: "missing_sources", suppliedImages: 3, imageBytes: 24*1024*1024,
+    omittedByCount: 0, omittedByBytes: 1, missing: { image: 1 } });
+  expect(g.triage_pending).toBe(4);
 });
 
 it("同群組並行只計一次，診斷寫入失敗會與計數一起回滾且保留原錯誤", async () => {
