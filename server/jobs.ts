@@ -113,11 +113,15 @@ async function recoverRun(
   );
   await budget.recoverExpired(r.reservation_id);
   const failed = await db.query(
-    "UPDATE tasks SET status='failed',last_error='服務曾中斷；重試前會先核對 GitHub PR',updated_at=now() WHERE id=$1 AND status IN ('running','reviewing') RETURNING id",
+    "UPDATE tasks SET status='failed',last_error=CASE WHEN spec_plan_id IS NULL THEN '服務曾中斷；重試前會先核對 GitHub PR' ELSE '規劃工作已中斷，請重新規劃。' END,updated_at=now() WHERE id=$1 AND status IN ('running','reviewing') RETURNING spec_plan_id",
     [r.task_id],
   );
   // 任務已經完成（已回答、待合併…）就只是收尾，不叫管理者重試；仍維持人工重試，不自動重跑。
   if (!failed.length) return;
+  if (failed[0].spec_plan_id) {
+    await db.audit(r.task_id, "interrupted", "規劃工作已中斷並回收，管理者可重新規劃。");
+    return;
+  }
   await db.audit(
     r.task_id,
     "interrupted",

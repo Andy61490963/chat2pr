@@ -4,6 +4,8 @@ import { buildApp } from "../server/app.js";
 import { GitHub } from "../server/github.js";
 import { Execution, type Runner } from "../server/execution.js";
 import { Line } from "../server/line.js";
+import { recoverInterrupted } from "../server/jobs.js";
+import { checkStuckTasks } from "../server/stuck-tasks.js";
 import { Budget } from "../server/budget.js";
 import { db, fixture, reset, session } from "./helpers.js";
 import type {
@@ -741,4 +743,55 @@ it("替換過的補充文字缺少版本證據時拒絕規劃，舊文件也不�
   expect(result.statusCode).toBe(409);
   expect(result.json().error).toContain("版本證據");
   expect(await db.query("SELECT id FROM tasks")).toHaveLength(0);
+});
+
+it("規劃工作排隊再久也不會列入一般卡住任務或產生通知", async () => {
+  const p = await start((await seed(1)).source);
+  await db.query(
+    "UPDATE tasks SET updated_at=now()-interval '2 hours' WHERE spec_plan_id=$1",
+    [p.id],
+  );
+  await checkStuckTasks(db);
+  await checkStuckTasks(db, new Date(Date.now() + 60 * 60 * 1000));
+  expect(await db.query("SELECT reason FROM task_stalls")).toEqual([]);
+  expect(
+    await db.query("SELECT kind FROM notifications WHERE kind='stuck_tasks'"),
+  ).toEqual([]);
+});
+
+it("程序重啟回收失去執行鎖的規劃，保留原稿與一次人工重試", async () => {
+  const list = await seed(1);
+  const p = await start(list.source);
+  const job = await db.one<{ id: string }>(
+    "UPDATE tasks SET status='running' WHERE spec_plan_id=$1 RETURNING id",
+    [p.id],
+  );
+  const budget = new Budget(db);
+  const reservation = await budget.reserve(3, job.id);
+  await db.query(
+    "INSERT INTO runs(task_id,version,reservation_id,model,deadline) VALUES($1,1,$2,'fictional',now()+interval '10 minutes')",
+    [job.id, reservation],
+  );
+  const cancel = vi.fn(async () => ({}));
+  const runner = { call: cancel, upload: vi.fn() } as unknown as Runner;
+  const line = new Line(db);
+  const notify = vi.spyOn(line, "notify");
+  await recoverInterrupted(db, runner, budget, line);
+  await recoverInterrupted(db, runner, budget, line);
+  const failed = await get(p.id);
+  expect(failed).toMatchObject({
+    status: "failed",
+    detail: expect.stringContaining("中斷"),
+  });
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(notify).not.toHaveBeenCalled();
+  expect((await start(list.source)).id).toBe(p.id);
+  const retry = await action(failed, {
+    action: "retry",
+    target,
+    source: list.source,
+  });
+  expect(retry.statusCode).toBe(200);
+  expect(await work(retry.json(), ({ items }) => output(items), true)).toBe(1);
+  expect((await get(p.id)).status).toBe("ready");
 });
