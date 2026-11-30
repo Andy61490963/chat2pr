@@ -984,6 +984,7 @@ export class Triage {
             contextOrigin: "rag" as const,
           })),
         );
+        const citations = new Map(decisions.map((d) => [d, [...d.sourceIds]]));
         // 即使模型只回傳指令 ID，也一併保存明確引用的附件，供派工與撤回檢查。
         for (const d of decisions) {
           // 同事分工與未定案討論不因引用或附件不清楚而轉成補問。
@@ -1142,6 +1143,7 @@ export class Triage {
               .filter((p) => p.branches)
               .map((p) => [p.id, p.branches]),
           ),
+          citations,
         );
         await this.db.query(
           "UPDATE groups SET triage_failures=0,triage_error=NULL,triage_retry_at=NULL WHERE id=$1",
@@ -1185,6 +1187,7 @@ export class Triage {
     settingsRevision?: string,
     routingSources: RoutingSource[] = [],
     branchCatalogs: Record<string, BranchCatalog> = {},
+    citations = new Map<TriageDecision, string[]>(),
   ) {
     // 直接呼叫 apply 也在入口固定版本；正式 process 使用開始判讀時的同一份快照。
     const expectedRevision =
@@ -1348,7 +1351,15 @@ export class Triage {
       )
         throw new AppError(409, "來源訊息已改變，重新彙整");
       await saveImageObservations(c, messages, observations);
-      const pickByDecision = pickRoots(group.trigger_mode, messages, decisions);
+      const openLists = group.trigger_mode === "auto"
+        ? (await c.query<{ root_id: string }>(
+            "SELECT root_id FROM pick_lists WHERE group_id=$1 AND closed_at IS NULL AND root_id=ANY($2)",
+            [group.id, [...allowed]],
+          )).rows
+        : [];
+      const pickByDecision = pickRoots(
+        group.trigger_mode, messages, decisions, citations, new Set(openLists.map(l => l.root_id)),
+      );
       const documentEvidence = new Map(messages.filter(hasDocumentText).map((m) => [m.id, {
         mechanism: "direct" as const,
         source_kind: "message" as const,
@@ -1662,9 +1673,15 @@ export class Triage {
             },
           };
         const pickRoot = pickByDecision.get(d);
-        const sourceIds = [
-          ...new Set([...(pickRoot ? [pickRoot] : []), ...d.sourceIds]),
-        ];
+        const cited = citations.get(d) ?? d.sourceIds;
+        const itemSourceIds = d.sourceIds.filter((id) => {
+          if (!documentEvidence.has(id) || cited.includes(id) || d.contextSourceIds?.includes(id)) return true;
+          return messages.some((m) => cited.includes(m.id) && m.quoted_id === id);
+        });
+        const textAncestor = pickRoot && !documentEvidence.size ? [pickRoot] : [];
+        const sourceIds = pickRoot || d.relatedListItemId
+          ? [...new Set([...textAncestor, ...itemSourceIds])]
+          : d.sourceIds;
         const sourceText = sourceIds
           .map((id) => messages.find((m) => m.id === id)?.text ?? "")
           .join("\n");
@@ -1966,7 +1983,7 @@ export class Triage {
         }
       }
       for (const [root, items] of lists)
-        await savePickList(c, group.id, root, sourceRevisions.get(root)!, items);
+        await savePickList(c, group.id, root, items);
       if (lookup) {
         if (!reviewedTasks.size) await recordLookup(c, lookup, null);
         for (const taskId of reviewedTasks)

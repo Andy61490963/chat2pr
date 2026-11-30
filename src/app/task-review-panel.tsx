@@ -303,10 +303,17 @@ export function TaskReviewPanel({
       .split("\n")
       .map((x) => x.trim())
       .filter(Boolean);
+  const reviewSources = detail.sources.filter((s) => s.reviewToken);
+  const sourceReview = reviewSources.map((s) => ({ id: s.id, token: s.reviewToken! }));
+  const reviewKey = JSON.stringify([t.id, t.version, sourceReview]);
+  const [checkedReview, setCheckedReview] = useState<string | null>(null);
+  const reviewed = sourceReview.length > 0 && checkedReview === reviewKey;
+  const canSaveSources = !sourceReview.length || (admin && reviewed);
   const amendDirty =
-    canAmend && (summary !== base.summary || acceptance !== base.acceptance);
+    canAmend && (summary !== base.summary || acceptance !== base.acceptance || reviewed);
   useUnsaved("task", amendDirty);
   const resetDraft = () => {
+    setCheckedReview(null);
     setSummary(saved.summary);
     setAcceptance(saved.acceptance);
     setBase({ version: t.version, ...saved });
@@ -1456,10 +1463,11 @@ export function TaskReviewPanel({
               className="flex flex-col gap-3 px-4 py-4"
               onSubmit={(e) => {
                 e.preventDefault();
+                if (!canSaveSources) return;
                 void act(
                   t,
                   "amend",
-                  { summary, acceptance: lines(acceptance) },
+                  { summary, acceptance: lines(acceptance), ...(reviewed && { sourceReview }) },
                   "已存成新版本，請重新核准",
                 );
               }}
@@ -1487,6 +1495,21 @@ export function TaskReviewPanel({
                   </Button>
                 </p>
               )}
+              {reviewSources.length > 0 && (
+                <fieldset className="flex flex-col gap-2">
+                  <legend className="text-sm font-medium">來源已變更，請檢視目前正文</legend>
+                  {reviewSources.map((source) => (
+                    <p key={source.id} className="whitespace-pre-wrap break-words text-sm">{source.text}</p>
+                  ))}
+                  {admin ? (
+                    <label className="flex min-h-11 items-center gap-2 text-sm">
+                      <input type="checkbox" checked={reviewed}
+                        onChange={(e) => setCheckedReview(e.target.checked ? reviewKey : null)} />
+                      我已檢視上述來源，採用目前版本
+                    </label>
+                  ) : <p className="text-sm">請管理者檢視並確認變更的來源。</p>}
+                </fieldset>
+              )}
               <div className="flex flex-col gap-2">
                 <Label htmlFor="amend-summary">需求說明</Label>
                 <Textarea
@@ -1507,7 +1530,7 @@ export function TaskReviewPanel({
                 />
               </div>
               <div className="flex flex-wrap gap-2">
-                <Button variant="outline" disabled={busy || !amendDirty}>
+                <Button variant="outline" disabled={busy || !amendDirty || !canSaveSources}>
                   儲存為新版本
                 </Button>
                 {amendDirty && (

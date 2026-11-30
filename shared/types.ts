@@ -312,6 +312,8 @@ export interface Message {
 export type MessageAvailability = "readable" | "revoked" | "expired";
 
 export interface SourceMessage {
+  /** 任務詳情中需由管理者重新檢視的來源版本。 */
+  reviewToken?: string | null;
   id: string;
   type: string;
   text: string | null;

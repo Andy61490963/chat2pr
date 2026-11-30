@@ -4,7 +4,7 @@ import type { PickList } from "../shared/pick-list.js";
 import type { ContextEvidenceInput } from "../shared/context-evidence.js";
 import type { Group, Message, Task, TriageDecision } from "../shared/types.js";
 import { requireAdmin } from "./auth.js";
-import { attachedTo, hasDocumentText } from "./chat-document.js";
+import { hasDocumentText } from "./chat-document.js";
 import type { Database, DbClient } from "./db.js";
 import { notifyGroupDirect } from "./group-replies.js";
 import { imageHash, saveTaskImageRefs } from "./image-context.js";
@@ -43,70 +43,135 @@ type StoredList = {
   items: PickItem[];
 };
 
-function documentRootsForText(messages: Message[], decisions: TriageDecision[]) {
-  const cited = new Set(decisions.flatMap((d) => d.sourceIds));
-  const texts = messages.filter((m) => !m.contextOnly && m.type === "text" && cited.has(m.id));
-  const roots = new Map<string, string | null>();
-  for (const doc of messages.filter(hasDocumentText)) {
-    const captions = texts.filter((m) => attachedTo(m, doc));
-    // 舊文件只供參考。本批引用它的說明可共用第一則新訊息作根。
-    const root = doc.contextOnly ? captions[0]?.id : doc.id;
-    if (!root) continue;
-    const linked = new Set(decisions.filter((d) => d.sourceIds.includes(doc.id)).flatMap((d) => d.sourceIds));
-    for (const m of texts) {
-      if (!captions.includes(m) && (!linked.has(m.id) || attachedTo(doc, m))) continue;
-      // 同一段文字與多份獨立文件都有關聯時，不能替只引用文字的項目猜一份文件。
-      roots.set(m.id, roots.has(m.id) && roots.get(m.id) !== root ? null : root);
+// 根訊息只用於分組；每個項目採用的證據另按自身引用保存。
+function sourceUnits(messages: Message[]) {
+  const byId = new Map(messages.map((m) => [m.id, m]));
+  const documentOwners = new Set(
+    messages.filter(hasDocumentText).map((m) => m.discord_message_id ?? m.id),
+  );
+  const parents = new Map<string, string>();
+  for (const m of messages) {
+    if (
+      m.discord_message_id &&
+      m.discord_message_id !== m.id &&
+      documentOwners.has(m.discord_message_id)
+    ) {
+      parents.set(m.id, m.discord_message_id);
+    } else if (m.type === "text" && m.quoted_id) {
+      const quoted = byId.get(m.quoted_id);
+      if (
+        documentOwners.has(m.quoted_id) ||
+        (quoted &&
+          (hasDocumentText(quoted) ||
+            (!quoted.contextOnly && quoted.type === "text")))
+      )
+        parents.set(m.id, m.quoted_id);
     }
   }
-  return roots;
+  return new Map(
+    messages.map(({ id }) => {
+      let root = id;
+      const visited = new Set([id]);
+      for (
+        let parent = parents.get(root);
+        parent && !visited.has(parent);
+        parent = parents.get(root)
+      ) {
+        root = parent;
+        visited.add(root);
+      }
+      return [id, root];
+    }),
+  );
 }
 
 export function pickRoots(
   mode: Group["trigger_mode"],
   messages: Message[],
   decisions: TriageDecision[],
+  citations = new Map<TriageDecision, string[]>(),
+  openRoots = new Set<string>(),
 ) {
   const joined = new Map<TriageDecision, string>();
   if (mode !== "auto") return joined;
-  const roots = new Map(
+  const sources = new Map(
     messages
-      .filter((m) => !m.contextOnly && (m.type === "text" || hasDocumentText(m)))
+      .filter((m) => m.type === "text" || hasDocumentText(m))
       .map((m) => [m.id, m]),
   );
-  const changes = decisions.filter((d) =>
-    ["request", "clarification"].includes(d.kind) && d.taskType !== "query" &&
-    !d.relatedTaskId && !d.relatedListItemId,
-  );
-  const byDocument = documentRootsForText(messages, changes);
-  const documents = [...roots.values()].filter((m) => m.type === "document");
-  const buckets = new Map<string, Map<TriageDecision, string>>();
-  for (const d of changes) {
-    const first = d.sourceIds.find((id) => roots.has(id));
-    if (!first) continue;
-    const doc = documents.find((m) => d.sourceIds.includes(m.id));
-    let root = doc?.id ?? byDocument.get(first) ?? first;
-    // 同一段清單的分則訊息可用回覆連回根訊息。
-    const visited = new Set<string>();
-    while (roots.get(root)?.type === "text" && !visited.has(root)) {
-      visited.add(root);
-      const parent = roots.get(root)?.quoted_id;
-      if (!parent || !roots.has(parent) || visited.has(parent)) break;
-      root = parent;
-    }
-    const items = buckets.get(root) ?? new Map<TriageDecision, string>();
-    items.set(
-      d,
-      JSON.stringify([
-        redact(d.title.trim()) || "待確認需求",
-        redact(d.summary).trim(),
-      ]),
+  const hasDocuments = messages.some(hasDocumentText);
+  const unitBySource = sourceUnits(messages);
+  const units = new Map<TriageDecision, string[]>();
+  const own = new Map<string, Set<string>>();
+  const neighbors = new Map<string, Set<string>>();
+  const key = (d: TriageDecision) =>
+    JSON.stringify([
+      redact(d.title.trim()) || "待確認需求",
+      redact(d.summary).trim(),
+    ]);
+  for (const d of decisions) {
+    if (
+      !["request", "clarification"].includes(d.kind) ||
+      d.taskType === "query" ||
+      d.relatedTaskId ||
+      d.relatedListItemId
+    )
+      continue;
+    const ids = (citations.get(d) ?? d.sourceIds).filter((id) =>
+      sources.has(id),
     );
-    buckets.set(root, items);
+    const fresh = ids.filter((id) => !sources.get(id)!.contextOnly);
+    if (!fresh.length) continue;
+    // 純文字沿用既有第一個新文字引用；文件批次依所有明確引用的單位分配。
+    const refs = hasDocuments
+      ? ids.filter(
+          (id) => fresh.includes(id) || hasDocumentText(sources.get(id)!),
+        )
+      : fresh.slice(0, 1);
+    const roots = [...new Set(refs.map((id) => unitBySource.get(id)!))];
+    units.set(d, roots);
+    if (roots.length === 1) {
+      const keys = own.get(roots[0]) ?? new Set<string>();
+      keys.add(key(d));
+      own.set(roots[0], keys);
+    } else {
+      for (const root of roots) {
+        const links = neighbors.get(root) ?? new Set<string>();
+        for (const other of roots) if (other !== root) links.add(other);
+        neighbors.set(root, links);
+      }
+    }
   }
-  for (const [root, items] of buckets)
-    if (new Set(items.values()).size >= 3)
-      for (const decision of items.keys()) joined.set(decision, root);
+  const count = (id: string) => own.get(id)?.size ?? 0;
+  const rank = (a: string, b: string) =>
+    Number(openRoots.has(b)) - Number(openRoots.has(a)) ||
+    count(b) - count(a) ||
+    (a < b ? -1 : a > b ? 1 : 0);
+  // 多方都能解釋的共同引用只分配該項，不把各方獨有的需求串在一起。
+  const merged = new Map<string, string>();
+  for (const [id, links] of neighbors) {
+    if (links.size !== 1) continue;
+    const [peer] = links;
+    if (
+      neighbors.get(peer)?.size !== 1 ||
+      openRoots.has(id) ||
+      openRoots.has(peer) ||
+      count(id) >= 3 ||
+      count(peer) >= 3
+    )
+      continue;
+    merged.set(id, [id, peer].sort(rank)[0]);
+  }
+  const groups = new Map<string, Set<string>>();
+  for (const [d, refs] of units) {
+    const root = refs.map((id) => merged.get(id) ?? id).sort(rank)[0];
+    joined.set(d, root);
+    const keys = groups.get(root) ?? new Set<string>();
+    keys.add(key(d));
+    groups.set(root, keys);
+  }
+  for (const [d, root] of joined)
+    if (!openRoots.has(root) && groups.get(root)!.size < 3) joined.delete(d);
   return joined;
 }
 
@@ -169,20 +234,40 @@ export async function savePickList(
   c: DbClient,
   groupId: string,
   rootId: string,
-  rootRevision: number,
   items: PickItem[],
 ) {
+  const prior = (
+    await c.query<StoredList>(
+      "SELECT id,items FROM pick_lists WHERE group_id=$1 AND root_id=$2 AND closed_at IS NULL FOR UPDATE",
+      [groupId, rootId],
+    )
+  ).rows[0];
+  if (prior) {
+    const newItems = items.filter(
+      (item) =>
+        !prior.items.some(
+          (old) => old.title === item.title && old.summary === item.summary,
+        ),
+    );
+    if (newItems.length)
+      await c.query(
+        "UPDATE pick_lists SET items=items || $2::jsonb,version=version+1 WHERE id=$1",
+        [prior.id, JSON.stringify(newItems)],
+      );
+    return;
+  }
   const {
     rows: [list],
   } = await c.query<{ id: string }>(
-    `INSERT INTO pick_lists(group_id,root_id,root_revision,items) VALUES($1,$2,$3,$4)
-     ON CONFLICT(group_id,root_id,root_revision) DO NOTHING RETURNING id`,
-    [groupId, rootId, rootRevision, JSON.stringify(items)],
+    "INSERT INTO pick_lists(group_id,root_id,items) VALUES($1,$2,$3) RETURNING id",
+    [groupId, rootId, JSON.stringify(items)],
   );
-  if (!list) return;
   await c.query(
     "INSERT INTO notifications(kind,dedupe_key,text) VALUES('approval',$1,$2)",
-    [`pick-list:${list.id}`, `整理出 ${items.length} 項待辦，請到看板收件匣挑選要建立的任務。`],
+    [
+      `pick-list:${list.id}`,
+      `整理出 ${items.length} 項待辦，請到看板收件匣挑選要建立的任務。`,
+    ],
   );
   await notifyGroupDirect(
     c,

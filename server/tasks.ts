@@ -14,7 +14,7 @@ import {
 import { referencedSources } from "./retrieval.js";
 import { taskImageEvidence } from "./image-context.js";
 import { readReportImages } from "./query-report.js";
-import { readTaskContextEvidence } from "./task-context.js";
+import { confirmedSourceHashes, pendingSourceReview, readTaskContextEvidence } from "./task-context.js";
 import { memberNames } from "./line-members.js";
 import { z } from "zod";
 import {
@@ -66,7 +66,14 @@ const BindAssignment = z.object({
     .string("請選擇要綁定並指定的專案")
     .uuid("請選擇有效的專案"),
 });
+export const SourceReview = z.array(
+  z.object({
+    id: z.string().min(1),
+    token: z.string().regex(/^\d+:[0-9a-f]{64}$/, "來源版本格式錯誤，請重新開啟任務"),
+  }),
+);
 export const Amendment = z.object({
+  sourceReview: SourceReview.optional(),
   summary: z.string().min(5).max(15000),
   acceptance: z.array(z.string().min(1).max(1000)).min(1).max(30),
 });
@@ -531,6 +538,8 @@ export class Tasks {
         );
       } else if (action === "amend") {
         const a = Amendment.parse(body);
+        if (a.sourceReview?.length && channel !== "dashboard") throw new AppError(403, "請到看板確認變更的來源");
+        const hashes = await confirmedSourceHashes(c, id, version, t.group_id, a.sourceReview ?? []);
         if (t.last_error?.startsWith("AI 等你回答")) {
           assertContextText(a.summary);
           for (const value of a.acceptance) assertContextText(value);
@@ -544,6 +553,11 @@ export class Tasks {
           "UPDATE tasks SET summary=$2,acceptance=$3,missing='[]',question=NULL,assumptions='[]',suggestions='[]',version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,status='awaiting_approval',answer=CASE WHEN mode='change' THEN NULL ELSE answer END,last_error=NULL,updated_at=now() WHERE id=$1",
           [id, a.summary, JSON.stringify(a.acceptance)],
         );
+        for (const [sourceId, source] of hashes)
+          await c.query(
+            "UPDATE task_context_evidence SET source_hash=$4 WHERE task_id=$1 AND version=$2 AND source_id=$3 AND phase='triage-selected' AND source_kind='message'",
+            [id, version + 1, sourceId, source.hash],
+          );
         await c.query(
           "INSERT INTO task_versions(task_id,version,summary,acceptance) SELECT id,version,summary,acceptance FROM tasks WHERE id=$1 ON CONFLICT DO NOTHING",
           [id],
@@ -671,7 +685,7 @@ export class Tasks {
       this.db.query<
         SourceMessage & { user_id: string | null; quoted_id: string | null }
       >(
-        `SELECT id,type,quoted_id,received_at,
+        `SELECT id,type,quoted_id,received_at,${pendingSourceReview} AS "reviewToken",
           CASE
             WHEN revoked THEN 'revoked'
             WHEN received_at>message_retention_cutoff() THEN 'readable'
@@ -683,7 +697,7 @@ export class Tasks {
           CASE WHEN NOT revoked AND received_at>message_retention_cutoff() AND user_id IS NOT NULL THEN '成員 '||left(md5(group_id||':'||user_id),6) END AS sender,
           CASE WHEN NOT revoked AND received_at>message_retention_cutoff() THEN user_id END AS user_id
           FROM messages m WHERE group_id=$1 AND id=ANY($2) ORDER BY received_at`,
-        [task.group_id, task.source_ids],
+        [task.group_id, task.source_ids, task.id, task.version],
       ),
       this.db.query(
         "SELECT * FROM audit WHERE task_id=$1 ORDER BY created_at,id",

@@ -1,8 +1,59 @@
+import { AppError } from "./policy.js";
 import type { Database, DbClient } from "./db.js";
 import type {
   ContextEvidence,
   ContextEvidenceInput,
 } from "../shared/context-evidence.js";
+
+
+const messageHash = "encode(sha256(convert_to(m.text,'UTF8')),'hex')";
+const readableToken = `CASE WHEN NOT m.revoked AND m.received_at>message_retention_cutoff()
+  AND nullif(btrim(m.text),'') IS NOT NULL AND m.document_error IS NULL
+  THEN m.content_revision::text || ':' || ${messageHash} END`;
+const selectedText = "e.phase='triage-selected' AND e.source_kind='message'";
+
+// 與畫面正文在同一列讀取。內容相同但已另行編輯也需要重新檢視。
+export const pendingSourceReview = `CASE WHEN EXISTS (
+  SELECT 1 FROM task_context_evidence e WHERE e.task_id=$3 AND e.version=$4 AND ${selectedText}
+    AND e.source_id=m.id AND e.source_hash IS DISTINCT FROM ${messageHash})
+  THEN ${readableToken} END`;
+
+export async function confirmedSourceHashes(
+  c: DbClient,
+  taskId: string,
+  version: number,
+  group: string,
+  seen: { id: string; token: string }[],
+) {
+  const { rows } = await c.query<{
+    id: string;
+    old_hash: string | null;
+    hash: string | null;
+    token: string | null;
+  }>(
+    `SELECT e.source_id AS id,e.source_hash AS old_hash,s.hash,s.token
+     FROM task_context_evidence e LEFT JOIN LATERAL (
+       SELECT ${messageHash} AS hash, ${readableToken} AS token FROM messages m
+       WHERE m.id=e.source_id AND m.group_id=$3 FOR SHARE
+     ) s ON true WHERE e.task_id=$1 AND e.version=$2 AND ${selectedText} ORDER BY e.source_id`,
+    [taskId, version, group],
+  );
+  const changed = new Map<string, { token: string; hash: string }>();
+  for (const source of rows) {
+    if (!source.hash || !source.token)
+      throw new AppError(409, "來源已撤回、到期或無法讀取，請重新檢視需求");
+    if (source.hash !== source.old_hash)
+      changed.set(source.id, { token: source.token, hash: source.hash });
+  }
+  const reviewed = new Map(seen.map((s) => [s.id, s.token]));
+  if (
+    reviewed.size !== seen.length ||
+    changed.size !== reviewed.size ||
+    [...changed].some(([id, source]) => reviewed.get(id) !== source.token)
+  )
+    throw new AppError(409, "來源版本已變更，請重新檢視正文並確認");
+  return changed;
+}
 
 /** 只保存來源及量測，不複製原文、片段或提示詞。 */
 export async function recordContextEvidence(
