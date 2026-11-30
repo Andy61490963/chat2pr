@@ -591,3 +591,154 @@ it.each(["撤回", "到期"])(
     expect((await get(p.id)).status).toBe("stale");
   },
 );
+
+it("固定種子替換全部識別碼並打亂來源、清單與任務順序，兩種規劃仍逐欄相符", async () => {
+  let seed = 303;
+  function next() {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  }
+  const uuid = () =>
+    "00000303-0000-4000-8000-" + next().toString(16).padStart(12, "0");
+  function shuffle<T>(values: T[]) {
+    const a = [...values];
+    for (let n = a.length - 1; n > 0; n--) {
+      const j = next() % (n + 1);
+      [a[n], a[j]] = [a[j], a[n]];
+    }
+    return a;
+  }
+  const orders = {
+    sources: new Set<string>(),
+    items: new Set<string>(),
+    tasks: new Set<string>(),
+  };
+  const seenIds = new Set<string>();
+  let baseline: unknown;
+  for (let round = 0; round < 6; round++) {
+    const itemIds = [uuid(), uuid(), uuid()],
+      taskIds = [uuid(), uuid(), uuid()],
+      msgIds = [uuid(), uuid(), uuid()];
+    for (const id of [...itemIds, ...taskIds, ...msgIds]) {
+      expect(seenIds.has(id)).toBe(false);
+      seenIds.add(id);
+    }
+    const docs = ["藍色規格唯一正文", "橙色附錄資料遷移", "補充西元日期"];
+    for (const n of shuffle([0, 1, 2]))
+      await db.query(
+        "INSERT INTO messages(id,group_id,type,text,document_name) VALUES($1,'group-a',$2,$3,$4)",
+        [
+          msgIds[n],
+          n === 2 ? "text" : "document",
+          docs[n],
+          n === 2 ? null : docs[n] + ".txt",
+        ],
+      );
+    const origins = [[0], [0, 1, 2], [1]].map((ids, n) => {
+      const shuffled = shuffle(ids);
+      if (n === 1) orders.sources.add(shuffled.join());
+      return {
+        id: itemIds[n],
+        title: "項目" + n,
+        summary: "示範摘要" + n,
+        acceptance: ["驗收" + n],
+        missing: n === 2 ? ["缺少時程"] : [],
+        risk_reasons: n === 1 ? ["歷史風險"] : [],
+        source_ids: shuffled.map((i) => msgIds[i]),
+        discord_thread_id: null,
+        images: [],
+        evidence: shuffled
+          .filter((i) => i !== 2)
+          .map((i) => ({
+            mechanism: "direct",
+            source_kind: "message",
+            source_id: msgIds[i],
+            source_hash: sha(docs[i]),
+          })),
+      };
+    });
+    const listOrder = shuffle([0, 1, 2]),
+      taskOrder = shuffle([0, 1, 2]);
+    orders.items.add(listOrder.join());
+    orders.tasks.add(taskOrder.join());
+    const list = await db.one<{ id: string }>(
+      "INSERT INTO pick_lists(group_id,root_id,items) VALUES('group-a',$1,$2) RETURNING id",
+      [msgIds[0], JSON.stringify(listOrder.map((n) => origins[n]))],
+    );
+    for (const n of taskOrder) {
+      const o = origins[n];
+      await db.query(
+        `INSERT INTO tasks(id,group_id,project_id,title,summary,acceptance,risk_reasons,missing,source_ids,dedupe_key) VALUES($1,'group-a',$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [
+          taskIds[n],
+          target.projectId,
+          o.title,
+          o.summary,
+          JSON.stringify(o.acceptance),
+          JSON.stringify(o.risk_reasons),
+          JSON.stringify(o.missing),
+          shuffle(o.source_ids),
+          taskIds[n],
+        ],
+      );
+      for (const e of o.evidence)
+        await db.query(
+          `INSERT INTO task_context_evidence(task_id,version,phase,source_id,source_kind,mechanism,source_hash) VALUES($1,1,'triage-selected',$2,'message','direct',$3)`,
+          [taskIds[n], e.source_id, e.source_hash],
+        );
+    }
+    const sources: PlanSelection[] = [
+      { kind: "list", id: list.id, version: 1 },
+      {
+        kind: "tasks",
+        tasks: taskOrder.map((i) => ({ id: taskIds[i], version: 1 })),
+      },
+    ];
+    for (const source of sources) {
+      const p = await start(source);
+      let evidence: unknown;
+      await work(p, (input) => {
+        evidence = input.sources
+          .map((s) => ({ name: s.name, text: s.text, token: s.token }))
+          .sort((a, b) => String(a.text).localeCompare(String(b.text)));
+        return output(input.items);
+      });
+      const done = await get(p.id);
+      expect(done.steps).toHaveLength(3);
+      const covered = done.steps
+        .map((s) => ({
+          title: s.title,
+          risks: s.risks,
+          sourceTexts: s.sourceIds.map((id) => docs[msgIds.indexOf(id)]).sort(),
+          acceptance: done.items.flatMap((i) =>
+            i.acceptance
+              .filter((a) => s.covers.includes(a.id))
+              .map((a) => a.text),
+          ),
+          items: done.items
+            .filter((i) => s.itemIds.includes(i.id))
+            .map((i) => i.title),
+        }))
+        .sort((a, b) => a.title.localeCompare(b.title));
+      expect(covered.map((s) => s.sourceTexts.length)).toEqual([1, 3, 1]);
+      expect(covered[0].risks).toEqual([]);
+      expect(covered[1].risks).toContain("歷史風險");
+      expect(covered[2].risks).toContain("涉及敏感功能，必須人工審核");
+      const actual = { covered, gaps: done.gaps, evidence };
+      if (!baseline) baseline = actual;
+      expect(actual).toEqual(baseline);
+    }
+  }
+  for (const set of Object.values(orders)) expect(set.size).toBeGreaterThan(1);
+});
+
+it("替換過的補充文字缺少版本證據時拒絕規劃，舊文件也不補建證據", async () => {
+  const list = await seed(3);
+  await db.query(
+    "UPDATE messages SET content_revision=content_revision+1,text='重新編輯的補充' WHERE id='note'",
+  );
+  const result = await create(list.source);
+  expect(result.statusCode).toBe(409);
+  expect(result.json().error).toContain("版本證據");
+  expect(await db.query("SELECT id FROM tasks")).toHaveLength(0);
+});

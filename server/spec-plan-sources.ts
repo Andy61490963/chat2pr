@@ -23,7 +23,11 @@ type Origin = Pick<
   | "evidence"
   | "images"
 >;
-type LiveMessage = Message & { token: string | null; hash: string | null };
+type LiveMessage = Message & {
+  content_revision: number;
+  token: string | null;
+  hash: string | null;
+};
 export type SourceSnapshot = Record<
   string,
   { fingerprint: string; sourceIds: string[] }
@@ -125,7 +129,7 @@ export async function planSources(
   const ids = distinct(origins.flatMap((i) => i.source_ids));
   const messages = (
     await c.query<LiveMessage>(
-      `SELECT m.id,m.type,m.group_id,m.discord_thread_id,m.discord_message_id,m.quoted_id,m.document_name,m.document_error,
+      `SELECT m.id,m.type,m.content_revision,m.group_id,m.discord_thread_id,m.discord_message_id,m.quoted_id,m.document_name,m.document_error,
       m.text,m.image,m.image_mime,CASE WHEN m.type='image' THEN encode(sha256(m.image),'hex') ELSE ${messageHash} END AS hash,
       CASE WHEN m.type='image' THEN m.content_revision::text||':'||encode(sha256(m.image),'hex') ELSE ${readableToken} END AS token
      FROM messages m WHERE m.group_id=$1 AND m.id=ANY($2) AND NOT m.revoked AND m.received_at>message_retention_cutoff()
@@ -172,7 +176,10 @@ export async function planSources(
                   (e) => e.source_id === id && e.source_kind === "message",
                 )
                 .map((e) => e.source_hash);
-        if (!hashes.length && ["document", "image"].includes(m.type))
+        if (
+          !hashes.length &&
+          (m.content_revision > 0 || ["document", "image"].includes(m.type))
+        )
           issue = "來源缺少版本證據，請從目前文件重新提出。";
         else if (hashes.some((h) => !h || h !== m.hash))
           issue = "來源正文已變更，請重新確認規格版本。";
