@@ -4,8 +4,12 @@ import { buildApp } from "../server/app.js";
 import { Budget } from "../server/budget.js";
 import { discordId } from "../server/chat-platform.js";
 import { ingestDiscord } from "../server/discord.js";
+import { flushDiscordNotifications } from "../server/discord-notifications.js";
+import { DiscordChatPlatform } from "../server/discord-platform.js";
 import { GitHub } from "../server/github.js";
 import { Line } from "../server/line.js";
+import { LineChatPlatform } from "../server/line-platform.js";
+import { flushLinePrivate, prepareDigest } from "../server/line-private.js";
 import { Triage, type Classifier } from "../server/triage.js";
 import { notificationTarget } from "../shared/notifications.js";
 import type { PickList } from "../shared/pick-list.js";
@@ -46,6 +50,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await app.close();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 afterAll(() => db.close());
@@ -164,12 +169,12 @@ async function state() {
   }>();
 }
 
-async function resolve(list: PickList) {
+async function resolve(list: PickList, itemIds = [list.items[0].id]) {
   return app.inject({
     method: "POST",
     url: `/api/pick-lists/${list.id}/resolve`,
     headers,
-    payload: { version: list.version, itemIds: [list.items[0].id] },
+    payload: { version: list.version, itemIds },
   });
 }
 
@@ -202,7 +207,9 @@ it.each(["LINE", "Discord"])(
       管理者通知: notices.length,
     }).toEqual({ 清單: 1, 任務: 0, 管理者通知: 1 });
     expect(pickLists[0].items.map((item) => item.title)).toEqual(titles);
-    expect(notices[0].text).toContain("14");
+    expect(notices[0].text).toBe(
+      "整理出 14 項待辦，請到看板收件匣挑選要建立的任務。",
+    );
     expect(
       await db.query("SELECT text FROM notifications WHERE group_id=$1", [
         group,
@@ -217,6 +224,9 @@ it("管理者可從文件清單通知前往收件匣，挑選後提醒轉為已�
   expect(notificationTarget(notice, true)).toEqual({ view: "inbox" });
   expect(notice.disposition).toBe("action");
   expect((await resolve(list)).statusCode).toBe(200);
+  const digest = await prepareDigest(db, "action");
+  expect(digest?.text).toContain(list.items[0].title);
+  expect(digest?.text).not.toContain(notice.text);
   expect((await state()).alerts).toContainEqual(
     expect.objectContaining({
       text: notice.text,
@@ -224,6 +234,75 @@ it("管理者可從文件清單通知前往收件匣，挑選後提醒轉為已�
     }),
   );
 });
+
+it.each(["LINE", "Discord"])(
+  "%s 私訊重試時，已全部不做的清單留在鈴鐺，其餘清單換新鍵送出一次",
+  async (platform) => {
+    const closed = await documentList();
+    await lineMessage({
+      id: "second",
+      type: "file",
+      fileName: file,
+      fileSize: attachment.size,
+    });
+    await processGroup("group-a", async () =>
+      titles.slice(0, 4).map((title) => request(title, "second")),
+    );
+    const recipient = platform === "LINE" ? "ExampleAdmin" : discordId("305");
+    await db.query("UPDATE settings SET value=value || $1::jsonb WHERE id=1", [
+      JSON.stringify({
+        admin_notify_platform: platform.toLowerCase(),
+        admin_line_id: "ExampleAdmin",
+        admin_discord_id: discordId("305"),
+      }),
+    ]);
+    const discord = new DiscordChatPlatform({
+      get: vi.fn(),
+      post: vi.fn(),
+      put: vi.fn(),
+      patch: vi.fn(),
+    });
+    const send = vi
+      .spyOn(
+        platform === "LINE" ? LineChatPlatform.prototype : discord,
+        "sendToAdmin",
+      )
+      .mockRejectedValueOnce(new Error("測試私訊暫時無法送達"))
+      .mockResolvedValue(undefined);
+    const flush = () =>
+      platform === "LINE"
+        ? flushLinePrivate(db, "ExampleToken")
+        : flushDiscordNotifications(db, discord);
+
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+    const [, before, retryKey] = send.mock.calls[0];
+    expect(before).toContain("3 項待辦");
+    expect(before).toContain("4 項待辦");
+    expect((await resolve(closed, [])).statusCode).toBe(200);
+    await flush();
+    await flush();
+    expect(send).toHaveBeenCalledTimes(2);
+    const [to, after, newKey] = send.mock.calls[1];
+    expect(to).toBe(recipient);
+    expect(after).toContain("4 項待辦");
+    expect(after).not.toContain("3 項待辦");
+    expect(newKey).not.toBe(retryKey);
+    expect(
+      await db.one(
+        "SELECT sent_at IS NOT NULL AS done,last_error FROM notifications WHERE dedupe_key=$1",
+        [`pick-list:${closed.id}`],
+      ),
+    ).toEqual({ done: true, last_error: "已留在看板鈴鐺" });
+    expect((await state()).alerts).toContainEqual(
+      expect.objectContaining({
+        text: expect.stringContaining("3 項待辦"),
+        kind: "approval",
+        disposition: "resolved",
+      }),
+    );
+  },
+);
 
 it.each(["同批說明", "引用文件"])(
   "%s 的來源順序不影響歸組，同批獨立文字清單分開保存",
@@ -250,9 +329,19 @@ it.each(["同批說明", "引用文件"])(
       expect.arrayContaining([titles.slice(0, 4), others]),
     );
     expect(pickLists).toHaveLength(2);
-    expect(
-      await db.query("SELECT text FROM notifications WHERE group_id IS NULL"),
-    ).toHaveLength(1);
+    await lineMessage({ id: "other", type: "text", text: others.join("\n") });
+    const classify = vi.fn(async () => []);
+    await processGroup("group-a", classify);
+    expect(classify).not.toHaveBeenCalled();
+    const notices = await db.query(
+      "SELECT dedupe_key,text FROM notifications WHERE group_id IS NULL",
+    );
+    expect(notices).toHaveLength(2);
+    for (const list of pickLists)
+      expect(notices).toContainEqual({
+        dedupe_key: `pick-list:${list.id}`,
+        text: `整理出 ${list.items.length} 項待辦，請到看板收件匣挑選要建立的任務。`,
+      });
   },
 );
 
@@ -407,6 +496,7 @@ it("文件撤回後不能從舊清單建立任務", async () => {
   });
   expect((await resolve(list)).statusCode).toBe(409);
   expect(await state()).toMatchObject({ tasks: [], pickLists: [] });
+  expect(await prepareDigest(db, "action")).toBeNull();
 });
 
 it("文件到期後勾選會提示來源失效，詳情隱藏檔名及正文", async () => {
@@ -473,6 +563,13 @@ it.each(["文件", "文字"])(
     expect(pickLists[0].items.map((i) => i.title)).toEqual(revised);
     expect(
       await db.query("SELECT text FROM notifications WHERE group_id IS NULL"),
-    ).toHaveLength(kind === "文件" ? 2 : 1);
+    ).toHaveLength(2);
+    const newNotice = await db.one<{ id: string }>(
+      "SELECT id FROM notifications WHERE dedupe_key=$1",
+      [`pick-list:${pickLists[0].id}`],
+    );
+    expect((await prepareDigest(db, "action"))?.itemIds).toEqual([
+      newNotice.id,
+    ]);
   },
 );
