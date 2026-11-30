@@ -64,7 +64,11 @@ const usageSteps: Partial<Record<UpstreamFailure["kind"], string>> = {
   tool_limit: "請將批次編號提供給維護者，核對工具宣告數量上限。",
 };
 export function triageNextStep(d: { code: TriageCode } & TriageEvidence) {
-  if (d.code === "upstream_failure" && d.upstreamKind) return usageSteps[d.upstreamKind] ?? nextSteps[d.code];
+  if (d.code === "upstream_failure") {
+    const usage = d.upstreamKind && usageSteps[d.upstreamKind];
+    if (usage) return usage;
+    if (d.upstreamStatus === undefined) return "請查看批次的上游原因，將批次編號提供給維護者。";
+  }
   return nextSteps[d.code];
 }
 export type SourceCounts = Record<"text" | "image" | "document" | "other", number>;
@@ -92,17 +96,18 @@ export interface TriageEvidence {
 }
 export function triageReason(d: { code: TriageCode } & TriageEvidence) {
   const upstream = d.upstreamKind && upstreamFailureText({ kind: d.upstreamKind, status: d.upstreamStatus });
-  const local = d.code === "worker_oom" || (d.code === "timeout" && d.upstreamKind === "phase_cancelled");
+  const cancelled = d.upstreamKind === "phase_cancelled";
+  const local = d.code === "worker_oom" || (cancelled && (d.code === "timeout" || d.code === "worker_exit"));
   const reason = local ? triageReasons[d.code] : upstream ?? triageReasons[d.code];
-  return [d.outputProblem ? outputProblems[d.outputProblem] : reason, local && upstream,
-    d.upstreamKind === "phase_cancelled" && d.code === "upstream_failure" && "連線取消前的失敗原因未確認",
+  return [d.outputProblem ? outputProblems[d.outputProblem] : reason,
     d.observations && `圖片觀察漏掉 ${d.observations.missing} 筆、多出 ${d.observations.extra} 筆、重複 ${d.observations.duplicate} 筆`,
     ...(d.schemaIssues ?? []).map(i => `${i.field === "decisions" ? "判讀決定" : i.field === "imageObservations" ? "圖片觀察" : "回覆"}：${schemaCodes[i.code]}`),
     d.decisionCount !== undefined && d.decisionLimit !== undefined && `共 ${d.decisionCount} 個決定，上限 ${d.decisionLimit} 個`,
     d.runnerStatus !== undefined && `執行器 HTTP ${d.runnerStatus}`,
     d.exitCode !== undefined && `工作結束碼 ${d.exitCode}`,
     d.oomKilled !== undefined && `記憶體不足終止：${d.oomKilled ? "是" : "否"}`,
-    d.connectionCode && `連線代碼 ${d.connectionCode}`].filter(Boolean).join("，");
+    d.connectionCode && `連線代碼 ${d.connectionCode}`, local && upstream,
+    cancelled && (d.code === "worker_exit" || d.code === "upstream_failure") && "連線取消前的失敗原因未確認"].filter(Boolean).join("，");
 }
 export interface TriageDiagnostic extends TriageEvidence {
   at: string;

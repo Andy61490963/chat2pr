@@ -6,7 +6,7 @@ import { HttpRunner, RunInferenceDiagnostics, type PhaseResult } from "../server
 import { db, fixture as seed, reset, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { CodexClassifier, ModeClassifier, Triage } from "../server/triage.js";
-import { triageReason } from "../shared/triage-diagnostic.js";
+import { triageNextStep, triageReason } from "../shared/triage-diagnostic.js";
 import { modelFailure } from "../server/triage-diagnostic.js";
 import { WorkerImageError } from "../server/containers.js";
 import { Budget } from "../server/budget.js";
@@ -193,6 +193,7 @@ it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理�
     expect(notices).toHaveLength(1);
     expect(reading.detail).toContain(triageReason(groups[0].triage_last_stop));
     expect(notices[0].text).toContain(triageReason(groups[0].triage_last_stop));
+    expect(reading.detail.split(triageReason(groups[0].triage_last_stop))).toHaveLength(2);
     expect(JSON.stringify([saved, groups, alerts, health, notices])).not.toContain(privateData);
   } finally {
     if (c.limit && prior !== undefined) subscriptionLimits[c.limit] = prior;
@@ -244,12 +245,19 @@ it("其他一次性推論成功時不新增完成訊號", async () => {
 });
 
 it("連線取消只說明已觀察到的中止，工作有更具體原因時優先顯示", () => {
-  expect(triageReason({ code: "upstream_failure", upstreamKind: "phase_cancelled", exitCode: 1 }))
-    .toContain("連線取消前的失敗原因未確認");
+  const cancelled = { upstreamFailure: { kind: "phase_cancelled" } };
+  const diagnostic = { code: "worker_exit", upstreamKind: "phase_cancelled", exitCode: 7 } as const;
+  expect(modelFailure(cancelled, { exitCode: 7, timedOut: false })).toMatchObject({ code: diagnostic.code, evidence: { upstreamKind: diagnostic.upstreamKind, exitCode: 7 } });
+  expect(triageReason(diagnostic)).toMatch(/^判讀工作異常結束.*工作結束碼 7.*已取消.*原因未確認/);
   expect(modelFailure({ upstreamFailure: { kind: "phase_cancelled" } }, { exitCode: 124, timedOut: true }))
     .toMatchObject({ code: "timeout", evidence: { upstreamKind: "phase_cancelled", exitCode: 124 } });
   expect(modelFailure({ upstreamFailure: { kind: "phase_cancelled" } }, { exitCode: 137, timedOut: false, oomKilled: true }))
     .toMatchObject({ code: "worker_oom" });
+});
+
+it("只有取得上游狀態碼時才提示查看狀態碼", () => {
+  expect(triageNextStep({ code: "upstream_failure", upstreamKind: "invalid_request" })).not.toContain("狀態碼");
+  expect(triageNextStep({ code: "upstream_failure", upstreamKind: "invalid_request", upstreamStatus: 400 })).toContain("狀態碼");
 });
 
 const categories = {

@@ -75,12 +75,12 @@ export async function systemHealth(db: Database, admin = false) {
       !(admin && row.probe_info?.triageReading === "failure"))
     row.detail = admin ? noTriageDiagnostic : "需求判讀需要管理者處理。";
   if (stopped.length) {
-    const reasons = new Set(admin ? stopped.map(({ diagnostic: d }) => d ? `${triageReason(d)}。${triageNextStep(d)}` : noTriageDiagnostic) : []);
+    const reasons = admin ? stopped.map(({ diagnostic: d }) => d ? `${triageReason(d)}。${triageNextStep(d)}` : noTriageDiagnostic) : [];
     const groups = stopped.length;
     const pending = stopped.reduce((sum, s) => sum + s.pending, 0);
-    const detail = [row && !row.ok ? row.detail : "", `${groups} 個群組停止判讀，共 ${pending} 則訊息等待。`,
-      ...reasons]
-      .filter(Boolean).join(" ");
+    const sentences = [row && !row.ok ? row.detail : "", `${groups} 個群組停止判讀，共 ${pending} 則訊息等待。`, ...reasons]
+      .flatMap(detail => detail.split("。")).map(sentence => sentence.trim()).filter(Boolean);
+    const detail = [...new Set(sentences)].join("。") + "。";
     if (row) Object.assign(row, { ok: false, detail });
     else rows.push({ name: "triage", ok: false, detail, checked_at: new Date() });
   }
