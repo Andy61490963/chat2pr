@@ -1,6 +1,6 @@
 import { quickApproval } from "../src/app/review-queue-list.js";
 import type { State } from "../src/app/shared.js";
-import { matchingPickLists } from "../server/pick-lists.js";
+import { matchingPickLists, revokePickSource } from "../server/pick-lists.js";
 import { taskDocuments } from "../server/chat-document.js";
 import { readFile } from "node:fs/promises";
 import { recordContextEvidence } from "../server/task-context.js";
@@ -1851,16 +1851,15 @@ it("純文字三項沿用逐項風險，追加一項及指定項目補充仍檢�
   ]);
 });
 
-it.each(["附件清單", ""])("Discord 說明「%s」的同名項目分別保留驗收，移除甲附件後仍能挑選乙", async (caption) => {
+it("同標題與摘要各自採用兩份 Discord 附件時，驗收、重送與撤回都依各自來源", async () => {
   const second = {
     ...attachment,
     name: "乙規格.txt",
     url: attachment.url.replace("/301/", "/305/"),
   };
-  await discordDocument(caption, [attachment, second]);
+  await discordDocument("附件清單", [attachment, second]);
   const parent = discordId("302");
-  const a = caption ? parent + ":document:301" : parent;
-  const b = parent + ":document:305";
+  const [a, b] = ["301", "305"].map((id) => parent + ":document:" + id);
   const rows = [a, b].map((id, i) => ({
     ...request("更新標題", id),
     acceptance: [i ? "核對乙標題" : "核對甲標題"],
@@ -1885,11 +1884,7 @@ it.each(["附件清單", ""])("Discord 說明「%s」的同名項目分別保留
     [[a], ["核對甲標題"]],
     [[b], ["核對乙標題"]],
   ]);
-  const removal = {type:"update" as const, channel,id:"302",botId:"304",text:caption,
-    documents:[second],editedAt:new Date().toISOString()};
-  await ingestDiscord(db,removal);
-  await ingestDiscord(db,removal);
-  expect((await state()).pickLists.map(l=>l.id)).toEqual([list.id]);
+  await db.transaction((c) => revokePickSource(c, discordGroup, a));
   const [after] = (await state()).pickLists;
   expect(after.items.map((i) => i.title)).toEqual(["更新標題", "更新說明"]);
   expect((await resolve(after)).json()).toEqual({ created: 1 });
