@@ -917,3 +917,20 @@ test("已合併任務的到期文件只顯示來源狀態",async({page})=>{
   await expect(page.getByRole("region",{name:"來源原文"}).getByText("來源訊息已到期。",{exact:true})).toBeVisible();
   await expect(page.getByText(/請結束這題/)).toHaveCount(0);
 });
+
+test("文字來源永久失效時顯示重新提出的方式並停用儲存", async ({page})=>{
+  const fixture=reviewWorkbenchFixture();
+  const task=fixture.tasks[0];
+  const source=fixture.details.get(task.id)!.sources[0];
+  const hint="來源訊息已撤回，請結束這題，從仍可查看的訊息重新提出。";
+  Object.assign(source,{type:"text",text:null,availability:"revoked",revoked:true,reviewHint:hint});
+  await openFixture(page,fixture);
+  await page.goto("/");
+  const review=panel(page);
+  await expect(review.getByRole("region",{name:"來源原文"}).getByText(hint)).toBeVisible();
+  await review.getByRole("button",{name:"修改這一題"}).click();
+  const form=review.locator("#amend-task");
+  await form.getByLabel("需求說明").fill("範例更新");
+  await expect(form.getByText(hint)).toBeVisible();
+  await expect(form.getByRole("button",{name:"儲存為新版本"})).toBeDisabled();
+});

@@ -1685,3 +1685,28 @@ it("到期文件的處理提示與各狀態的取消或拒絕權限一致",async
     expect.soft(detail.sources[0].reviewHint,status).toBe(canEnd ? "來源訊息已到期，請結束這題，從新版文件重新提出。" : "來源訊息已到期。");
   }
 });
+
+it.each(["文字","圖片"])("%s來源撤回或到期後，缺漏與修改錯誤只提示可行的處理方式",async(kind)=>{
+  await lineMessage({id:"source",type:kind==="文字"?"text":"image",text:kind==="文字"?"範例說明":undefined});
+  await processGroup("group-a",async()=>[request(titles[0],"source")]);
+  const [task]=(await state()).tasks;
+  await db.query("UPDATE messages SET received_at=message_retention_cutoff() WHERE id='source'");
+  async function check(reason:string) {
+    const detail=(await app.inject({url:"/api/tasks/"+task.id,headers})).json();
+    const hint=reason+"，請結束這題，從仍可查看的訊息重新提出。";
+    expect.soft(detail.sources[0].reviewHint).toBe(hint);
+    const amend=await app.inject({method:"POST",url:"/api/tasks/"+task.id+"/actions",headers,payload:{action:"amend",version:detail.task.version,summary:"範例更新",acceptance:["核對說明"]}});
+    expect(amend.statusCode).toBe(409);
+    expect.soft(amend.json().error).toBe(hint);
+    return {detail,hint};
+  }
+  await check("來源訊息已到期");
+  await db.query("UPDATE messages SET received_at=now() WHERE id='source'");
+  await lineEvent({type:"unsend",webhookEventId:"withdraw",unsend:{messageId:"source"}});
+  const {detail,hint}=await check("來源訊息已撤回");
+  expect(detail.task.missing).toContain(hint);
+  await db.query("UPDATE tasks SET status='cancelled' WHERE id=$1",[task.id]);
+  const ended=(await app.inject({url:"/api/tasks/"+task.id,headers})).json();
+  expect(ended.sources[0].reviewHint).toBe("來源訊息已撤回。");
+  expect(ended.task.missing.join("")).not.toContain("請結束這題");
+});
