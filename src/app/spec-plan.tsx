@@ -140,7 +140,13 @@ function Steps({
   const [reason, setReason] = useState("");
   const [excluded, setExcluded] = useState<Record<string, string>>({});
   const editable = plan.status === "ready" || plan.status === "incomplete";
-  const changed = steps !== plan.steps || Object.keys(excluded).length > 0;
+  const changed =
+    steps.length !== plan.steps.length ||
+    steps.some(
+      (step, n) =>
+        step.key !== plan.steps[n]?.key || step.batch !== plan.steps[n]?.batch,
+    ) ||
+    Object.values(excluded).some((reason) => reason.trim());
   function move(n: number, offset: number) {
     const next = [...steps];
     // 交換位置時保留該位置的批次，跨批的順序仍然連續。
@@ -281,6 +287,15 @@ function Steps({
           儲存調整
         </Button>
       )}
+      {plan.items
+        .filter(
+          (i) => i.risks.length && !steps.some((s) => s.itemIds.includes(i.id)),
+        )
+        .map((i) => (
+          <p className="text-warn" key={i.id}>
+            「{i.title}」的風險：{i.risks.join("、")}
+          </p>
+        ))}
       <h3 className="font-semibold">驗收對照</h3>
       <ul className="divide-y">
         {plan.items.flatMap((i) =>
@@ -453,7 +468,9 @@ export function PlanDialog({
         ) : (
           <>
             {plan &&
-              (plan.steps.length > 0 || plan.status === "incomplete") && (
+              (plan.steps.length > 0 ||
+                plan.status === "incomplete" ||
+                plan.status === "ready") && (
                 <Steps
                   key={plan.id + ":" + plan.version}
                   plan={plan}

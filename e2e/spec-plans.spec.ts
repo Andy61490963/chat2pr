@@ -126,6 +126,17 @@ for (const width of [1440, 375]) {
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),
     ).toBe(width);
+    const refresh = dialog.getByRole("button", { name: "重新整理草稿" });
+    await Promise.all([
+      page.waitForResponse((r) =>
+        r.url().endsWith("/api/spec-plans/exampleplan"),
+      ),
+      refresh.click(),
+    ]);
+    await expect(refresh).toBeEnabled();
+    await expect(dialog.getByRole("button", { name: "儲存調整" })).toHaveCount(
+      0,
+    );
     const up = dialog.getByRole("button", { name: "上移 " + items[1].title });
     expect(
       await up.evaluate((b) => (b instanceof HTMLElement ? b.offsetHeight : 0)),
@@ -186,7 +197,7 @@ test("從收件匣選取兩張未核准任務，核對版次與缺漏後可填�
     title: t.title,
     summary: t.summary,
     sourceIds: t.source_ids,
-    risks: [],
+    risks: t.title === tasks[1].title ? ["核對舊單格式"] : [],
     missing: [],
     acceptance: [],
   }));
@@ -263,6 +274,7 @@ test("從收件匣選取兩張未核准任務，核對版次與缺漏後可填�
     .getByRole("button", { name: "確認專案與分支，開始規劃" })
     .click();
   await expect(dialog.getByText("不完整", { exact: true })).toBeVisible();
+  await expect(dialog.getByText(/核對舊單格式/)).toBeVisible();
   await dialog
     .getByLabel("排除「" + items[1].title + "」的原因")
     .fill("已另行核對");
