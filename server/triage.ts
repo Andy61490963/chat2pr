@@ -1190,8 +1190,9 @@ export class Triage {
         if (reservation) await this.budget.release(reservation);
       }
     } catch (e) {
-      if (!(e instanceof AppError && [409, 429].includes(e.statusCode))) {
-        const known = e instanceof TriageFailure ? e : undefined;
+      const known = e instanceof TriageFailure ? e : undefined;
+      // 模型的 HTTP 拒絕是判讀失敗；本機版本或預算閘門維持原來的暫停流程。
+      if (known || !(e instanceof AppError && [409, 429].includes(e.statusCode))) {
         const diagnostic: TriageDiagnostic = {
           at: new Date().toISOString(), batchId, elapsedMs: Math.round(performance.now() - started),
           stage: known?.stage ?? stage, code: known?.code ?? "unknown", ...counts,

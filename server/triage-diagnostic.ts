@@ -11,7 +11,7 @@ import type { Line } from "./line.js";
 const stages = {
   missing_sources: "validate", image_observations: "validate", invalid_output: "validate", invalid_reference: "validate",
   timeout: "model", service_unavailable: "model", image_count: "model", image_size: "model", image_file_size: "images", image_format: "images",
-  model_config: "model", input_budget: "budget",
+  model_config: "model", model_rate_limit: "model", model_conflict: "model", input_budget: "budget",
 } as const satisfies Record<Exclude<TriageCode, "unknown">, TriageStage>;
 
 export class TriageFailure extends AppError {
@@ -31,7 +31,12 @@ export function countSources(messages: readonly { type: string }[]): SourceCount
 // 僅在執行器或模型請求的邊界解讀結構化錯誤，其他階段即使回覆相同狀態碼也不套用。
 export function modelFailure(error: unknown): unknown {
   const status = error instanceof OpenAI.APIError ? error.status : error instanceof AppError ? error.statusCode : undefined;
-  if (error instanceof TriageFailure || status === 409 || status === 429) return error;
+  if (error instanceof TriageFailure) return error;
+  if (status === 409 || status === 429) {
+    if (error instanceof OpenAI.APIError)
+      return new TriageFailure(status === 429 ? "model_rate_limit" : "model_conflict", status);
+    return error;
+  }
   const upstream = error && typeof error === "object" && "upstreamFailure" in error
     ? parseUpstreamFailure(error.upstreamFailure) : undefined;
   if (upstream) {

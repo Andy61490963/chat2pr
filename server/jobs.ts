@@ -141,9 +141,10 @@ export async function runTriageJob(db: Database, triage: Triage, groupId: string
   try {
     if (await triage.process(groupId, true)) await save(true, "最近一次判讀成功", "success");
   } catch (error) {
-    const quota = error instanceof Error && "statusCode" in error && error.statusCode === 429;
-    const code = error instanceof TriageFailure ? error.code : "unknown";
-    const conflict = error instanceof AppError && error.statusCode === 409;
+    const failure = error instanceof TriageFailure ? error : undefined;
+    const quota = !failure && error instanceof Error && "statusCode" in error && error.statusCode === 429;
+    const conflict = !failure && error instanceof AppError && error.statusCode === 409;
+    const code = failure?.code ?? "unknown";
     const detail = error instanceof SubscriptionBlocked ? {
       reserve: reservedQuotaHold, exhausted: exhaustedSubscriptionQuota, unknown: unknownSubscriptionQuota, runner_unreachable: runnerUnreachableQuota,
     }[error.kind] :

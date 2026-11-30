@@ -16,6 +16,8 @@ export const triageReasons = {
   image_file_size: "單張圖片超過讀取上限",
   image_format: "圖片格式或內容無法讀取",
   model_config: "判讀模型設定無法使用",
+  model_rate_limit: "模型服務限制請求（429）",
+  model_conflict: "模型服務回報請求衝突（409）",
   input_budget: "此批輸入超過單次預估預算",
   unknown: "未知原因",
 } as const;
@@ -31,6 +33,8 @@ export const triageNextStep: Record<TriageCode, string> = {
   image_size: "請維護者檢查這一批的圖片容量與服務限制。",
   image_file_size: "請維護者核對來源圖檔大小與單檔限制。",
   image_format: "請維護者檢查本批圖片的格式與解碼支援。",
+  model_rate_limit: "請確認模型服務的用量與請求限制，限制解除後再重新辨識。",
+  model_conflict: "請維護者確認模型服務的請求衝突已解除，再重新辨識。",
   model_config: "請確認模型、登入或金鑰設定可用後，再重新辨識。",
   input_budget: "請核對單次預算與本批輸入用量，確認預算足夠後再重新辨識。",
   unknown: "請將批次編號及發生時間交給維護者查核。",
