@@ -31,20 +31,20 @@ export const triageReasons = {
 } as const;
 export type TriageCode = keyof typeof triageReasons;
 export const triageNextStep: Record<TriageCode, string> = {
-  missing_sources: "請將批次編號交給維護者檢查漏判的來源類型。",
-  image_observations: "請將批次編號交給維護者核對圖片與觀察結果。",
-  invalid_output: "請維護者確認模型能回傳規定格式後，再重新辨識。",
-  invalid_reference: "請將批次編號交給維護者核對模型引用與來源範圍。",
+  missing_sources: "請查看漏判的來源類型與數量。手動重新辨識可能成功，也可能再次漏判。",
+  image_observations: "請查看備妥的張數及觀察漏掉、多出、重複的筆數，將這些數字與批次編號提供給維護者。",
+  invalid_output: "請查看批次的回覆格式與欄位錯誤，再將批次編號提供給維護者。",
+  invalid_reference: "請將批次編號、發生時間與來源數量提供給維護者。",
   timeout: "請確認判讀服務已可正常回應，再重新辨識。",
   service_unavailable: "請在服務連線恢復後重新辨識。",
   image_count: "請維護者核對模型可接受的圖片張數與這一批的用量。",
-  image_size: "請維護者檢查這一批的圖片容量與服務限制。",
-  image_file_size: "請維護者核對來源圖檔大小與單檔限制。",
-  image_format: "請維護者檢查本批圖片的格式與解碼支援。",
+  image_size: "請查看本批備妥圖片的總容量，將數字與批次編號提供給維護者。",
+  image_file_size: "請查看已取得的來源圖檔張數與總容量，將批次編號提供給維護者。",
+  image_format: "請將批次編號與發生時間提供給維護者，說明判讀停在圖片讀取階段。",
   model_rate_limit: "請確認模型服務的用量與請求限制，限制解除後再重新辨識。",
   model_conflict: "請維護者確認模型服務的請求衝突已解除，再重新辨識。",
   model_config: "請確認模型、登入或金鑰設定可用後，再重新辨識。",
-  input_budget: "請核對單次預算與本批輸入用量，確認預算足夠後再重新辨識。",
+  input_budget: "請在系統設定核對單次預算，並查看本批的訊息與圖片數量。",
   upstream_failure: "請查看批次的上游原因與狀態碼，將批次編號提供給維護者。",
   worker_exit: "請將批次編號與工作結束碼提供給維護者。",
   worker_oom: "請維護者檢查容器記憶體限制與主機可用記憶體，再重新辨識。",
@@ -101,6 +101,9 @@ export interface TriageDiagnostic extends TriageEvidence {
   documentTexts: number;
   omittedByCount: number;
   omittedByBytes: number;
+  retrievalOmittedByCount?: number;
+  retrievalOmittedByBytes?: number;
+  retrievalOmittedBeforeLoad?: number;
   missing?: SourceCounts;
 }
 export const noTriageDiagnostic = "當時沒有保留原因";

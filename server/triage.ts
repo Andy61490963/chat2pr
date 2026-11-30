@@ -560,6 +560,7 @@ export class Triage {
     const counts = {
       sources: countSources([]), sourceImagesWithBytes: 0, sourceImageBytes: 0,
       suppliedImages: 0, imageBytes: 0, documentTexts: 0, omittedByCount: 0, omittedByBytes: 0,
+      retrievalOmittedByCount: 0, retrievalOmittedByBytes: 0, retrievalOmittedBeforeLoad: 0,
     };
     // 每群組使用資料庫鎖，任務重送不會同時判讀相同訊息。
     const lock = await this.db.pool.connect();
@@ -881,6 +882,7 @@ export class Triage {
         const omittedImageCandidates = [
           ...(lookup.omittedImageCandidates ?? []),
         ];
+        counts.retrievalOmittedBeforeLoad = omittedImageCandidates.length;
         const ragImages = await this.db.query<Message>(
           `SELECT m.* FROM messages m JOIN image_observations o ON o.message_id=m.id AND o.group_id=m.group_id
           WHERE m.id=ANY($1) AND m.group_id=$2 AND NOT m.revoked AND m.received_at>message_retention_cutoff()
@@ -899,8 +901,8 @@ export class Triage {
             counts.imageBytes + m.image!.length > imageLimits.bytes ||
             sourceHit?.source_hash !== imageHash(m.image!)
           ) {
-            if (counts.suppliedImages >= imageLimits.count) counts.omittedByCount++;
-            else if (counts.imageBytes + m.image!.length > imageLimits.bytes) counts.omittedByBytes++;
+            if (counts.suppliedImages >= imageLimits.count) counts.retrievalOmittedByCount++;
+            else if (counts.imageBytes + m.image!.length > imageLimits.bytes) counts.retrievalOmittedByBytes++;
             omittedImageCandidates.push(m.id);
             continue;
           }

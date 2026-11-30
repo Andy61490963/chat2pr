@@ -445,6 +445,20 @@ it("模型離線須明確告知分類器，依賴缺失歷史圖片的要求不�
   expect(task.missing.join()).toContain("歷史圖片尚未確認");
 });
 
+it("來源省略五張與檢索候選省略三張分別計數", async () => {
+  await fixture();
+  await turnOn();
+  for (const id of ["one", "two", "three"]) await observedImage(id);
+  const r = new Retrieval(db, embedder());
+  await r.indexBatch();
+  for (let i = 0; i < 11; i++) await imageMessage("direct" + i);
+  await message("request", "請照青鳥圖調整");
+  const failure = new Error("測試中止");
+  await expect(triage(async () => { throw failure; }, r).process("group-a")).rejects.toBe(failure);
+  const row = await db.one("SELECT triage_recent->0 AS diagnostic FROM groups");
+  expect(row.diagnostic).toMatchObject({ suppliedImages: 6, omittedByCount: 5, retrievalOmittedByCount: 3 });
+});
+
 it("向量候選超過上限會揭露省略來源，不因只載入部分圖片就假稱唯一", async () => {
   await fixture();
   await turnOn();

@@ -133,6 +133,7 @@ it("舊圖、文件與文字連續三輪均送出全部來源，漏判分類與�
     sources: { image: 11, document: 4, text: 9, other: 0 },
     sourceImagesWithBytes: 11, sourceImageBytes: 3300000,
     suppliedImages: 6, imageBytes: 1800000, documentTexts: 0, omittedByCount: 5, omittedByBytes: 0,
+    retrievalOmittedByCount: 0, retrievalOmittedByBytes: 0, retrievalOmittedBeforeLoad: 0,
     missing: { image: 1, document: 1, text: 1, other: 0 },
   });
   expect(g.triage_recent[0]).toEqual(stop);

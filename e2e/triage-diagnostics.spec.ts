@@ -13,7 +13,7 @@ const failure = {
 const stopped = { ...group, triage_failures: 3, triage_error: "需求辨識失敗", triage_pending: 24,
   triage_recent: [failure], triage_last_stop: failure };
 const reading = { name: "triage", ok: false,
-  detail: "判讀額度暫停（429）。1 個群組停止判讀，共 24 則訊息等待。模型漏判來源訊息。請將批次編號交給維護者檢查漏判的來源類型。",
+  detail: "判讀額度暫停（429）。1 個群組停止判讀，共 24 則訊息等待。模型漏判來源訊息。請查看漏判的來源類型與數量。手動重新辨識可能成功，也可能再次漏判。",
   checked_at: failure.at };
 
 for (const width of [375, 1440]) {
@@ -28,7 +28,7 @@ for (const width of [375, 1440]) {
     const sheet = page.getByRole("dialog");
     await expect(sheet.getByText("模型漏判來源訊息", { exact: true }).first()).toBeVisible();
     await expect(sheet.getByText(/24 則訊息等待/)).toBeVisible();
-    await expect(sheet.getByText(/交給維護者檢查漏判的來源類型/)).toBeVisible();
+    await expect(sheet.getByText(/手動重新辨識可能成功，也可能再次漏判/)).toBeVisible();
     const history = sheet.getByText("最近失敗紀錄", { exact: true });
     await history.press("Enter");
     await expect(sheet.getByText(failure.batchId, { exact: true }).last()).toBeVisible();
@@ -53,6 +53,33 @@ for (const width of [375, 1440]) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: info.outputPath(`系統停止判讀-${width}.png`) });
     await expect(page.locator("body")).not.toContainText(/虛構需求春季印表機|虛構機台藍圖|虛構模型輸出松果|ExampleToken310/);
+  });
+}
+
+for (const width of [375, 1440]) {
+  test(`鍵盤檢視訂閱拒絕、圖片差異與輸出欄位（${width}px）`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const upstream = { ...failure, stage: "model", code: "upstream_failure", upstreamKind: "upstream_invalid_request",
+      upstreamStatus: 400, runnerStatus: 502, exitCode: 1, oomKilled: false, connectionCode: "ECONNRESET" };
+    const observations = { ...failure, code: "image_observations", observations: { missing: 0, extra: 5, duplicate: 0 }, retrievalOmittedByCount: 3 };
+    const invalid = { ...failure, code: "invalid_output", outputProblem: "fields", schemaIssues: [{ field: "decisions", code: "too_big" }],
+      decisionCount: 24, decisionLimit: 20 };
+    await mockDashboard(page, { state: { groups: [{ ...stopped, triage_last_stop: upstream, triage_recent: [upstream,
+      { ...observations, batchId: "example2" }, { ...invalid, batchId: "example3" }] }] } });
+    await page.goto("/groups");
+    await page.getByRole("button", { name: new RegExp(group.name) }).press("Enter");
+    const sheet = page.getByRole("dialog");
+    await expect(sheet.getByText(/訂閱上游不接受.*上游 HTTP 400/).first()).toBeVisible();
+    await sheet.getByText("最近失敗紀錄", { exact: true }).press("Enter");
+    const details = sheet.locator("details[open]");
+    for (const item of ["執行器 HTTP 502", "工作結束碼 1", "記憶體不足終止：否", "連線代碼 ECONNRESET",
+      "圖片觀察漏掉 0 筆、多出 5 筆、重複 0 筆", "來源圖片受張數上限省略 5 張", "檢索圖片受張數上限省略 3 張",
+      "判讀決定：超過上限", "共 24 個決定，上限 20 個"]) await expect(details).toContainText(item);
+    await expect(sheet).not.toContainText(/ExampleToken310|虛構模型輸出/);
+    expect(await sheet.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await details.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: info.outputPath(`判讀失敗明細-${width}.png`) });
   });
 }
 

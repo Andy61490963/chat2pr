@@ -17,7 +17,7 @@ import {
   groupStatus,
   isUnnamedLineGroup,
 } from "../../shared/status-glossary.js";
-import { legacyTriageStep, noTriageDiagnostic, triageNextStep, triageReasons, triageStages,
+import { legacyTriageStep, noTriageDiagnostic, triageNextStep, triageReason, triageStages,
   type SourceCounts, type TriageDiagnostic } from "../../shared/triage-diagnostic.js";
 import { mostlyRejected } from "../../shared/group-stats.js";
 import { groupReplyStatus } from "../../shared/group-reply-status.js";
@@ -503,14 +503,16 @@ function BatchDetails({ d }: { d: TriageDiagnostic }) {
   return (
     <div className="space-y-1 text-sm wrap-anywhere">
       <p>{date(d.at)}，{triageStages[d.stage]}，耗時 {(d.elapsedMs / 1000).toLocaleString("zh-TW")} 秒</p>
-      <p>{triageReasons[d.code]}</p>
+      <p>{triageReason(d)}</p>
       <p>待判讀來源：{sourceCounts(d.sources)}</p>
       <p>已取得 {d.sourceImagesWithBytes} 張來源圖檔，共 {d.sourceImageBytes.toLocaleString("zh-TW")} 位元組。</p>
       <p>本批備妥 {d.suppliedImages} 張圖片，共 {d.imageBytes.toLocaleString("zh-TW")} 位元組，取得 {d.documentTexts} 份文件正文。</p>
       {(d.omittedByCount > 0 || d.omittedByBytes > 0) && (
-        <p>受張數上限省略 {d.omittedByCount} 張，受容量上限省略 {d.omittedByBytes} 張。</p>
+        <p>{d.retrievalOmittedByCount !== undefined && "來源圖片"}受張數上限省略 {d.omittedByCount} 張，受容量上限省略 {d.omittedByBytes} 張。</p>
       )}
-      {d.missing && <p>漏判來源：{sourceCounts(d.missing)}</p>}
+      {(!!d.retrievalOmittedByCount || !!d.retrievalOmittedByBytes) && <p>檢索圖片受張數上限省略 {d.retrievalOmittedByCount ?? 0} 張，受容量上限省略 {d.retrievalOmittedByBytes ?? 0} 張。</p>}
+      {!!d.retrievalOmittedBeforeLoad && <p>檢索階段另有 {d.retrievalOmittedBeforeLoad} 張候選圖片未載入。</p>}
+      {d.missing && !d.observations && <p>漏判來源：{sourceCounts(d.missing)}</p>}
       <p>批次編號 <code>{d.batchId}</code></p>
     </div>
   );
@@ -597,7 +599,7 @@ function GroupCard({
           {g.triage_failures > 0 && (
             <InlineNotice tone={stopped ? "danger" : "warn"} className="space-y-1 text-sm">
               <h3 className="font-semibold">{stopped ? groupLabels.stopped : groupLabels.error}（連續失敗 {g.triage_failures} 次）</h3>
-              <p>{current ? triageReasons[current.code] : noTriageDiagnostic}</p>
+              <p>{current ? triageReason(current) : noTriageDiagnostic}</p>
               {g.triage_pending != null && <p>仍有 {g.triage_pending} 則訊息等待。</p>}
               <p>{current ? triageNextStep[current.code] : legacyTriageStep}</p>
               {stopped && <Button size="sm" variant="outline" className="min-h-11" disabled={busy}
