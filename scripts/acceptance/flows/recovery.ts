@@ -47,7 +47,7 @@ const sha = z.string().regex(/^[0-9a-f]{40}$/);
 const uuid = z.uuid();
 const taskSchema = z.object({
   id: uuid, title: z.string().min(1), summary: z.string(), project_id: uuid, group_id: z.string(),
-  mode: z.literal("change"), source_ids: z.array(z.string()), version: z.int().positive(),
+  mode: z.literal("change"), source_ids: z.array(z.string()), version: z.int().positive(), discord_thread_id: z.string().nullish(),
   target_branch: z.string(), approved_version: z.int().nullable(), status: z.string(),
   last_error: z.string().nullable(), retry_at: z.string().nullable(), updated_at: z.string(), base_sha: sha.nullable(),
   baseline_repair: z.boolean(), pr_number: z.int().positive().nullable(), pr_url: z.string().nullable(),
@@ -155,13 +155,14 @@ async function notice(ctx: RecoveryFlowContext, id: string, kind: string, patter
   });
 }
 
-function receiver(ctx: RecoveryFlowContext, offset: number) {
+function receiver(ctx: RecoveryFlowContext, thread: string) {
+  let offset = 0;
   const messages: string[] = [];
   return {
     messages,
     async next(label: string, matches: (text: string) => boolean) {
       const receipt = await ctx.poll(label, async () => {
-        const rows = await ctx.groupMessages(group);
+        const rows = await ctx.groupMessages(thread);
         const index = rows.findIndex((text, i) => i >= offset && matches(text));
         return index < 0 ? undefined : { index, text: rows[index] };
       });
@@ -243,7 +244,7 @@ async function published(ctx: RecoveryFlowContext, view: Detail, inbox: Receiver
   }
   await notice(ctx, task.id, "ready", task.pr_url);
   const url = task.pr_url;
-  await inbox.next("原頻道收到本題 PR", text => text.includes(task.title) && text.includes(url));
+  await inbox.next("需求討論串收到本題 PR", text => text.includes(task.title) && text.includes(url));
   return { issue: task.issue_number, pr: pr.number, headSha: sha.parse(pr.headSha) };
 }
 
@@ -252,7 +253,7 @@ async function failed(ctx: RecoveryFlowContext, view: Detail, inbox: Receiver, r
   assert.equal(view.task.retry_at, null, "終態仍排定重試");
   assert.match(view.task.last_error ?? "", reason, "看板缺少本次失敗原因");
   await notice(ctx, view.task.id, "failed", reason);
-  await inbox.next("原頻道收到本次失敗原因", text => reason.test(text));
+  await inbox.next("需求討論串收到本次失敗原因", text => reason.test(text));
 }
 
 const brokenTest = "合計各批燈會票數，而非批數";
@@ -293,7 +294,7 @@ async function baseline(ctx: RecoveryFlowContext, pending: Detail, work: ReturnT
   const merged = await observe(ctx, repair.id, "merged");
   assert.equal(merged.task.pr_number, pr.pr);
   ordered(merged.history.map(h => h.kind), ["ready", "merged"]);
-  await inbox.next("原頻道收到修復合併通知", text => text.includes(repair.title) && text.includes("修改已合併"));
+  await inbox.next("需求討論串收到修復合併通知", text => text.includes(repair.title) && text.includes("修改已合併"));
   await checkpoint?.({ taskId: repair.id, runId: ready.runs[0].id, ...pr, groupMessages: [...inbox.messages] });
 
   await ctx.setModelSteps([recoverySetupStep, ...work.code, ...work.review]);
@@ -318,7 +319,7 @@ async function timeout(ctx: RecoveryFlowContext, variant: "resume" | "timeout-ag
   if (variant === "resume") await ctx.setModelSteps(work.review);
   const id = pending.task.id;
   await notice(ctx, id, "auto_resume", /逾時.*接續/);
-  await inbox.next("原頻道收到候選保留與自動接續通知", t => /保留.*修改/.test(t) && t.includes("自動接續"));
+  await inbox.next("需求討論串收到候選保留與自動接續通知", t => /保留.*修改/.test(t) && t.includes("自動接續"));
   const view = await observe(ctx, id, variant === "resume" ? "ready" : "failed");
   const first = orderedRuns(view.runs)[0];
   assert(first, "未建立逾時執行");
@@ -395,7 +396,7 @@ async function quota(ctx: RecoveryFlowContext, pending: Detail, work: ReturnType
   assert.match(wait.task.last_error ?? "", /額度/);
   assert(wait.history.some(h => h.kind === "quota"), "缺少本次執行用完額度的稽核");
   await notice(ctx, pending.task.id, "budget", /額度/);
-  await inbox.next("原頻道收到額度恢復後將自動繼續的通知", t => /額度.*恢復.*自動繼續/.test(t));
+  await inbox.next("需求討論串收到額度恢復後將自動繼續的通知", t => /額度.*恢復.*自動繼續/.test(t));
   await ctx.setModelSteps([...work.code, ...work.review]);
   const result = await observe(ctx, pending.task.id, "ready");
   ordered(result.history.map(h => h.kind), ["approve", "started", "quota", "started", "ready"]);
@@ -410,8 +411,10 @@ export async function runRecoveryFlow(number: RecoveryNumber, ctx: RecoveryFlowC
   let last: Result | undefined;
   for (const [index, variant] of recoveryScenarios[number].entries()) {
     const work = request(ctx.projectId, index > 0);
-    const inbox = receiver(ctx, (await ctx.groupMessages(group)).length);
     const pending = await submit(ctx, work);
+    const thread = pending.task.discord_thread_id;
+    assert(thread && thread !== group, "需求沒有專屬討論串");
+    const inbox = receiver(ctx, thread);
     let result: Detail;
     switch (variant) {
       case "baseline": result = await baseline(ctx, pending, work, inbox, checkpoint); break;

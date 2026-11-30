@@ -97,7 +97,7 @@ async function start(
   const messageId = String(100000000000000000n + BigInt(index));
   const source = channel === "line" ? messageId : discordId(messageId);
   const group = channel === "line" ? line.groupId : parent;
-  const destination = channel === "thread" ? discordId(threadId) : group;
+  const destination = channel === "thread" ? discordId(threadId) : channel === "discord" ? source : group;
   const text = "/任務 " + title + "。" + (mode === "query" ? line.text : discord.text);
   const quote = { sourceId: source, quote: mode === "query" ? line.text : discord.text };
   const response = {
@@ -190,7 +190,7 @@ async function start(
     assert.equal(v.task.id, taskId, "看板回傳了其他任務");
     assert.deepEqual(v.task.source_ids, [source], "任務混入其他來源");
     assert.equal(v.task.group_id, group, "任務未沿用來源群組");
-    assert.equal(v.task.discord_thread_id, channel === "thread" ? destination : null, "討論串綁定錯誤");
+    assert.equal(v.task.discord_thread_id, channel === "line" ? null : destination, "討論串綁定錯誤");
     assert.equal(v.task.project_id, ctx.projectId, "任務專案錯誤");
     assert.equal(v.task.mode, mode, "任務種類錯誤");
     assert.equal(v.task.target_branch, "main", "任務目標分支錯誤");

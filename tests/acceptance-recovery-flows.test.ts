@@ -21,6 +21,7 @@ const original = "26600000-0000-4000-8000-000000000102";
 const repair = "26600000-0000-4000-8000-000000000103";
 const repository = "lantern-example/lantern-tickets";
 const channel = "discord:" + basicFixture.discord.channelId;
+const thread = "discord:200000000000000001";
 const testName = "合計各批燈會票數，而非批數";
 const broken = "a".repeat(40), merged = "b".repeat(40);
 const failure = `專案問題：${baselineFailurePlain}。\n錯誤重點：失敗的測試：${testName}\n建議：請修復基底。`;
@@ -33,7 +34,7 @@ function dashboard(id: string, status: string, sequence: ReturnType<typeof run>[
     id, status, title: isRepair ? "修復目標分支 main" : "省略批次時回傳零",
     summary: isRepair ? testName : basicFixture.discord.text, project_id: projectId, group_id: channel, mode: "change",
     source_ids: isRepair ? [] : ["discord:" + basicFixture.discord.interactionId], version,
-    target_branch: "main", approved_version: confirmed ? version : null,
+    target_branch: "main", discord_thread_id: thread, approved_version: confirmed ? version : null,
     last_error: status === "failed" ? failure : null, retry_at: null, updated_at: at(65),
     base_sha: confirmed ? (!isRepair && published ? merged : broken) : null, baseline_repair: isRepair,
     pr_number: published ? (isRepair ? 12 : 14) : null,
@@ -51,7 +52,7 @@ function replay(views: ReturnType<typeof dashboard>[], receipts: readonly string
   let delivered = false;
   const ctx: RecoveryFlowContext = {
     projectId, repository, githubWebhookSecret: "ExampleMerge266", lineSecret: "ExampleLine266",
-    async groupMessages() { return delivered ? receipts : []; },
+    async groupMessages(destination) { return delivered && destination === thread ? receipts : []; },
     async gateway(packet) {
       expect(packet.d.data.options[0].value).toBe(basicFixture.discord.text);
       delivered = true;
@@ -161,7 +162,7 @@ it("額度耗盡與恢復經模型邊界切換，只有收到等待說明與後�
   await expect(runRecoveryFlow(14, noHit)).rejects.toThrow("429");
   const noReceipt = quotaReplay();
   noReceipt.groupMessages = async () => [];
-  await expect(runRecoveryFlow(14, noReceipt)).rejects.toThrow("原頻道收到額度");
+  await expect(runRecoveryFlow(14, noReceipt)).rejects.toThrow("需求討論串收到額度");
 });
 
 describe("失敗與恢復劇本的結案證據", () => {

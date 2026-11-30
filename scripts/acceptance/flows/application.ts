@@ -248,6 +248,7 @@ function fixtureGateway(chat: Chat) {
       if (group !== d.channelId || ("botId" in event && event.botId !== d.applicationId) ||
           (event.type === "create" && event.author.id !== d.userId))
         throw new Error("Discord 事件不屬於驗收頻道");
+      if (event.type === "create") chat.registerDiscordSource(event.channel, event.id);
       await callbacks.event(event);
     },
     async ready() {

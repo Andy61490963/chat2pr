@@ -180,7 +180,7 @@ function fixture(entry: "normal" | "active" | "approval" | "memory" = "normal") 
       save(
         "discord:" + (event.parentChannel ?? event.channel),
         "discord:" + event.id,
-        event.parentChannel ? "discord:" + event.channel : null,
+        "discord:" + (event.parentChannel ? event.channel : event.id),
         event.text,
       );
     }),

@@ -160,7 +160,7 @@ export async function startChatProvider() {
     res.code(404).send({ message: "未知的驗收端點" }),
   );
   const records: ChatDelivery[] = [];
-  let nextId = 100000000000000000n;
+  let nextId = 266000000000000000n;
   const newId = () => String(++nextId);
   function record(delivery: Omit<ChatDelivery, "sequence">) {
     records.push(Object.freeze({ sequence: records.length + 1, ...delivery }));
@@ -280,6 +280,20 @@ export async function startChatProvider() {
     });
   }
   app.put(discord + "/applications/:id/commands", (req) => req.body);
+  const threads = new Set<string>();
+  const gatewaySources = new Set<string>();
+  app.post<{ Params: { channel: string; message: string } }>(
+    discord + "/channels/:channel/messages/:message/threads",
+    (req, res) => {
+      const { channel, message } = req.params;
+      const { name } = z.object({ name: identifier }).parse(req.body);
+      if (!gatewaySources.has(channel + ":" + message) && !records.some(row => row.groupId === discordId(channel) && row.messageId === discordId(message) && !row.ephemeral && row.text))
+        return res.code(404).send({ message: "找不到公開的需求訊息" });
+      if (threads.has(message)) return res.code(400).send({ message: "需求已有討論串" });
+      threads.add(message);
+      return res.code(201).send({ id: message, parent_id: channel, type: 11, name });
+    },
+  );
   app.put(
     discord + "/channels/:channel/messages/:message/reactions/:emoji/@me",
     (_req, res) => res.code(204).send(),
@@ -415,6 +429,9 @@ export async function startChatProvider() {
       if (interactions.has(event.token))
         throw new Error("Discord 互動事件已登記");
       interactions.set(event.token, { ...event });
+    },
+    registerDiscordSource(channel: string, message: string) {
+      gatewaySources.add(channel + ":" + message);
     },
     async close() {
       rest.clearHashSweeper();

@@ -21,6 +21,7 @@ const url =
 const branch = "agentflow/26600000-v3";
 const { line, discord } = basicFixture;
 const channel = `discord:${discord.channelId}`;
+const thread = "discord:200000000000000001";
 const queryTitle = "燈會有幾張票";
 const changeTitle = "未提供批次時回傳零";
 const answer = `「${queryTitle}」的查詢結果：兩批合計 5 張。`;
@@ -122,6 +123,7 @@ function dashboard(
       title: query ? queryTitle : changeTitle,
       mode: query ? "query" : "change",
       group_id: query ? line.groupId : channel,
+      discord_thread_id: query ? null : thread,
       project_id: projectId,
       source_ids: [query ? line.messageId : `discord:${discord.interactionId}`],
       status,
@@ -169,7 +171,7 @@ function context(mode: "query" | "change") {
       trigger_mode: mode === "query" ? "auto" : "command",
     });
   const messages = mode === "query" ? [answer] : [published];
-  const group = mode === "query" ? line.groupId : channel;
+  const group = mode === "query" ? line.groupId : thread;
   const ctx = {
     db: { one },
     projectId,
@@ -301,7 +303,7 @@ it("群組只收到先前的正確答案或本題錯誤票數時，不能通過 
   await expect(runLineQuery(ctx)).rejects.toThrow("LINE 群組收到本題票數回答");
 });
 
-it("Discord 先核對看板版本才核准，已測試與審查的 PR 合併後原頻道收到通知", async () => {
+it("Discord 先核對看板版本才核准，已測試與審查的 PR 合併後需求討論串收到通知", async () => {
   const { ctx } = discordCase();
   const result = await runDiscordChange(ctx);
   expect(result).toEqual({
@@ -371,10 +373,10 @@ it("收到合併 webhook 前就宣告合併的訊息不能當成驗收證據", a
   expect(ctx.webhook).not.toHaveBeenCalled();
 });
 
-it("看板已合併仍須等到原頻道實際收到通知", async () => {
+it("看板已合併仍須等到需求討論串實際收到通知", async () => {
   const { ctx } = discordCase();
   ctx.groupMessages.mockResolvedValue([published]);
   await expect(runDiscordChange(ctx)).rejects.toThrow(
-    "Discord 原頻道收到本題合併通知",
+    "Discord 需求討論串收到本題合併通知",
   );
 });

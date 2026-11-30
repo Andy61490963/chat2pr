@@ -206,6 +206,9 @@ it("Discord 延後回覆、讀取、編輯原訊息與後續訊息沿用來源�
     "已收到",
     "處理中",
   ]);
+  await expect(chat.discord.startThread(event.channelId, anchor.id, "範例需求")).resolves.toBe("discord:" + anchor.id);
+  await expect(chat.discord.startThread(event.channelId, anchor.id, "重複需求")).rejects.toThrow();
+  await expect(chat.discord.startThread(event.channelId, "999999999999999999", "不存在的需求")).rejects.toThrow();
   const privateEvent = {
     ...event,
     id: "100000000000000124",

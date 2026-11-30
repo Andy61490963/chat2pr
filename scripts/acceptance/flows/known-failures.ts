@@ -5,9 +5,7 @@ interface FailureSignature {
   issue: number;
 }
 
-const confirmed: readonly FailureSignature[] = [
-  { number: 13, step: "步驟：任務 進入 failed：看板缺少本次失敗原因", cause: "最近稽核：error 設定問題（Codex 修改程式階段）：訂閱上游回應失敗（上游 HTTP 400）。", issue: 297 },
-];
+const confirmed: readonly FailureSignature[] = [];
 
 export function classifyFlowFailure(number: number, detail: string, signatures = confirmed) {
   const lines = detail.split("\n");

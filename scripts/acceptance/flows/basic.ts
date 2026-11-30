@@ -174,6 +174,7 @@ const Task = z.object({
   title: z.string().min(1),
   source_ids: z.array(z.string()),
   target_branch: z.string().nullable(),
+  discord_thread_id: z.string().nullish(),
   branch: z.string().nullable(),
   answer: z.string().nullable(),
   issue_number: z.number().int().positive().nullable(),
@@ -394,13 +395,15 @@ export async function runLineQuery(ctx: BasicFlowContext) {
 }
 
 export async function runDiscordChange(ctx: BasicFlowContext) {
-  const from = (await ctx.groupMessages(discordGroup)).length;
+  const parentOffset = (await ctx.groupMessages(discordGroup)).length;
   const taskId = await startTask(ctx, discordGroup, discordSource, () =>
     ctx.gateway(discordTaskInteraction(discord)),
   );
   const pending = await detailAt(ctx, taskId, "awaiting_approval", []);
   checkSource(pending, ctx, "change");
   const { task, projectReview } = pending;
+  const thread = task.discord_thread_id;
+  assert(thread && thread !== discordGroup, "需求沒有專屬討論串");
   assert.equal(task.approved_version, null, "修改需求在人工確認前已被核准");
   assert.equal(
     projectReview.confirmed,
@@ -491,18 +494,18 @@ export async function runDiscordChange(ctx: BasicFlowContext) {
   await adminNotice(ctx, taskId, "ready", url);
   const published = await received(
     ctx,
-    discordGroup,
-    from,
-    "Discord 原頻道收到待合併 PR",
+    thread,
+    0,
+    "Discord 需求討論串收到待合併 PR",
     (text) => text.includes(task.title) && text.includes(url),
   );
 
   const isMergeNotice = (text: string) =>
     text.includes(task.title) && text.includes("修改已合併");
-  const beforeMerge = await ctx.groupMessages(discordGroup);
+  const beforeMerge = await ctx.groupMessages(thread);
   const mergeOffset = beforeMerge.length;
   assert(
-    !beforeMerge.slice(from).some(isMergeNotice),
+    !beforeMerge.some(isMergeNotice),
     "Discord 在合併 webhook 前就已通知合併",
   );
   await deliver(
@@ -523,11 +526,12 @@ export async function runDiscordChange(ctx: BasicFlowContext) {
   );
   const delivery = await received(
     ctx,
-    discordGroup,
+    thread,
     mergeOffset,
-    "Discord 原頻道收到本題合併通知",
+    "Discord 需求討論串收到本題合併通知",
     isMergeNotice,
   );
+  assert(!(await ctx.groupMessages(discordGroup)).slice(parentOffset).some(text => text.includes(url) || isMergeNotice(text)), "父頻道不應收到需求的 PR 或合併通知");
   return {
     taskId,
     runId: run.id,
