@@ -204,6 +204,13 @@ describe("訂閱主憑證隔離與有限階段能力", () => {
     });
   });
 
+  it("撤銷已拒絕的推論保留具體上游原因", async () => {
+    const f = await fixture({ credentials: async () => identity, upstreamFetch: async () => new Response(null, { status: 502 }) });
+    expect((await f.send()).statusCode).toBe(502);
+    f.broker.revoke(f.runId);
+    expect(f.lease.failure()).toEqual({ kind: "upstream_http", status: 502 });
+  });
+
   it("第五次連續失敗保留最後原因並撤銷，先前成功會重設連續次數", async () => {
     let calls = 0;
     const f = await fixture({

@@ -733,6 +733,7 @@ export class SubscriptionBroker {
                 body: serialized,
               },
             ).catch((error: unknown) => {
+              if (controller.signal.aborted) throw phaseError();
               if (!this.options.upstreamFetch && error instanceof SubscriptionTransportError) {
                 upstreamStatus = error.upstreamStatus;
                 throw safeError(error.statusCode, error.message, error.kind);
