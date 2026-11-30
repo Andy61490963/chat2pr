@@ -581,6 +581,106 @@ it.each(["文件", "文字"])(
   },
 );
 
+it.each([
+  { situation: "有說明", caption: "附件清單" },
+  { situation: "沒有說明", caption: "" },
+])(
+  "Discord $situation 時移除甲附件，判讀完成後只能挑選重新整理的三項乙需求",
+  async ({ caption }) => {
+    const second = {
+      ...attachment,
+      name: "乙規格.txt",
+      url: attachment.url.replace("/301/", "/305/"),
+    };
+    const remaining = ["調整乙標題", "調整乙欄位", "調整乙頁尾"];
+    await discordDocument(caption, [attachment, second]);
+    const classify: Classifier["classify"] = async ({ messages }) => {
+      const first = messages.find((m) => m.document_name === file);
+      const other = messages.find((m) => m.document_name === second.name);
+      const note = messages.find(
+        (m) => m.type === "text" && m.text && m.text === caption,
+      );
+      const decisions: TriageDecision[] = [];
+      if (first) decisions.push(request("調整甲標題", first.id));
+      if (other) {
+        // 重判時一起引用仍在的說明，涵蓋同一需求在前後兩批採用不同來源的情況。
+        const sources = !first && note ? [other.id, note.id] : [other.id];
+        decisions.push(...remaining.map((title) => request(title, ...sources)));
+      }
+      if (note && (first || !other))
+        decisions.push({ ...request("附件說明", note.id), kind: "ignore" });
+      return decisions;
+    };
+    await processGroup(discordGroup, classify);
+    const [old] = (await state()).pickLists;
+    expect(old.items.map((i) => i.title).sort()).toEqual(
+      ["調整甲標題", ...remaining].sort(),
+    );
+    await ingestDiscord(db, {
+      type: "update",
+      channel,
+      id: "302",
+      botId: "304",
+      text: caption,
+      documents: [second],
+      editedAt: new Date().toISOString(),
+    });
+
+    const pending = async () =>
+      (
+        await db.one<{ count: number }>(
+          "SELECT count(*)::int FROM messages WHERE group_id=$1 AND NOT processed",
+          [discordGroup],
+        )
+      ).count;
+    const errors: string[] = [];
+    for (let round = 0; round < 3 && (await pending()); round++) {
+      try {
+        await processGroup(discordGroup, classify);
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        errors.push(error.message);
+      }
+    }
+    const { triage_failures } = await db.one<{ triage_failures: number }>(
+      "SELECT triage_failures FROM groups WHERE id=$1",
+      [discordGroup],
+    );
+    const empty = await db.query(
+      "SELECT id FROM messages WHERE group_id=$1 AND type='text' AND text=''",
+      [discordGroup],
+    );
+    expect({
+      triage_failures,
+      未處理: await pending(),
+      空白文字列: empty.length,
+      錯誤: errors,
+    }).toEqual({ triage_failures: 0, 未處理: 0, 空白文字列: 0, 錯誤: [] });
+
+    const { pickLists, tasks } = await state();
+    expect(tasks).toHaveLength(0);
+    expect(
+      pickLists.map((list) => list.items.map((i) => i.title).sort()),
+    ).toEqual([[...remaining].sort()]);
+    expect(pickLists[0].id).not.toBe(old.id);
+    expect((await resolve(old)).statusCode).toBe(409);
+    expect(
+      (
+        await resolve(
+          pickLists[0],
+          pickLists[0].items.map((i) => i.id),
+        )
+      ).json(),
+    ).toEqual({ created: 3 });
+    const selected = (await state()).tasks;
+    expect(selected.map((t) => t.title).sort()).toEqual([...remaining].sort());
+    for (const task of selected)
+      expect(await taskDocuments(db, task)).toEqual([
+        { name: second.name, text: content },
+      ]);
+  },
+);
+
 it.each([2, 3])(
   "Discord 同一訊息的兩份文件各種引用各 %i 項只形成一張清單",
   async (n) => {
