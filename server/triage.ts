@@ -33,6 +33,7 @@ import { recordContextEvidence } from "./task-context.js";
 import {
   pendingPickItems,
   matchingPickLists,
+  pickItemKey,
   pickGroups,
   savePickList,
   updatePickItem,
@@ -1366,8 +1367,8 @@ export class Triage {
       // 只回指令模式的本批訊息（自動模式不打擾一般聊天）；判讀通常超過 reply token 時效，所以用推播，
       // 依第一則指令來源去重，同一則訊息最多回一次。
       // 「無事項」只回沒有被其他決定處理到的來源：同一則訊息若另有需求或補問，就不說沒看到事項。
-      const handled = new Set([
-        ...pickByDecision.values(),
+      const handled = new Set<string>([
+        ...[...pickByDecision.values()].flatMap(({root, textRoot}) => textRoot ? [root, textRoot] : [root]),
         ...decisions
           .filter(
             (d) =>
@@ -1406,9 +1407,7 @@ export class Triage {
       for (const d of decisions) {
         const pick = pickByDecision.get(d);
         const pickRoot = pick?.root;
-        const sourceIds = pick?.textRoot
-          ? [...new Set([pick.textRoot, ...d.sourceIds])]
-          : d.sourceIds;
+        const sourceIds = pick?.sourceIds ?? d.sourceIds;
         const documents = sourceIds.flatMap(id => documentEvidence.get(id) ?? []);
         const unsupported = messages.filter(
           (m) =>
@@ -1677,12 +1676,12 @@ export class Triage {
         // 查詢唯讀執行且回答會遮蔽機密：只看使用者原文是否索取機密實際值
         // （AI 改寫的驗收常寫「列出…」，不能拿來判斷）；AI 列的風險只當提醒。
         // 一般需求連同來源原文一起過確定性風險關卡，模型改寫成安全字眼也擋得住。
-        // 待挑選清單的單項只看該項自己的內容：同一份會議紀錄裡別項的敏感字不連坐。
+        // 只有純文字區域本身已達三項門檻時，沿用會議清單的逐項風險判斷。
         const riskText = [
           d.title,
           d.summary,
           ...d.acceptance,
-          ...(pickRoot ? [] : [sourceText]),
+          ...(pick?.omitSourceRisk ? [] : [sourceText]),
         ].join("\n");
         const risk = isQuery
           ? queryRisk(sourceText, d.risks)
@@ -1768,13 +1767,8 @@ export class Triage {
           };
           if (pickRoot) {
             const items = lists.get(pickRoot) ?? [];
-            if (
-              !items.some(
-                (prior) =>
-                  prior.title === item.title && prior.summary === item.summary,
-              )
-            )
-              items.push(item);
+            const key = pickItemKey(item);
+            if (!items.some(prior => pickItemKey(prior) === key)) items.push(item);
             lists.set(pickRoot, items);
           } else await updatePickItem(c, group.id, item);
           continue;

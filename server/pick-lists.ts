@@ -45,7 +45,7 @@ type StoredList = {
 
 type OpenPickList = Pick<StoredList, "items"> & {
   root_id: string;
-  root_unavailable: boolean;
+  root_type: Message["type"] | null;
 };
 
 export async function matchingPickLists(
@@ -56,7 +56,7 @@ export async function matchingPickLists(
 ) {
   return (
     await c.query<OpenPickList>(
-      `SELECT l.root_id,l.items,(m.id IS NULL OR m.revoked OR m.received_at<=message_retention_cutoff()) AS root_unavailable
+      `SELECT l.root_id,l.items,m.type AS root_type
      FROM pick_lists l LEFT JOIN messages m ON m.id=l.root_id AND m.group_id=l.group_id
      WHERE l.group_id=$1 AND l.closed_at IS NULL AND
        (l.items->0->>'discord_thread_id') IS NOT DISTINCT FROM $2::text
@@ -126,13 +126,31 @@ function textListRoot(d: TriageDecision, roots: Map<string, Message>) {
   return root;
 }
 
+export function pickItemKey(
+  item: Pick<PickItem, "title" | "summary" | "source_ids">,
+) {
+  return JSON.stringify([
+    item.title,
+    item.summary,
+    [...new Set(item.source_ids)].sort(),
+  ]);
+}
+
 export function pickGroups(
   mode: Group["trigger_mode"],
   messages: Message[],
   decisions: TriageDecision[],
   openLists: OpenPickList[] = [],
 ) {
-  const joined = new Map<TriageDecision, { root: string; textRoot?: string }>();
+  const joined = new Map<
+    TriageDecision,
+    {
+      root: string;
+      textRoot?: string;
+      sourceIds: string[];
+      omitSourceRisk: boolean;
+    }
+  >();
   if (mode !== "auto") return joined;
   const fresh = new Set(
     messages.filter((m) => !m.contextOnly).map((m) => m.id),
@@ -167,35 +185,50 @@ export function pickGroups(
     buckets.set(root, items);
   }
 
+  const available = openLists.map((list) => ({
+    ...list,
+    sourceIds: new Set(list.items.flatMap((item) => item.source_ids)),
+    keys: new Set(list.items.map(pickItemKey)),
+  }));
   for (const [root, items] of buckets) {
     const document = components.has(root);
-    const matches = (id: string) =>
-      document ? components.get(id) === root : id === root;
-    const cited = new Set([...items.keys()].flatMap((d) => d.sourceIds));
-    const open = openLists.filter(
-      (list) =>
-        matches(list.root_id) ||
-        list.items.some((item) =>
-          item.source_ids.some(
-            (id) =>
-              (document && matches(id)) ||
-              (list.root_unavailable && cited.has(id)),
-          ),
-        ),
-    );
-    if (!open.length && new Set(items.values()).size < 3) continue;
-    // 已有項目留在原清單，新項加入最早開啟的清單；同時建立時以清單 ID 決定。
-    const owners = new Map<string, string>();
-    for (const list of open)
-      for (const item of list.items) {
-        const key = JSON.stringify([item.title, item.summary]);
-        if (!owners.has(key)) owners.set(key, list.root_id);
-      }
-    for (const [d, key] of items)
+    const reachesThreshold = new Set(items.values()).size >= 3;
+    const componentLists = document
+      ? available.filter(
+          (list) =>
+            components.get(list.root_id) === root ||
+            [...list.sourceIds].some((id) => components.get(id) === root),
+        )
+      : [];
+    for (const d of items.keys()) {
+      const sourceIds = document
+        ? d.sourceIds
+        : [...new Set([root, ...d.sourceIds])];
+      const open = document
+        ? componentLists
+        : available.filter(
+            (list) =>
+              list.root_id === root ||
+              (list.root_type === "document" &&
+                sourceIds.some((id) => list.sourceIds.has(id))),
+          );
+      if (!open.length && !reachesThreshold) continue;
+      const key =
+        open.length > 1 &&
+        pickItemKey({
+          title: redact(d.title.trim()) || "待確認需求",
+          summary: redact(d.summary).trim(),
+          source_ids: sourceIds,
+        });
+      // 相同來源的重送留在原單；其他項目選最早開啟且符合條件的清單。
+      const owner = key ? open.find((list) => list.keys.has(key)) : undefined;
       joined.set(d, {
-        root: owners.get(key) ?? open[0]?.root_id ?? root,
+        root: owner?.root_id ?? open[0]?.root_id ?? root,
         textRoot: document ? undefined : root,
+        sourceIds,
+        omitSourceRisk: !document && reachesThreshold,
       });
+    }
   }
   return joined;
 }
@@ -203,8 +236,12 @@ export function pickGroups(
 const pending = "closed_at IS NULL";
 export const pickListNotice = "n.kind='approval' AND n.task_id IS NULL AND n.dedupe_key LIKE 'pick-list:%'";
 export const livePickListNotice = `EXISTS (
-  SELECT 1 FROM pick_lists l WHERE l.closed_at IS NULL AND ((l.version=1 AND n.dedupe_key='pick-list:'||l.id)
-    OR n.dedupe_key='pick-list:'||l.id||':'||l.version)
+  SELECT 1 FROM pick_lists l WHERE l.closed_at IS NULL AND l.id::text=split_part(n.dedupe_key,':',2)
+    AND n.id=(
+      SELECT notice.id FROM notifications notice WHERE notice.kind='approval' AND notice.task_id IS NULL
+        AND (notice.dedupe_key='pick-list:'||l.id OR notice.dedupe_key ~ ('^pick-list:'||l.id||':[0-9]+$'))
+      ORDER BY coalesce(nullif(split_part(notice.dedupe_key,':',3),''),'1')::numeric DESC LIMIT 1
+    )
 )`;
 
 export async function pickLists(db: Database): Promise<PickList[]> {
@@ -269,12 +306,8 @@ export async function savePickList(
     )
   ).rows[0];
   if (prior) {
-    const newItems = items.filter(
-      (item) =>
-        !prior.items.some(
-          (old) => old.title === item.title && old.summary === item.summary,
-        ),
-    );
+    const existing = new Set(prior.items.map(pickItemKey));
+    const newItems = items.filter(item => !existing.has(pickItemKey(item)));
     if (newItems.length) {
       const { rows: [updated] } = await c.query<{ version: number }>(
         "UPDATE pick_lists SET items=items || $2::jsonb,version=version+1 WHERE id=$1 RETURNING version",
@@ -282,7 +315,7 @@ export async function savePickList(
       );
       await c.query(
         "INSERT INTO notifications(kind,dedupe_key,text) VALUES('approval',$1,$2)",
-        [`pick-list:${prior.id}:${updated.version}`, `待挑選清單新增 ${newItems.length} 項，請到看板收件匣挑選要建立的任務。`],
+        [`pick-list:${prior.id}:${updated.version}`, `待挑選清單新增 ${newItems.length} 項，目前共 ${prior.items.length + newItems.length} 項，請到看板收件匣挑選要建立的任務。`],
       );
     }
     return;
@@ -420,7 +453,7 @@ async function createPickedTask(
     item.source_ids.some((id) => !sources.some((m) => m.id === id)) ||
     images.length !== item.images.length
   )
-    missing.push("有來源訊息已無法查看，請補充或重新確認需求");
+    missing.push("有來源已無法查看或內容已變更，請查看任務的來源狀態。");
   const {
     rows: [task],
   } = await c.query<Task>(

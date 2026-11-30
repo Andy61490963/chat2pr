@@ -1,5 +1,5 @@
 import type { Database, DbClient } from "./db.js";
-import { nextDocumentStep } from "./task-context.js";
+import { nextDocumentStep, nextMessageStep } from "./task-context.js";
 import { revokePickSource } from "./pick-lists.js";
 
 /** 聊天室及任務來源共用同一份文件預覽；呼叫端先檢查來源可見性。 */
@@ -41,9 +41,9 @@ export async function invalidateMessageSources(
          last_error=CASE WHEN $3::text IS NOT NULL THEN $3 ELSE last_error END,updated_at=now() WHERE id=$1`,
         [
           task.id,
-          task.document
-            ? (change === "撤回" ? `來源訊息已撤回${nextDocumentStep}` : "來源文件已編輯，請查看目前的來源原文與處理方式")
-            : `來源訊息已${change}，請重新確認需求`,
+          change === "撤回"
+            ? "來源訊息已撤回" + (task.document ? nextDocumentStep : nextMessageStep)
+            : task.document ? "來源文件已編輯，請查看目前的來源原文與處理方式" : "來源訊息已編輯，請重新確認需求",
           running ? `來源已${change}，執行中止並待重新審核` : null,
         ],
       );

@@ -1561,201 +1561,448 @@ it("Discord 重新編號並重排附件、項目與引用後，各項保留同�
 });
 
 async function activeNotices() {
-  const alerts = (await state()).alerts.filter(a => !a.task_id && a.kind === "approval" && a.disposition === "action");
+  const alerts = (await state()).alerts.filter(
+    (a) => !a.task_id && a.kind === "approval" && a.disposition === "action",
+  );
   const digest = await prepareDigest(db, "action");
-  return { bell: alerts.map(a => a.text), dm: digest?.text ?? "" };
+  return { bell: alerts.map((a) => a.text), dm: digest?.text ?? "" };
 }
 
-it.each(["補充", "撤回", "追加再補充"])("清單%s後鈴鐺與私訊仍取最新通知", async (event) => {
-  await lineMessage({ id: "101", type: "text", text: "範例清單" });
-  if (event === "撤回") await lineMessage({ id: "102", type: "text", text: "補充說明" });
-  const first = titles.slice(0, 3).map(t => request(t, "101"));
-  await processGroup("group-a", async () => [
-    ...first,
-    ...(event === "撤回" ? [request(titles[3], "101", "102")] : []),
-    { ...request("稍後補充", "101"), kind: "defer" },
-  ]);
-  if (event === "撤回") {
-    await lineEvent({ type: "unsend", webhookEventId: "withdraw", unsend: {messageId: "102"} });
-  } else {
-    if (event === "追加再補充")
-      await processGroup("group-a", async () => [...titles.slice(3, 5).map(t => request(t, "101")), { ...request("稍後補充", "101"), kind: "defer" }]);
+it.each(["補充", "撤回", "追加再補充"])(
+  "清單%s後鈴鐺與私訊仍取最新通知",
+  async (event) => {
+    await lineMessage({ id: "101", type: "text", text: "範例清單" });
+    if (event === "撤回")
+      await lineMessage({ id: "102", type: "text", text: "補充說明" });
+    const first = titles.slice(0, 3).map((t) => request(t, "101"));
+    await processGroup("group-a", async () => [
+      ...first,
+      ...(event === "撤回" ? [request(titles[3], "101", "102")] : []),
+      { ...request("稍後補充", "101"), kind: "defer" },
+    ]);
+    if (event === "撤回") {
+      await lineEvent({
+        type: "unsend",
+        webhookEventId: "withdraw",
+        unsend: { messageId: "102" },
+      });
+    } else {
+      if (event === "追加再補充")
+        await processGroup("group-a", async () => [
+          ...titles.slice(3, 5).map((t) => request(t, "101")),
+          { ...request("稍後補充", "101"), kind: "defer" },
+        ]);
+      const [list] = (await state()).pickLists;
+      await processGroup("group-a", async () => [
+        { ...request("補充色彩", "101"), relatedListItemId: list.items[0].id },
+      ]);
+    }
     const [list] = (await state()).pickLists;
-    await processGroup("group-a", async () => [{ ...request("補充色彩", "101"), relatedListItemId: list.items[0].id }]);
-  }
-  const [list] = (await state()).pickLists;
-  expect(list.items).toHaveLength(event === "追加再補充" ? 5 : 3);
-  const { bell, dm } = await activeNotices();
-  const label = event === "追加再補充" ? "新增 2 項，目前共 5 項" : event === "撤回" ? "整理出 4 項" : "整理出 3 項";
-  expect.soft(bell).toEqual([expect.stringContaining(label)]);
-  expect(dm).toContain(label);
-});
+    expect(list.items).toHaveLength(event === "追加再補充" ? 5 : 3);
+    const { bell, dm } = await activeNotices();
+    const label =
+      event === "追加再補充"
+        ? "新增 2 項，目前共 5 項"
+        : event === "撤回"
+          ? "整理出 4 項"
+          : "整理出 3 項";
+    expect.soft(bell).toEqual([expect.stringContaining(label)]);
+    expect(dm).toContain(label);
+  },
+);
 
 it("兩張清單各自保留最新通知，已送建立通知後追加到第十一版仍可私訊", async () => {
-  for (const id of ["a", "b"]) await lineMessage({id, type:"text", text:"範例清單"});
-  const hold = (id: string) => ({ ...request("稍後補充", id), kind: "defer" as const });
-  await processGroup("group-a", async () => ["a","b"].flatMap(id => [...titles.slice(0,3).map(t => request(t,id)), ...(id === "a" ? [hold(id)] : [])]));
+  for (const id of ["a", "b"])
+    await lineMessage({ id, type: "text", text: "範例清單" });
+  const hold = (id: string) => ({
+    ...request("稍後補充", id),
+    kind: "defer" as const,
+  });
+  await processGroup("group-a", async () =>
+    ["a", "b"].flatMap((id) => [
+      ...titles.slice(0, 3).map((t) => request(t, id)),
+      ...(id === "a" ? [hold(id)] : []),
+    ]),
+  );
   const digest = await prepareDigest(db, "action");
   expect(digest?.itemIds).toHaveLength(2);
-  await db.query("UPDATE notifications SET sent_at=now()-interval '2 days' WHERE id=ANY($1)", [digest!.itemIds]);
-  for (let i=3;i<=12;i++) await processGroup("group-a", async () => [request(titles[i], "a"),hold("a")]);
-  await db.query("UPDATE notifications SET created_at=now() WHERE group_id IS NULL");
-  const {bell,dm} = await activeNotices();
+  await db.query(
+    "UPDATE notifications SET sent_at=now()-interval '2 days' WHERE id=ANY($1)",
+    [digest!.itemIds],
+  );
+  for (let i = 3; i <= 12; i++)
+    await processGroup("group-a", async () => [
+      request(titles[i], "a"),
+      hold("a"),
+    ]);
+  await db.query(
+    "UPDATE notifications SET created_at=now() WHERE group_id IS NULL",
+  );
+  const { bell, dm } = await activeNotices();
   expect(bell).toHaveLength(2);
-  expect(bell).toEqual(expect.arrayContaining([expect.stringContaining("新增 1 項，目前共 13 項"), expect.stringContaining("整理出 3 項")]));
+  expect(bell).toEqual(
+    expect.arrayContaining([
+      expect.stringContaining("新增 1 項，目前共 13 項"),
+      expect.stringContaining("整理出 3 項"),
+    ]),
+  );
   expect(dm).toContain("目前共 13 項");
-  for (const list of (await state()).pickLists) expect((await resolve(list, [])).statusCode).toBe(200);
-  expect(await activeNotices()).toEqual({bell:[], dm:""});
+  for (const list of (await state()).pickLists)
+    expect((await resolve(list, [])).statusCode).toBe(200);
+  expect(await activeNotices()).toEqual({ bell: [], dm: "" });
 });
 
 const sensitive = "另需刪除正式資料並變更登入權限";
 const sensitiveReason = "涉及敏感功能，必須人工審核";
 
 it("同份文件直接建任務與清單挑選保留相同風險並排除快速核准", async () => {
-  vi.mocked(fetch).mockImplementation(async () => new Response("測試專案："+sensitive));
-  for (const [id,count] of [["first",2],["second",3]] as const) {
-    await lineMessage({ id, type:"file", fileName:file, fileSize:attachment.size });
-    await processGroup("group-a", async () => titles.slice(0,count).map(t => ({ ...request(t,id), routing: {status:"clear",basis:"explicit",reason:"規格指名專案",evidence:[{kind:"message",sourceId:id,quote:"測試專案"}]} })));
+  vi.mocked(fetch).mockImplementation(
+    async () => new Response("測試專案：" + sensitive),
+  );
+  for (const [id, count] of [
+    ["first", 2],
+    ["second", 3],
+  ] as const) {
+    await lineMessage({
+      id,
+      type: "file",
+      fileName: file,
+      fileSize: attachment.size,
+    });
+    await processGroup("group-a", async () =>
+      titles
+        .slice(0, count)
+        .map((t) => ({
+          ...request(t, id),
+          routing: {
+            status: "clear",
+            basis: "explicit",
+            reason: "規格指名專案",
+            evidence: [{ kind: "message", sourceId: id, quote: "測試專案" }],
+          },
+        })),
+    );
   }
-  const {tasks,pickLists:[list]} = await state();
+  const {
+    tasks,
+    pickLists: [list],
+  } = await state();
   expect(tasks).toHaveLength(2);
   expect(tasks[0].risk_reasons).toEqual([sensitiveReason]);
-  expect.soft(list.items.map(i => i.riskReasons)).toEqual(Array(3).fill(tasks[0].risk_reasons));
-  expect((await resolve(list, list.items.map(i => i.id))).json()).toEqual({created:3});
-  const dashboard = (await app.inject({url:"/api/state",headers})).json<State>();
-  for (const t of dashboard.tasks.filter(t => t.source_ids.includes("second"))) {
+  expect
+    .soft(list.items.map((i) => i.riskReasons))
+    .toEqual(Array(3).fill(tasks[0].risk_reasons));
+  expect(
+    (
+      await resolve(
+        list,
+        list.items.map((i) => i.id),
+      )
+    ).json(),
+  ).toEqual({ created: 3 });
+  const dashboard = (
+    await app.inject({ url: "/api/state", headers })
+  ).json<State>();
+  for (const t of dashboard.tasks.filter((t) =>
+    t.source_ids.includes("second"),
+  )) {
     expect.soft(t.risk_reasons).toEqual(tasks[0].risk_reasons);
-    expect(quickApproval({...t,risk_reasons:[]},dashboard,true)).toBeTruthy();
-    expect(quickApproval(t,dashboard,true)).toBeNull();
+    expect(
+      quickApproval({ ...t, risk_reasons: [] }, dashboard, true),
+    ).toBeTruthy();
+    expect(quickApproval(t, dashboard, true)).toBeNull();
   }
 });
 
 it("文件區域的純文字項目依自己的原文檢查風險", async () => {
   await lineDocument();
-  await lineMessage({id:"text",type:"text",text:sensitive});
-  await processGroup("group-a",async () => [request(titles[0],"text"),request(titles[1],"text","spec"),request(titles[2],"spec")]);
-  expect((await state()).pickLists[0].items.map(i=>i.riskReasons)).toEqual([[sensitiveReason],[sensitiveReason],[]]);
+  await lineMessage({ id: "text", type: "text", text: sensitive });
+  await processGroup("group-a", async () => [
+    request(titles[0], "text"),
+    request(titles[1], "text", "spec"),
+    request(titles[2], "spec"),
+  ]);
+  expect((await state()).pickLists[0].items.map((i) => i.riskReasons)).toEqual([
+    [sensitiveReason],
+    [sensitiveReason],
+    [],
+  ]);
 });
 
-it("純文字三項沿用逐項風險，追加一項及指定項目補充仍檢查原文",async () => {
-  await lineMessage({id:"text",type:"text",text:sensitive});
-  await processGroup("group-a",async()=>[...titles.slice(0,3).map(t=>request(t,"text")),{...request("稍後補充","text"),kind:"defer"}]);
-  const [list]=(await state()).pickLists;
-  expect(list.items.map(i=>i.riskReasons)).toEqual([[],[],[]]);
-  await processGroup("group-a",async()=>[request(titles[3],"text")]);
+it("純文字三項沿用逐項風險，追加一項及指定項目補充仍檢查原文", async () => {
+  await lineMessage({ id: "text", type: "text", text: sensitive });
+  await processGroup("group-a", async () => [
+    ...titles.slice(0, 3).map((t) => request(t, "text")),
+    { ...request("稍後補充", "text"), kind: "defer" },
+  ]);
+  const [list] = (await state()).pickLists;
+  expect(list.items.map((i) => i.riskReasons)).toEqual([[], [], []]);
+  await processGroup("group-a", async () => [request(titles[3], "text")]);
   vi.mocked(fetch).mockImplementation(async () => new Response(sensitive));
   await lineDocument();
-  await processGroup("group-a",async()=>[{...request("補充規格","spec"),relatedListItemId:list.items[0].id}]);
-  expect((await state()).pickLists[0].items.map(i=>i.riskReasons)).toEqual([[sensitiveReason],[],[],[sensitiveReason]]);
+  await processGroup("group-a", async () => [
+    { ...request("補充規格", "spec"), relatedListItemId: list.items[0].id },
+  ]);
+  expect((await state()).pickLists[0].items.map((i) => i.riskReasons)).toEqual([
+    [sensitiveReason],
+    [],
+    [],
+    [sensitiveReason],
+  ]);
 });
 
 it("同標題與摘要各自採用兩份 Discord 附件時，驗收、重送與撤回都依各自來源", async () => {
-  const second = {...attachment,name:"乙規格.txt",url:attachment.url.replace("/301/", "/305/")};
-  await discordDocument("附件清單", [attachment,second]);
-  const parent=discordId("302");
-  const [a,b]=["301","305"].map(id=>parent+":document:"+id);
-  const rows = [a,b].map((id,i)=>({...request("更新標題",id),acceptance:[i ? "核對乙標題" : "核對甲標題"]}));
-  const batch = [...rows,request("更新欄位",a,b),request("更新說明",b)];
-  const hold = {...request("稍後補充",parent,a,b),kind:"defer" as const};
-  await processGroup(discordGroup,async()=>[...batch,hold]);
-  const [list]=(await state()).pickLists;
+  const second = {
+    ...attachment,
+    name: "乙規格.txt",
+    url: attachment.url.replace("/301/", "/305/"),
+  };
+  await discordDocument("附件清單", [attachment, second]);
+  const parent = discordId("302");
+  const [a, b] = ["301", "305"].map((id) => parent + ":document:" + id);
+  const rows = [a, b].map((id, i) => ({
+    ...request("更新標題", id),
+    acceptance: [i ? "核對乙標題" : "核對甲標題"],
+  }));
+  const batch = [...rows, request("更新欄位", a, b), request("更新說明", b)];
+  const hold = { ...request("稍後補充", parent, a, b), kind: "defer" as const };
+  await processGroup(discordGroup, async () => [...batch, hold]);
+  const [list] = (await state()).pickLists;
   expect(list.items).toHaveLength(4);
-  await processGroup(discordGroup,async()=>[...batch.map(d=>({...d,sourceIds:[...d.sourceIds].reverse()})),hold]);
-  expect((await state()).pickLists).toEqual([list]);
-  const stored=await db.one<{items: Task[]}>("SELECT items FROM pick_lists WHERE id=$1",[list.id]);
-  expect(stored!.items.slice(0,2).map(i=>[i.source_ids,i.acceptance])).toEqual([[[a],["核對甲標題"]],[[b],["核對乙標題"]]]);
-  await db.transaction(c=>revokePickSource(c,discordGroup,a));
-  const [after]=(await state()).pickLists;
-  expect(after.items.map(i=>i.title)).toEqual(["更新標題","更新說明"]);
-  expect((await resolve(after)).json()).toEqual({created:1});
-  const [task]=(await state()).tasks;
-  expect(task.acceptance).toEqual(["核對乙標題"]);
-  expect(await taskDocuments(db,task)).toEqual([{name:"乙規格.txt",text:content}]);
-});
-
-it("到期文件的處理提示與各狀態的取消或拒絕權限一致",async()=>{
-  const list=await documentList();
-  expect((await resolve(list)).statusCode).toBe(200);
-  const [task]=(await state()).tasks;
-  await db.query("UPDATE messages SET received_at=message_retention_cutoff() WHERE id='spec'");
-  for (const status of ["merged","ready","closed","answered","rejected","cancelled","awaiting_approval","queued","running","reviewing","budget_wait","failed"]) {
-    await db.query("UPDATE tasks SET status=$2 WHERE id=$1",[task.id,status]);
-    const detail=(await app.inject({url:"/api/tasks/"+task.id,headers})).json();
-    const canEnd=["awaiting_approval","queued","running","reviewing","budget_wait","failed"].includes(status);
-    expect.soft(detail.sources[0].reviewHint,status).toBe(canEnd ? "來源訊息已到期，請結束這題，從新版文件重新提出。" : "來源訊息已到期。");
-  }
-});
-
-it.each(["文字","圖片"])("%s來源撤回或到期後，缺漏與修改錯誤只提示可行的處理方式",async(kind)=>{
-  await lineMessage({id:"source",type:kind==="文字"?"text":"image",text:kind==="文字"?"範例說明":undefined});
-  await processGroup("group-a",async()=>[request(titles[0],"source")]);
-  const [task]=(await state()).tasks;
-  await db.query("UPDATE messages SET received_at=message_retention_cutoff() WHERE id='source'");
-  async function check(reason:string) {
-    const detail=(await app.inject({url:"/api/tasks/"+task.id,headers})).json();
-    const hint=reason+"，請結束這題，從仍可查看的訊息重新提出。";
-    expect.soft(detail.sources[0].reviewHint).toBe(hint);
-    const amend=await app.inject({method:"POST",url:"/api/tasks/"+task.id+"/actions",headers,payload:{action:"amend",version:detail.task.version,summary:"更新範例的需求說明",acceptance:["核對說明"]}});
-    expect(amend.statusCode).toBe(409);
-    expect.soft(amend.json().error).toBe(hint);
-    return {detail,hint};
-  }
-  await check("來源訊息已到期");
-  await db.query("UPDATE messages SET received_at=now() WHERE id='source'");
-  await lineEvent({type:"unsend",webhookEventId:"withdraw",unsend:{messageId:"source"}});
-  const {detail,hint}=await check("來源訊息已撤回");
-  expect(detail.task.missing).toContain(hint);
-  await db.query("UPDATE tasks SET status='cancelled' WHERE id=$1",[task.id]);
-  const ended=(await app.inject({url:"/api/tasks/"+task.id,headers})).json();
-  expect(ended.sources[0].reviewHint).toBe("來源訊息已撤回。");
-  expect(ended.task.missing.join("")).not.toContain("請結束這題");
-});
-
-it.each(["建立清單","加入不同文件根的清單"])("%s時回覆鏈的指令根只收到清單回覆",async(mode)=>{
-  await db.query("UPDATE groups SET reply_mode='results' WHERE id='group-a'");
-  if(mode==="加入不同文件根的清單"){
-    await lineDocument();
-    await lineMessage({id:"mid",type:"text",text:"範例項目"});
-    await processGroup("group-a",async()=>[request(titles[0],"spec","mid"),request(titles[1],"spec"),request(titles[2],"spec"),{...request("稍後補充","mid"),kind:"defer"}]);
-    await db.query("UPDATE messages SET received_at=message_retention_cutoff() WHERE id='spec'");
-  }
-  await lineMessage({id:"root",type:"text",text:"/任務 整理範例清單"});
-  if(mode==="建立清單") await lineMessage({id:"mid",type:"text",text:"範例項目",quotedMessageId:"root"});
-  else await db.query("UPDATE messages SET quoted_id='root' WHERE id='mid'");
-  await lineMessage({id:"leaf",type:"text",text:"補充說明",quotedMessageId:"mid"});
-  await processGroup("group-a",async()=>[
-    ...titles.slice(4,7).map(t=>request(t,"leaf")),
-    ...["root","mid"].map(id=>({...request("略過",id),kind:"ignore" as const})),
+  await processGroup(discordGroup, async () => [
+    ...batch.map((d) => ({ ...d, sourceIds: [...d.sourceIds].reverse() })),
+    hold,
   ]);
-  const {tasks,pickLists}=await state();
-  expect(tasks).toHaveLength(0);
-  expect(pickLists.map(l=>l.items.length)).toEqual([mode==="建立清單"?3:6]);
-  expect(await db.query("SELECT text FROM notifications WHERE group_id='group-a' ORDER BY created_at")).toEqual([{text:"收到 3 項待辦，管理者挑選後才會開始處理。"}]);
+  expect((await state()).pickLists).toEqual([list]);
+  const stored = await db.one<{ items: Task[] }>(
+    "SELECT items FROM pick_lists WHERE id=$1",
+    [list.id],
+  );
+  expect(
+    stored!.items.slice(0, 2).map((i) => [i.source_ids, i.acceptance]),
+  ).toEqual([
+    [[a], ["核對甲標題"]],
+    [[b], ["核對乙標題"]],
+  ]);
+  await db.transaction((c) => revokePickSource(c, discordGroup, a));
+  const [after] = (await state()).pickLists;
+  expect(after.items.map((i) => i.title)).toEqual(["更新標題", "更新說明"]);
+  expect((await resolve(after)).json()).toEqual({ created: 1 });
+  const [task] = (await state()).tasks;
+  expect(task.acceptance).toEqual(["核對乙標題"]);
+  expect(await taskDocuments(db, task)).toEqual([
+    { name: "乙規格.txt", text: content },
+  ]);
 });
 
-it.each(["文字","文件"])("%s根依來源類型追加，可讀與到期適用相同規則",async(kind)=>{
-  if(kind==="文件") await lineDocument();
-  else await lineMessage({id:"spec",type:"text",text:"範例清單"});
-  await lineMessage({id:"shared",type:"text",text:"共同文字說明"});
-  await processGroup("group-a",async()=>[request(titles[0],"spec","shared"),request(titles[1],"spec"),request(titles[2],"spec")]);
-  const [list]=(await state()).pickLists;
-  for (const [i,status] of ["可讀","到期"].entries()){
-    if(status==="到期") await db.query("UPDATE messages SET received_at=message_retention_cutoff() WHERE id='spec'");
-    const id="extra"+i;
-    await lineMessage({id,type:"text",text:"另外調整頁尾",quotedMessageId:"shared"});
-    await processGroup("group-a",async()=>[request("另外調整頁尾"+i,id)]);
-    const snapshot=await state();
-    expect.soft(snapshot.pickLists[0].items.length,status).toBe(3+(kind==="文件"?i+1:0));
-    expect.soft(snapshot.tasks.length,status).toBe(kind==="文件"?0:i+1);
+it("到期文件的處理提示與各狀態的取消或拒絕權限一致", async () => {
+  const list = await documentList();
+  expect((await resolve(list)).statusCode).toBe(200);
+  const [task] = (await state()).tasks;
+  await db.query(
+    "UPDATE messages SET received_at=message_retention_cutoff() WHERE id='spec'",
+  );
+  for (const status of [
+    "merged",
+    "ready",
+    "closed",
+    "answered",
+    "rejected",
+    "cancelled",
+    "awaiting_approval",
+    "queued",
+    "running",
+    "reviewing",
+    "budget_wait",
+    "failed",
+  ]) {
+    await db.query("UPDATE tasks SET status=$2 WHERE id=$1", [task.id, status]);
+    const detail = (
+      await app.inject({ url: "/api/tasks/" + task.id, headers })
+    ).json();
+    const canEnd = [
+      "awaiting_approval",
+      "queued",
+      "running",
+      "reviewing",
+      "budget_wait",
+      "failed",
+    ].includes(status);
+    expect
+      .soft(detail.sources[0].reviewHint, status)
+      .toBe(
+        canEnd
+          ? "來源訊息已到期，請結束這題，從新版文件重新提出。"
+          : "來源訊息已到期。",
+      );
   }
-  await lineMessage({id:"outside",type:"text",text:"獨立需求"});
-  await processGroup("group-a",async()=>[request("獨立需求","outside")]);
-  expect((await state()).tasks.map(t=>t.title)).toContain("獨立需求");
-  expect(await matchingPickLists(db.pool,"group-a","範例討論串",["shared"])).toEqual([]);
-  expect((await matchingPickLists(db.pool,"group-a",null,["shared"])).map(l=>l.root_id)).toEqual(["spec"]);
-  expect((await state()).pickLists[0].id).toBe(list.id);
-  await db.query("DELETE FROM messages WHERE id=\'spec\'");
-  await lineMessage({id:"orphan",type:"text",text:"無根資料的需求",quotedMessageId:"shared"});
-  await processGroup("group-a",async()=>[request("無根資料的需求","orphan")]);
-  expect((await state()).tasks.map(t=>t.title)).toContain("無根資料的需求");
 });
+
+it.each(["文字", "圖片"])(
+  "%s來源撤回或到期後，缺漏與修改錯誤只提示可行的處理方式",
+  async (kind) => {
+    await lineMessage({
+      id: "source",
+      type: kind === "文字" ? "text" : "image",
+      text: kind === "文字" ? "範例說明" : undefined,
+    });
+    await processGroup("group-a", async () => [request(titles[0], "source")]);
+    const [task] = (await state()).tasks;
+    await db.query(
+      "UPDATE messages SET received_at=message_retention_cutoff() WHERE id='source'",
+    );
+    async function check(reason: string) {
+      const detail = (
+        await app.inject({ url: "/api/tasks/" + task.id, headers })
+      ).json();
+      const hint = reason + "，請結束這題，從仍可查看的訊息重新提出。";
+      expect.soft(detail.sources[0].reviewHint).toBe(hint);
+      const amend = await app.inject({
+        method: "POST",
+        url: "/api/tasks/" + task.id + "/actions",
+        headers,
+        payload: {
+          action: "amend",
+          version: detail.task.version,
+          summary: "更新範例的需求說明",
+          acceptance: ["核對說明"],
+        },
+      });
+      expect(amend.statusCode).toBe(409);
+      expect.soft(amend.json().error).toBe(hint);
+      return { detail, hint };
+    }
+    await check("來源訊息已到期");
+    await db.query("UPDATE messages SET received_at=now() WHERE id='source'");
+    await lineEvent({
+      type: "unsend",
+      webhookEventId: "withdraw",
+      unsend: { messageId: "source" },
+    });
+    const { detail, hint } = await check("來源訊息已撤回");
+    expect(detail.task.missing).toContain(hint);
+    await db.query("UPDATE tasks SET status='cancelled' WHERE id=$1", [
+      task.id,
+    ]);
+    const ended = (
+      await app.inject({ url: "/api/tasks/" + task.id, headers })
+    ).json();
+    expect(ended.sources[0].reviewHint).toBe("來源訊息已撤回。");
+    expect(ended.task.missing.join("")).not.toContain("請結束這題");
+  },
+);
+
+it.each(["建立清單", "加入不同文件根的清單"])(
+  "%s時回覆鏈的指令根只收到清單回覆",
+  async (mode) => {
+    await db.query("UPDATE groups SET reply_mode='results' WHERE id='group-a'");
+    if (mode === "加入不同文件根的清單") {
+      await lineDocument();
+      await lineMessage({ id: "mid", type: "text", text: "範例項目" });
+      await processGroup("group-a", async () => [
+        request(titles[0], "spec", "mid"),
+        request(titles[1], "spec"),
+        request(titles[2], "spec"),
+        { ...request("稍後補充", "mid"), kind: "defer" },
+      ]);
+      await db.query(
+        "UPDATE messages SET received_at=message_retention_cutoff() WHERE id='spec'",
+      );
+    }
+    await lineMessage({ id: "root", type: "text", text: "/任務 整理範例清單" });
+    if (mode === "建立清單")
+      await lineMessage({
+        id: "mid",
+        type: "text",
+        text: "範例項目",
+        quotedMessageId: "root",
+      });
+    else await db.query("UPDATE messages SET quoted_id='root' WHERE id='mid'");
+    await lineMessage({
+      id: "leaf",
+      type: "text",
+      text: "補充說明",
+      quotedMessageId: "mid",
+    });
+    await processGroup("group-a", async () => [
+      ...titles.slice(4, 7).map((t) => request(t, "leaf")),
+      ...["root", "mid"].map((id) => ({
+        ...request("略過", id),
+        kind: "ignore" as const,
+      })),
+    ]);
+    const { tasks, pickLists } = await state();
+    expect(tasks).toHaveLength(0);
+    expect(pickLists.map((l) => l.items.length)).toEqual([
+      mode === "建立清單" ? 3 : 6,
+    ]);
+    expect(
+      await db.query(
+        "SELECT text FROM notifications WHERE group_id='group-a' ORDER BY created_at",
+      ),
+    ).toEqual([{ text: "收到 3 項待辦，管理者挑選後才會開始處理。" }]);
+  },
+);
+
+it.each(["文字", "文件"])(
+  "%s根依來源類型追加，可讀與到期適用相同規則",
+  async (kind) => {
+    if (kind === "文件") await lineDocument();
+    else await lineMessage({ id: "spec", type: "text", text: "範例清單" });
+    await lineMessage({ id: "shared", type: "text", text: "共同文字說明" });
+    await processGroup("group-a", async () => [
+      request(titles[0], "spec", "shared"),
+      request(titles[1], "spec"),
+      request(titles[2], "spec"),
+    ]);
+    const [list] = (await state()).pickLists;
+    for (const [i, status] of ["可讀", "到期"].entries()) {
+      if (status === "到期")
+        await db.query(
+          "UPDATE messages SET received_at=message_retention_cutoff() WHERE id='spec'",
+        );
+      const id = "extra" + i;
+      await lineMessage({
+        id,
+        type: "text",
+        text: "另外調整頁尾",
+        quotedMessageId: "shared",
+      });
+      await processGroup("group-a", async () => [
+        request("另外調整頁尾" + i, id),
+      ]);
+      const snapshot = await state();
+      expect
+        .soft(snapshot.pickLists[0].items.length, status)
+        .toBe(3 + (kind === "文件" ? i + 1 : 0));
+      expect
+        .soft(snapshot.tasks.length, status)
+        .toBe(kind === "文件" ? 0 : i + 1);
+    }
+    await lineMessage({ id: "outside", type: "text", text: "獨立需求" });
+    await processGroup("group-a", async () => [request("獨立需求", "outside")]);
+    expect((await state()).tasks.map((t) => t.title)).toContain("獨立需求");
+    expect(
+      await matchingPickLists(db.pool, "group-a", "範例討論串", ["shared"]),
+    ).toEqual([]);
+    expect(
+      (await matchingPickLists(db.pool, "group-a", null, ["shared"])).map(
+        (l) => l.root_id,
+      ),
+    ).toEqual(["spec"]);
+    expect((await state()).pickLists[0].id).toBe(list.id);
+    await db.query("DELETE FROM messages WHERE id=\'spec\'");
+    await lineMessage({
+      id: "orphan",
+      type: "text",
+      text: "無根資料的需求",
+      quotedMessageId: "shared",
+    });
+    await processGroup("group-a", async () => [
+      request("無根資料的需求", "orphan"),
+    ]);
+    expect((await state()).tasks.map((t) => t.title)).toContain(
+      "無根資料的需求",
+    );
+  },
+);

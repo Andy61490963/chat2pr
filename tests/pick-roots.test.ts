@@ -298,6 +298,59 @@ function mainPickRoots(
   return joined;
 }
 
+// 用集合反覆擴張找出與可讀文件相關的項目，獨立於正式分組選出的成員和根。
+function outsideDocumentRegion(messages: Message[], items: TriageDecision[]) {
+  const fresh = new Set(
+    messages.filter((m) => !m.contextOnly).map((m) => m.id),
+  );
+  const changes = items.filter(
+    (d) =>
+      (d.kind === "request" || d.kind === "clarification") &&
+      d.taskType !== "query" &&
+      !d.relatedTaskId &&
+      !d.relatedListItemId &&
+      d.sourceIds.some((id) => fresh.has(id)),
+  );
+  const cited = new Set(changes.flatMap((d) => d.sourceIds));
+  const sources = messages.filter(
+    (m) => cited.has(m.id) || (!m.contextOnly && m.type !== "document"),
+  );
+  const inside = new Set(
+    sources
+      .filter(
+        (m) => m.type === "document" && m.text?.trim() && !m.document_error,
+      )
+      .map((m) => m.id),
+  );
+  if (!inside.size) return () => true;
+  const links = changes.map((d) => d.sourceIds);
+  for (const m of sources) {
+    const parent =
+      sources.find((row) => (row.discord_message_id ?? row.id) === m.quoted_id)
+        ?.id ?? m.quoted_id;
+    links.push([
+      m.id,
+      ...sources
+        .filter(
+          (row) =>
+            (row.discord_message_id ?? row.id) ===
+            (m.discord_message_id ?? m.id),
+        )
+        .map((row) => row.id),
+    ]);
+    if (parent && sources.some((row) => row.id === parent))
+      links.push([m.id, parent]);
+  }
+  let before;
+  do {
+    before = inside.size;
+    for (const link of links)
+      if (link.some((id) => inside.has(id)))
+        for (const id of link) inside.add(id);
+  } while (inside.size !== before);
+  return (d: TriageDecision) => !d.sourceIds.some((id) => inside.has(id));
+}
+
 it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單的項目", () => {
   let seed = 301136;
   function random(n: number) {
@@ -314,15 +367,31 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
     )
       expect(actual).toEqual(expected);
   }
-  const counts = {查詢:0, 關聯任務:0, 關聯清單:0, 釐清:0, 空正文文件:0, 混合清單:0, 文字:0, 圖片:0, 可讀文件:0, 失敗文件:0, 引用:0, 循環:0, 背景:0, 補附件:0, 無關文件:0};
+  const counts = {
+    查詢: 0,
+    關聯任務: 0,
+    關聯清單: 0,
+    釐清: 0,
+    空正文文件: 0,
+    混合清單: 0,
+    文字: 0,
+    圖片: 0,
+    可讀文件: 0,
+    失敗文件: 0,
+    引用: 0,
+    循環: 0,
+    背景: 0,
+    補附件: 0,
+    無關文件: 0,
+  };
   let mainLists = 0,
     newLists = 0,
     gained = 0;
   for (let i = 0; i < 20000; i++) {
-    const msgs = Array.from({ length: 7 }, (_, j) => ({
+    const msgs: Message[] = Array.from({ length: 7 }, (_, j) => ({
       ...text(String(j)),
       type: j === 0 ? "text" : ["text", "text", "image", "document"][random(4)],
-      text: "範例正文",
+      text: random(5) === 0 ? null : "範例正文",
       document_error: random(5) === 0 ? "讀取失敗" : null,
       contextOnly: j > 3 && random(3) === 0,
       quoted_id: random(3) === 0 ? String(random(7)) : null,
@@ -336,18 +405,47 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
       const attached = msgs.filter((m) =>
         commands.some((c) => attachedTo(c, m)),
       );
-      if (attached.some(m => !ids.includes(m.id))) counts.補附件++;
-      return change(
+      if (attached.some((m) => !ids.includes(m.id))) counts.補附件++;
+      const decision = change(
         random(6) ? j : 0,
         ...new Set([...ids, ...attached.map((m) => m.id)]),
       );
+      switch (random(12)) {
+        case 0:
+          decision.taskType = "query";
+          break;
+        case 1:
+          decision.relatedTaskId = "範例任務";
+          break;
+        case 2:
+          decision.relatedListItemId = "範例清單項目";
+          break;
+        case 3:
+          decision.kind = "clarification";
+          break;
+      }
+      return decision;
     });
+    // 半數樣本加入互不相連的文件與文字討論，文字項目隨機選根或回覆。
+    if (i % 2 === 0) {
+      msgs.push(
+        text("清單文字"),
+        { ...text("文字回覆"), quoted_id: "清單文字" },
+        doc("另一份文件"),
+      );
+      for (let j = 0; j < 3 + random(3); j++) {
+        items.push(
+          change(20 + j, random(2) ? "清單文字" : "文字回覆"),
+          change(30 + j, "另一份文件"),
+        );
+      }
+    }
     const main = mainPickRoots("auto", msgs, items);
     const current = pickRoots("auto", msgs, items);
-    counts.查詢 += items.filter(d => d.taskType === "query").length;
-    counts.關聯任務 += items.filter(d => d.relatedTaskId).length;
-    counts.關聯清單 += items.filter(d => d.relatedListItemId).length;
-    counts.釐清 += items.filter(d => d.kind === "clarification").length;
+    counts.查詢 += items.filter((d) => d.taskType === "query").length;
+    counts.關聯任務 += items.filter((d) => d.relatedTaskId).length;
+    counts.關聯清單 += items.filter((d) => d.relatedListItemId).length;
+    counts.釐清 += items.filter((d) => d.kind === "clarification").length;
     for (const m of msgs) {
       if (m.type === "text") counts.文字++;
       if (m.type === "image") counts.圖片++;
@@ -362,13 +460,22 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
       let next: string | null = m.id;
       while (next && !seen.has(next)) {
         seen.add(next);
-        next = msgs.find(row=>row.id===next)?.quoted_id ?? null;
+        next = msgs.find((row) => row.id === next)?.quoted_id ?? null;
       }
       if (next) counts.循環++;
     }
     const roots = new Set(current.values());
-    const hasRoot = (type:string) => msgs.some(m=>m.type===type && roots.has(m.id));
+    const hasRoot = (type: string) =>
+      msgs.some((m) => m.type === type && roots.has(m.id));
     if (hasRoot("text") && hasRoot("document")) counts.混合清單++;
+    const outside = outsideDocumentRegion(msgs, items);
+    const textRoots = new Set(
+      msgs.filter((m) => m.type === "text").map((m) => m.id),
+    );
+    sameRoots(
+      new Map([...current].filter(([, root]) => textRoots.has(root))),
+      new Map([...main].filter(([d]) => outside(d))),
+    );
     mainLists += new Set(main.values()).size;
     newLists += new Set(current.values()).size;
     gained += current.size - main.size;
@@ -391,7 +498,8 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
     sameRoots(pickRoots("auto", [...noDocs, noise], textItems), expected);
   }
   process.stderr.write(`差分類型：${JSON.stringify(counts)}\n`);
-  for (const [kind,count] of Object.entries(counts)) expect.soft(count, kind).toBeGreaterThan(0);
+  for (const [kind, count] of Object.entries(counts))
+    expect.soft(count, kind).toBeGreaterThan(0);
   expect(counts.混合清單).toBeGreaterThanOrEqual(8000);
   expect(mainLists).toBeGreaterThan(1000);
   expect(newLists).toBeGreaterThan(1000);

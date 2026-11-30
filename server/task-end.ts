@@ -1,3 +1,5 @@
+import { canEndTask } from "./policy.js";
+import { nextDocumentStep, nextMessageStep } from "./task-context.js";
 import { containsCredential } from "../shared/credentials.js";
 import { taskEndLabels } from "../shared/status-glossary.js";
 import {
@@ -95,6 +97,18 @@ export function withTaskEnd<T extends TaskWithEndAudit>({
 }: T) {
   return {
     ...task,
+    missing: task.missing?.map((note) => {
+      if (note === "來源訊息已撤回，請重新確認需求")
+        note = "來源訊息已撤回" + nextMessageStep;
+      if (
+        !canEndTask(task.status) &&
+        [nextDocumentStep, nextMessageStep].some(
+          (step) => note === "來源訊息已撤回" + step,
+        )
+      )
+        return "來源訊息已撤回。";
+      return note;
+    }),
     end_summary: taskEndSummary(task, ending_audit, ending_phase),
   };
 }

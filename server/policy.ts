@@ -97,35 +97,39 @@ export function queryRisk(text: string, aiRisks: string[] = []): string | null {
     }
   return null;
 }
+const allowed: Record<Action, TaskStatus[]> = {
+  approve: ["awaiting_approval"],
+  reject: ["awaiting_approval"],
+  cancel: [
+    "awaiting_approval",
+    "queued",
+    "running",
+    "reviewing",
+    "budget_wait",
+    "failed",
+  ],
+  retry: ["failed", "budget_wait"],
+  amend: ["awaiting_approval", "queued", "failed", "budget_wait", "answered"],
+  assumption: [
+    "awaiting_approval",
+    "queued",
+    "failed",
+    "budget_wait",
+    "answered",
+  ],
+  assign: ["awaiting_approval", "queued", "failed", "budget_wait"],
+  bind_assign: ["awaiting_approval"],
+  adopt: ["awaiting_approval"],
+  mode: ["awaiting_approval", "queued", "failed", "budget_wait"],
+  target: ["awaiting_approval", "queued", "failed", "budget_wait"],
+  // 拒絕或取消後反悔：回到待審核重新確認，不會直接開始執行。
+  reopen: ["rejected", "cancelled"],
+};
+export function canEndTask(status: TaskStatus) {
+  return allowed.cancel.includes(status) || allowed.reject.includes(status);
+}
+
 export function assertTransition(status: TaskStatus, action: Action) {
-  const allowed: Record<Action, TaskStatus[]> = {
-    approve: ["awaiting_approval"],
-    reject: ["awaiting_approval"],
-    cancel: [
-      "awaiting_approval",
-      "queued",
-      "running",
-      "reviewing",
-      "budget_wait",
-      "failed",
-    ],
-    retry: ["failed", "budget_wait"],
-    amend: ["awaiting_approval", "queued", "failed", "budget_wait", "answered"],
-    assumption: [
-      "awaiting_approval",
-      "queued",
-      "failed",
-      "budget_wait",
-      "answered",
-    ],
-    assign: ["awaiting_approval", "queued", "failed", "budget_wait"],
-    bind_assign: ["awaiting_approval"],
-    adopt: ["awaiting_approval"],
-    mode: ["awaiting_approval", "queued", "failed", "budget_wait"],
-    target: ["awaiting_approval", "queued", "failed", "budget_wait"],
-    // 拒絕或取消後反悔：回到待審核重新確認，不會直接開始執行。
-    reopen: ["rejected", "cancelled"],
-  };
   if (!allowed[action].includes(status))
     throw new AppError(409, "任務狀態已改變，請重新整理");
 }

@@ -1,5 +1,5 @@
 import type { Task } from "../shared/types.js";
-import { AppError } from "./policy.js";
+import { AppError, canEndTask } from "./policy.js";
 import type { Database, DbClient } from "./db.js";
 import type {
   ContextEvidence,
@@ -16,14 +16,19 @@ const selectedText = "e.phase='triage-selected' AND e.source_kind='message'";
 const adoptedDocument = `EXISTS (SELECT 1 FROM task_context_evidence e WHERE e.task_id=$3 AND e.version=$4
   AND ${selectedText} AND e.mechanism='direct' AND e.source_id=m.id)`;
 export const nextDocumentStep = "，請結束這題，從新版文件重新提出。";
+export const nextMessageStep = "，請結束這題，從仍可查看的訊息重新提出。";
 
-// 任務詳情與修改需求回傳同一個失效原因。原先就讀不到的附件仍沿用既有缺漏處理。
-export const documentReviewHint = `CASE WHEN m.type='document' OR ${adoptedDocument} THEN
-  (CASE WHEN m.revoked THEN '來源訊息已撤回'
-        WHEN m.received_at<=message_retention_cutoff() THEN '來源訊息已到期'
-        WHEN (nullif(btrim(m.text),'') IS NULL OR m.document_error IS NOT NULL)
-          AND ${adoptedDocument} THEN '採用的來源正文無法讀取'
-   END) || '${nextDocumentStep}' END`;
+// $5 由任務目前可執行的動作決定。尚在取件的文件仍擋住確認及執行。
+export const sourceReviewHint = `CASE
+  WHEN m.revoked OR m.received_at<=message_retention_cutoff() THEN
+    (CASE WHEN m.revoked THEN '來源訊息已撤回' ELSE '來源訊息已到期' END) ||
+    (CASE WHEN NOT $5::boolean THEN '。' WHEN m.type='document' OR ${adoptedDocument}
+     THEN '${nextDocumentStep}' ELSE '${nextMessageStep}' END)
+  WHEN m.type='document' AND m.text IS NULL AND m.document_error IS NULL
+    THEN '系統正在讀取文件，請稍後重新開啟任務，再確認來源。'
+  WHEN ${adoptedDocument} AND (nullif(btrim(m.text),'') IS NULL OR m.document_error IS NOT NULL)
+    THEN '採用的來源正文無法讀取' || (CASE WHEN $5 THEN '${nextDocumentStep}' ELSE '。' END)
+  END`;
 
 // 與畫面正文在同一列讀取。內容相同但已另行編輯也需要重新檢視。
 export const pendingSourceReview = `CASE WHEN EXISTS (
@@ -40,15 +45,13 @@ export async function changedSourceHashes(
   const { rows } = await c.query<{
     id: string;
     review_hint: string | null;
-    unavailable: string | null;
+    absent: boolean;
     old_hash: string | null;
     hash: string | null;
     token: string | null;
     selected: boolean;
   }>(
-    `SELECT s.id, ${documentReviewHint} AS review_hint, CASE WHEN m.id IS NULL THEN '來源訊息不存在或不屬於此群組'
-       WHEN m.revoked THEN '來源訊息已撤回' WHEN m.received_at<=message_retention_cutoff() THEN '來源訊息已到期'
-       END AS unavailable, e.source_id IS NOT NULL AS selected, e.source_hash AS old_hash,
+    `SELECT s.id, ${sourceReviewHint} AS review_hint, m.id IS NULL AS absent, e.source_id IS NOT NULL AS selected, e.source_hash AS old_hash,
        CASE WHEN e.source_id IS NOT NULL THEN ${messageHash} END AS hash,
        CASE WHEN e.source_id IS NOT NULL THEN ${readableToken} END AS token
      FROM unnest($1::text[]) s(id)
@@ -56,13 +59,13 @@ export async function changedSourceHashes(
        WHERE id=s.id AND group_id=$2 ${lock ? "FOR SHARE" : ""}) m ON true
      LEFT JOIN task_context_evidence e ON e.task_id=$3 AND e.version=$4 AND e.source_id=s.id AND ${selectedText}
      ORDER BY s.id`,
-    [task.source_ids, task.group_id, task.id, task.version],
+    [task.source_ids, task.group_id, task.id, task.version, canEndTask(task.status)],
   );
   const changed = new Map<string, { token: string; hash: string }>();
   for (const source of rows) {
     if (source.review_hint) throw new AppError(409, source.review_hint);
-    if (source.unavailable)
-      throw new AppError(409, source.unavailable + "，請重新確認需求");
+    if (source.absent)
+      throw new AppError(409, "來源訊息不存在或不屬於此群組" + (canEndTask(task.status) ? nextMessageStep : "。"));
     if (!source.selected) continue;
     if (!source.hash || !source.token)
       throw new AppError(409, "採用的來源正文無法讀取，請重新檢視需求");
