@@ -15,5 +15,7 @@ COPY --from=build /app/scripts ./scripts
 COPY --from=build /app/dist ./dist
 RUN mkdir -p /data && chown node:node /data
 USER node
+ARG DEPLOY_REVISION
+ENV APP_REVISION=$DEPLOY_REVISION
 EXPOSE 4310
 CMD ["node","--import","tsx","server/main.ts"]

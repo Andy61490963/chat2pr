@@ -307,7 +307,7 @@ export async function buildApp(
   registerProxy(app, db, budget);
   app.get("/health", async () => {
     await db.query("SELECT 1");
-    return { ok: true };
+    return { ok: true, revision: process.env.APP_REVISION };
   });
   app.get("/api/public/status", async () => {
     const s = secrets();
