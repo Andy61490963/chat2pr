@@ -88,6 +88,7 @@ it("同一容器的 OOM 旗標晚到時確認真 OOM，保留輸出並顯示實�
   });
   expect((await result).stderr).toContain("原本的錯誤\n");
   expect((await result).stderr).toContain("因記憶體不足（OOM）終止");
+  expect(await result).toHaveProperty("oomKilled", true);
   expect((await result).stderr).toContain("64 MiB");
   expect(f.inspect).toHaveBeenCalledTimes(3);
   expect(f.create).toHaveBeenCalledTimes(1);
@@ -99,6 +100,7 @@ it("137 但旗標持續為 false 時不冒稱 OOM，兩秒後仍保留原輸出�
   const result = f.phase();
   await vi.advanceTimersByTimeAsync(2010);
   const outcome = await result;
+  expect(outcome).toHaveProperty("oomKilled", false);
   expect(outcome.exitCode).toBe(137);
   expect(outcome.stdout).toBe("原本的標準輸出\n");
   expect(outcome.stderr).toContain("原本的錯誤\n");

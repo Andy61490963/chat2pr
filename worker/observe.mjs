@@ -1,4 +1,14 @@
 // 只輸出可觀察工作事件，不輸出推理、提示詞、工具參數或登入檔。
+export async function observeTriageTurn(thread, prompt, options) {
+  try {
+    return await observeTurn(thread, prompt, options, () => {});
+  } catch (error) {
+    if (options.signal.aborted && options.signal.reason?.name === "TimeoutError")
+      return { timedOut: true };
+    throw error;
+  }
+}
+
 export async function observeTurn(thread, prompt, options, emit) {
   let final = "",
     usage = null,

@@ -101,7 +101,12 @@ export class ContainerDeadline {
   }
 }
 /** 執行器接受的最低工作映像版本；與 worker/Dockerfile 的 io.agentflow.worker-rev 同步。 */
-export const WORKER_REV = "2026-11-26.2";
+export class WorkerImageError extends AppError {
+  constructor(readonly imageFailure: "worker_image_missing" | "worker_image_invalid", status: number, message: string) {
+    super(status, message);
+  }
+}
+export const WORKER_REV = "2026-11-30.1";
 /** 完全存取時唯一允許傳進工作容器的環境變數：專案登記的資料庫連線與 SSH 主機。 */
 export const FULL_ACCESS_ENV = /^AGENTFLOW_(DB_[A-Z]+|SSH_HOSTS)=/;
 export const containerPolicy = (
@@ -166,7 +171,7 @@ export class Containers {
     exitCode: number,
     deadline: ContainerDeadline,
   ) {
-    if (exitCode === 0) return "";
+    if (exitCode === 0) return { text: "" };
     // wait 已完成不代表 OOM 旗標必然可見；僅重讀同一容器，最多等兩秒。
     // 137 也可能來自其他終止原因，沒有 Docker 旗標就不能宣稱 OOM。
     const inspection = new ContainerDeadline(
@@ -194,11 +199,11 @@ export class Containers {
         typeof memory === "number" && Number.isSafeInteger(memory) && memory > 0
           ? `；記憶體限制：${Number((memory / 1024 / 1024).toFixed(2))} MiB`
           : "";
-      return `容器因記憶體不足（OOM）終止${limit}。`;
+      return { text: `容器因記憶體不足（OOM）終止${limit}。`, oomKilled: true };
     }
-    return exitCode === 137
+    return { oomKilled: info?.State.OOMKilled, text: exitCode === 137
       ? "容器以退出碼 137 結束；Docker 未確認記憶體不足（OOM），請查看執行紀錄。"
-      : "";
+      : "" };
   }
   network(name: string) {
     if (name === "none" || this.instance === "production") return name;
@@ -331,15 +336,19 @@ export class Containers {
       throw new AppError(409, "工作網路不屬於此執行環境");
   }
   async ready(image: string) {
-    const meta = await this.docker.getImage(image).inspect();
+    const meta = await this.docker.getImage(image).inspect().catch((error: unknown) => {
+      if (error instanceof Error && "statusCode" in error && error.statusCode === 404)
+        throw new WorkerImageError("worker_image_missing", 404, error.message);
+      throw error;
+    });
     if (meta.Config.Labels?.["io.agentflow.worker"] !== "v1")
-      throw new AppError(
+      throw new WorkerImageError("worker_image_invalid",
         400,
         "請使用由 worker/Dockerfile 建立、具 v1 標記的映像",
       );
     const rev = meta.Config.Labels?.["io.agentflow.worker-rev"] ?? "";
     if (rev < WORKER_REV)
-      throw new AppError(
+      throw new WorkerImageError("worker_image_invalid",
         400,
         `工作映像 ${image} 版本過舊（${rev || "未標示"}，需要 ${WORKER_REV} 以後），缺少目前的工作程式與工具；請改用 line-agentflow-worker:local，或以最新 worker/Dockerfile 重建`,
       );
@@ -709,9 +718,10 @@ export class Containers {
         result.StatusCode,
         deadline,
       );
-      if (diagnostic)
-        error += `${error.endsWith("\n") || !error ? "" : "\n"}${diagnostic}`;
-      return { exitCode: result.StatusCode, stdout: output, stderr: error };
+      if (diagnostic.text)
+        error += `${error.endsWith("\n") || !error ? "" : "\n"}${diagnostic.text}`;
+      return { exitCode: result.StatusCode, stdout: output, stderr: error,
+        ...(typeof diagnostic.oomKilled === "boolean" && { oomKilled: diagnostic.oomKilled }) };
     } catch (error) {
       failure = error;
       throw failure;
