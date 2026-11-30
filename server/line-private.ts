@@ -18,6 +18,7 @@ import {
   saveQuotaUsage,
 } from "./line-quota.js";
 import { LineChatPlatform } from "./line-platform.js";
+import { livePickListNotice, pickListNotice } from "./pick-lists.js";
 import { groupReplyStillUncertain } from "./reply-uncertain.js";
 import { redact } from "./policy.js";
 import { liveStuckNotice } from "./stuck-tasks.js";
@@ -65,6 +66,7 @@ export async function prepareDigest(db: Database, mode: LinePrivateMode, lowQuot
          OR (NOT $2 AND NOT (n.kind=ANY($3::text[]) OR n.kind='service_down'
            OR ($6 AND n.kind='check' AND (n.dedupe_key LIKE 'check-system:%' OR n.text LIKE '⚠️ %'))))
          OR (n.kind='reply_uncertain' AND NOT ${groupReplyStillUncertain})
+         OR (${pickListNotice} AND NOT ${livePickListNotice})
          OR (n.kind='stuck_tasks' AND NOT ${liveStuckNotice})
          OR (n.kind='service_down' AND NOT EXISTS (
            SELECT 1 FROM service_health h WHERE h.name=split_part(n.dedupe_key,':',2)

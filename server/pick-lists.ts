@@ -111,6 +111,10 @@ export function pickRoots(
 }
 
 const pending = "closed_at IS NULL";
+export const pickListNotice = "n.kind='approval' AND n.task_id IS NULL AND n.dedupe_key LIKE 'pick-list:%'";
+export const livePickListNotice = `EXISTS (
+  SELECT 1 FROM pick_lists l WHERE l.closed_at IS NULL AND n.dedupe_key='pick-list:'||l.id
+)`;
 
 export async function pickLists(db: Database): Promise<PickList[]> {
   const rows = await db.query<StoredList & { created_at: Date }>(
@@ -167,7 +171,6 @@ export async function savePickList(
   rootId: string,
   rootRevision: number,
   items: PickItem[],
-  hasDocument: boolean,
 ) {
   const {
     rows: [list],
@@ -177,11 +180,10 @@ export async function savePickList(
     [groupId, rootId, rootRevision, JSON.stringify(items)],
   );
   if (!list) return;
-  if (hasDocument)
-    await c.query(
-      "INSERT INTO notifications(kind,dedupe_key,text) VALUES('approval',$1,$2)",
-      [`pick-list:${list.id}`, `規格文件整理出 ${items.length} 項待辦，請到看板收件匣挑選要建立的任務。`],
-    );
+  await c.query(
+    "INSERT INTO notifications(kind,dedupe_key,text) VALUES('approval',$1,$2)",
+    [`pick-list:${list.id}`, `整理出 ${items.length} 項待辦，請到看板收件匣挑選要建立的任務。`],
+  );
   await notifyGroupDirect(
     c,
     groupId,

@@ -2,6 +2,7 @@ import { taskGroups } from "../shared/types.js";
 import type { Database } from "./db.js";
 import { groupReplyStillUncertain } from "./reply-uncertain.js";
 import { notificationProject } from "./notification-project.js";
+import { livePickListNotice, pickListNotice } from "./pick-lists.js";
 import { liveStuckNotice } from "./stuck-tasks.js";
 
 /** 依目前狀態判斷通知是否仍待處理，歷史通知與 LINE 投遞紀錄照常保留。 */
@@ -12,8 +13,7 @@ export function dashboardAlerts(db: Database, admin: boolean) {
          CASE
            WHEN NOT $1 AND n.task_id IS NULL AND n.group_id IS NULL THEN false
            WHEN n.kind='reply_uncertain' THEN ${groupReplyStillUncertain}
-           WHEN n.kind='approval' AND n.task_id IS NULL AND n.dedupe_key LIKE 'pick-list:%'
-             THEN EXISTS (SELECT 1 FROM pick_lists l WHERE l.closed_at IS NULL AND n.dedupe_key='pick-list:'||l.id)
+           WHEN ${pickListNotice} THEN ${livePickListNotice}
            WHEN n.kind IN ('approval','risk','input_required','ready')
              AND split_part(n.dedupe_key,':',3) ~ '^[0-9]+$'
              AND split_part(n.dedupe_key,':',3)<>t.version::text THEN false

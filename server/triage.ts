@@ -1965,10 +1965,8 @@ export class Triage {
           if (manual && t.question) await askInGroup(c, t);
         }
       }
-      for (const [root, items] of lists) {
-        const hasDocument = items.some((item) => item.source_ids.some((id) => documentEvidence.has(id)));
-        await savePickList(c, group.id, root, sourceRevisions.get(root)!, items, hasDocument);
-      }
+      for (const [root, items] of lists)
+        await savePickList(c, group.id, root, sourceRevisions.get(root)!, items);
       if (lookup) {
         if (!reviewedTasks.size) await recordLookup(c, lookup, null);
         for (const taskId of reviewedTasks)
