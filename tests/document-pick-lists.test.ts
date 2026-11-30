@@ -1,3 +1,5 @@
+import { quickApproval } from "../src/app/review-queue-list.js";
+import type { State } from "../src/app/shared.js";
 import { taskDocuments } from "../server/chat-document.js";
 import { readFile } from "node:fs/promises";
 import { recordContextEvidence } from "../server/task-context.js";
@@ -1592,4 +1594,45 @@ it("兩張清單各自保留最新通知，已送建立通知後追加到第十�
   expect(dm).toContain("目前共 12 項");
   for (const list of (await state()).pickLists) expect((await resolve(list, [])).statusCode).toBe(200);
   expect(await activeNotices()).toEqual({bell:[], dm:""});
+});
+
+const sensitive = "另需刪除正式資料並變更登入權限";
+const sensitiveReason = "涉及敏感功能，必須人工審核";
+
+it("同份文件直接建任務與清單挑選保留相同風險並排除快速核准", async () => {
+  vi.mocked(fetch).mockImplementation(async () => new Response(sensitive));
+  for (const [id,count] of [["first",2],["second",3]] as const) {
+    await lineMessage({ id, type:"file", fileName:file, fileSize:attachment.size });
+    await processGroup("group-a", async () => titles.slice(0,count).map(t => request(t,id)));
+  }
+  const {tasks,pickLists:[list]} = await state();
+  expect(tasks).toHaveLength(2);
+  expect(tasks[0].risk_reasons).toEqual([sensitiveReason]);
+  expect.soft(list.items.map(i => i.riskReasons)).toEqual(Array(3).fill(tasks[0].risk_reasons));
+  expect((await resolve(list, list.items.map(i => i.id))).json()).toEqual({created:3});
+  const dashboard = (await app.inject({url:"/api/state",headers})).json<State>();
+  for (const t of dashboard.tasks.filter(t => t.source_ids.includes("second"))) {
+    expect.soft(t.risk_reasons).toEqual(tasks[0].risk_reasons);
+    expect(quickApproval({...t,risk_reasons:[]},dashboard,true)).toBeTruthy();
+    expect(quickApproval(t,dashboard,true)).toBeNull();
+  }
+});
+
+it("文件區域的純文字項目依自己的原文檢查風險", async () => {
+  await lineDocument();
+  await lineMessage({id:"text",type:"text",text:sensitive});
+  await processGroup("group-a",async () => [request(titles[0],"text"),request(titles[1],"text","spec"),request(titles[2],"spec")]);
+  expect((await state()).pickLists[0].items.map(i=>i.riskReasons)).toEqual([[sensitiveReason],[sensitiveReason],[]]);
+});
+
+it("純文字三項沿用逐項風險，追加一項及指定項目補充仍檢查原文",async () => {
+  await lineMessage({id:"text",type:"text",text:sensitive});
+  await processGroup("group-a",async()=>[...titles.slice(0,3).map(t=>request(t,"text")),{...request("稍後補充","text"),kind:"defer"}]);
+  const [list]=(await state()).pickLists;
+  expect(list.items.map(i=>i.riskReasons)).toEqual([[],[],[]]);
+  await processGroup("group-a",async()=>[request(titles[3],"text")]);
+  vi.mocked(fetch).mockImplementation(async () => new Response(sensitive));
+  await lineDocument();
+  await processGroup("group-a",async()=>[{...request("補充規格","spec"),relatedListItemId:list.items[0].id}]);
+  expect((await state()).pickLists[0].items.map(i=>i.riskReasons)).toEqual([[sensitiveReason],[],[],[sensitiveReason]]);
 });
