@@ -313,6 +313,9 @@ it.each([
   await expect(service(new CodexClassifier(runner)).process(group)).rejects.toThrow();
   const g = (await state()).groups[0];
   expect(g.triage_recent[0]).toMatchObject({ stage: "model", code });
+  const diagnostic = g.triage_recent[0];
+  if (code === "unknown") expect(diagnostic).not.toHaveProperty("connectionCode");
+  else expect(diagnostic.connectionCode).toBe(code === "timeout" ? "TIMEOUT" : "ECONNRESET");
   safe(g.triage_recent);
 });
 
@@ -329,6 +332,49 @@ it.each([
   expect(admin.groups[0]).toMatchObject({ triage_failures: 1, triage_pending: 24, triage_recent: [{ stage: "model", code }] });
   expect(admin.health.find((h: { name: string }) => h.name === "triage").detail).toContain(String(status));
   safe([admin.groups[0], admin.health]);
+});
+
+it.each([
+  ["無法解碼", "image_format", 10], ["單張超限", "image_file_size", 10 * 1024 * 1024 + 1],
+] as const)("準備圖片遇到%s時保留圖片階段和對應代碼", async (_name, code, bytes) => {
+  await ingest([{ type: "image", id: "pic" }]);
+  await db.query("UPDATE messages SET image=decode(repeat('00',$1),'hex'),image_mime='image/png'", [bytes]);
+  const call = vi.fn();
+  await expect(service(new CodexClassifier({ upload: async () => {}, call })).process(group)).rejects.toThrow();
+  expect(call).not.toHaveBeenCalled();
+  expect((await state()).groups[0]).toMatchObject({ triage_pending: 1, triage_recent: [{ stage: "images", code }] });
+});
+
+it("模型引用本批以外的來源時保留無效引用代碼", async () => {
+  await ingest([{ type: "text", id: "txt", text: privateText }]);
+  await expect(service({ classify: async () => [ignore(["txt", exception])] }).process(group)).rejects.toThrow("來源");
+  const g = (await state()).groups[0];
+  expect(g).toMatchObject({ triage_pending: 1, triage_recent: [{ stage: "validate", code: "invalid_reference" }] });
+  safe(g.triage_recent);
+});
+
+it("單次輸入預估超限時不送出請求並保留預算代碼", async () => {
+  await ingest([{ type: "text", id: "txt", text: privateText }]);
+  await db.query("UPDATE settings SET value=jsonb_set(value,'{task_budget}','0.001')");
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  await expect(service(new OpenAIClassifier(new Budget(db))).process(group)).rejects.toThrow("單次預估上限");
+  expect(fetch).not.toHaveBeenCalled();
+  expect((await state()).groups[0]).toMatchObject({ triage_pending: 1, triage_recent: [{ stage: "budget", code: "input_budget" }] });
+});
+
+it("判讀失敗後資料庫連線中斷仍交回原本例外", async () => {
+  await ingest([{ type: "text", id: "txt", text: privateText }]);
+  const failure = new Error(exception);
+  const budget = new Budget(db);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const triage = new Triage(db, { classify: async () => {
+    vi.spyOn(db, "transaction").mockRejectedValue(new Error("虛構資料庫已中斷"));
+    vi.spyOn(budget, "release").mockRejectedValue(new Error("虛構資料庫已中斷"));
+    throw failure;
+  } }, github, line, budget);
+  await expect(triage.process(group)).rejects.toBe(failure);
+  safe(warn.mock.calls);
 });
 
 it("批次容量超限只省略圖檔；模型漏掉該來源時仍記漏判與容量數量", async () => {

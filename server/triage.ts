@@ -563,6 +563,7 @@ export class Triage {
       retrievalOmittedByCount: 0, retrievalOmittedByBytes: 0, retrievalOmittedBeforeLoad: 0,
     };
     // 每群組使用資料庫鎖，任務重送不會同時判讀相同訊息。
+    let failed = false;
     const lock = await this.db.pool.connect();
     try {
       const acquired = (
@@ -1218,10 +1219,17 @@ export class Triage {
           ),
         );
         return true;
+      } catch (error) {
+        failed = true;
+        throw error;
       } finally {
-        if (reservation) await this.budget.release(reservation);
+        if (reservation) await this.budget.release(reservation).catch(error => {
+          if (!failed) throw error;
+          console.warn("判讀失敗後無法釋放預留額度");
+        });
       }
     } catch (e) {
+      failed = true;
       const known = e instanceof TriageFailure ? e : undefined;
       // 模型的 HTTP 拒絕是判讀失敗；本機版本或預算閘門維持原來的暫停流程。
       if (known || !(e instanceof AppError && [409, 429].includes(e.statusCode))) {
@@ -1237,10 +1245,14 @@ export class Triage {
       }
       throw e;
     } finally {
-      await lock.query("SELECT pg_advisory_unlock(hashtext($1))", [
-        `triage:${groupId}`,
-      ]);
-      lock.release();
+      let broken = false;
+      try {
+        await lock.query("SELECT pg_advisory_unlock(hashtext($1))", [`triage:${groupId}`]);
+      } catch (error) {
+        broken = true;
+        if (!failed) throw error;
+        console.warn("判讀失敗後無法解除群組鎖");
+      } finally { lock.release(broken); }
     }
   }
   async apply(
