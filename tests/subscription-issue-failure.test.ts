@@ -3,6 +3,17 @@ import { resolve } from "node:path";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { HttpRunner, RunInferenceDiagnostics, type PhaseResult } from "../server/execution.js";
+import { db, fixture as seed, reset, session } from "./helpers.js";
+import { buildApp } from "../server/app.js";
+import { CodexClassifier, Triage } from "../server/triage.js";
+import { modelFailure } from "../server/triage-diagnostic.js";
+import { WorkerImageError } from "../server/containers.js";
+import { Budget } from "../server/budget.js";
+import { GitHub } from "../server/github.js";
+import { Line } from "../server/line.js";
+import { runTriageJob } from "../server/jobs.js";
+import { subscriptionLimits } from "../server/subscription-broker.js";
+import { upstreamFailureText, type UpstreamFailure } from "../shared/upstream-failure.js";
 import { AppError } from "../server/policy.js";
 import type { SubscriptionIdentity } from "../server/subscription-broker.js";
 
@@ -47,7 +58,7 @@ vi.mock("node:fs", async (load) => ({
 }));
 vi.mock("../server/config.js", async (load) => ({
   ...await load<typeof import("../server/config.js")>(),
-  secrets: () => ({ runnerSecret: fixture.key }), config: () => ({ runnerUrl: "http://runner.invalid" }),
+  secrets: () => ({ runnerSecret: fixture.key }), config: () => ({ runnerUrl: "http://runner.invalid", publicUrl: "http://localhost:4310", adminId: "1000001" }),
 }));
 vi.mock("../server/runner-secrets.js", () => ({ registerRunnerSecrets: () => {} }));
 beforeAll(async () => {
@@ -60,7 +71,7 @@ beforeAll(async () => {
   try { await import("../server/runner-main.js"); }
   finally { startupLog.mockRestore(); }
 });
-afterAll(async () => { await fixture.runner?.close(); await fixture.broker?.close(); vi.unstubAllEnvs(); });
+afterAll(async () => { await db.close(); await fixture.runner?.close(); await fixture.broker?.close(); vi.unstubAllEnvs(); });
 beforeEach(() => { fixture.credentials.mockReset(); fixture.container.mockReset(); fixture.upstream.mockReset(); });
 
 const identity = {
@@ -76,6 +87,109 @@ const runner = new HttpRunner(() => fixture.key, async (address, options) => {
 function work(phase: string, job = { mode: "subscription" }) {
   return { runId: randomUUID(), image: "test-worker", phase, job, timeoutMs: 10000 };
 }
+
+const privateData = "SyntheticPrivate312";
+const eventStream = (event: unknown) => new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+type Case = {
+  name: string; code: string; kind?: UpstreamFailure["kind"]; status?: number; runnerStatus?: number;
+  exitCode?: number; oomKilled?: boolean; reply?: () => Response; containerError?: boolean; authError?: boolean;
+  output?: string; limit?: "requestBytes" | "responseBytes"; outputProblem?: string;
+};
+const cases: Case[] = [
+  ...([
+    [400, "upstream_invalid_request", "upstream_failure", { type: "invalid_request_error" }],
+    [401, "auth", "model_config", {}], [404, "model_unavailable", "model_config", { code: "model_not_found" }],
+    [502, "upstream_http", "service_unavailable", {}],
+  ] as const).map(([status, kind, code, error]) => ({ name: `上游 HTTP ${status}`, status, kind, code, exitCode: 1,
+    reply: () => new Response(JSON.stringify({ error: { ...error, message: privateData } }), { status }) })),
+  { name: "串流錯誤", code: "upstream_failure", kind: "stream_error", status: 200, exitCode: 1,
+    reply: () => eventStream({ type: "response.failed", response: { error: { code: "other", message: privateData } } }) },
+  { name: "請求過大", code: "upstream_failure", kind: "request_limit", exitCode: 1, limit: "requestBytes" },
+  { name: "回應過大", code: "upstream_failure", kind: "response_limit", status: 200, exitCode: 1, limit: "responseBytes",
+    reply: () => eventStream({ type: "response.completed" }) },
+  { name: "輸出過量", code: "upstream_failure", kind: "output_limit", status: 200, exitCode: 1,
+    reply: () => eventStream({ type: "response.completed", response: { usage: { input_tokens: 2, output_tokens: subscriptionLimits.outputTokens + 1 } } }) },
+  { name: "讀取登入失敗", code: "model_config", kind: "auth", runnerStatus: 503, authError: true },
+  { name: "工作自行逾時", code: "timeout", exitCode: 124, output: JSON.stringify({ timedOut: true }) },
+  { name: "容器記憶體不足", code: "worker_oom", exitCode: 137, oomKilled: true },
+  { name: "只有結束碼", code: "worker_exit", exitCode: 1 },
+  ...[400, 404, 409, 429, 500].map(runnerStatus => ({
+    name: ({ 400: "映像過舊", 404: "映像不存在", 409: "引擎衝突", 429: "引擎限流", 500: "引擎離線" } as Record<number,string>)[runnerStatus],
+    code: runnerStatus === 500 ? "service_unavailable" : runnerStatus === 400 ? "worker_image_invalid" : runnerStatus === 404 ? "worker_image_missing" : "runner_error", runnerStatus, containerError: true,
+  })),
+  { name: "空白輸出", code: "invalid_output", exitCode: 0, output: "  ", outputProblem: "empty" },
+];
+
+it.each(cases)("群組判讀從執行器取得$name，保存退避並在管理看板回報", async c => {
+  await reset();
+  await seed();
+  await db.query("UPDATE settings SET value=value||'{\"codex_model\":\"model-test\",\"ai_mode\":\"subscription\"}'::jsonb");
+  await db.query("INSERT INTO messages(id,group_id,type,text,trigger_mode) VALUES('example','group-a','text',$1,'auto')", [privateData]);
+  await db.query("UPDATE groups SET triage_failures=2,first_pending_at=now()-interval '6 minutes',last_pending_at=now()-interval '6 minutes'");
+  const github = new GitHub();
+  vi.spyOn(github, "context").mockResolvedValue({ sha: "base", paths: [], files: {}, truncated: false,
+    branches: { names: ["main"], defaultBranch: "main", truncated: false }, branchError: null });
+  fixture.credentials.mockResolvedValue(identity);
+  if (c.authError) fixture.credentials.mockRejectedValue(new Error(privateData));
+  if (c.reply) fixture.upstream.mockImplementation(async () => c.reply!());
+  const prior = c.limit && subscriptionLimits[c.limit];
+  if (c.limit) subscriptionLimits[c.limit] = 8;
+  const app = await buildApp(db);
+  try {
+    fixture.container.mockImplementation(async (_id, _image, _command, _net, input: string) => {
+      if (c.runnerStatus === 400 || c.runnerStatus === 404) throw new WorkerImageError(c.runnerStatus === 400 ? "worker_image_invalid" : "worker_image_missing", c.runnerStatus, privateData);
+      if (c.containerError) throw Object.assign(new Error(privateData), { statusCode: c.runnerStatus === 500 ? undefined : c.runnerStatus });
+      const job = JSON.parse(input);
+      expect(job.timeoutMs).toBe(290000);
+      if (c.reply || c.limit) await fixture.broker!.inject({ method: "POST", url: new URL(job.proxyUrl).pathname + "/responses",
+        headers: { authorization: `Bearer ${job.token}` }, payload: { model: job.model, input: [], stream: true, store: false } });
+      return { exitCode: c.exitCode, stdout: c.output ?? privateData, stderr: privateData,
+        ...(c.oomKilled !== undefined && { oomKilled: c.oomKilled }) };
+    });
+    const triage = new Triage(db, new CodexClassifier(runner), github, new Line(db), new Budget(db));
+    await expect(runTriageJob(db, triage, "group-a")).rejects.toThrow();
+    const response = await app.inject({ url: "/api/state", headers: await session() });
+    expect(response.statusCode).toBe(200);
+    const { groups, health, alerts } = response.json();
+    const reading = health.find((h: { name: string }) => h.name === "triage");
+    const expected = { stage: c.outputProblem ? "validate" : "model", code: c.code,
+      ...(c.kind && { upstreamKind: c.kind }), ...(c.status && { upstreamStatus: c.status }),
+      ...(c.runnerStatus && { runnerStatus: c.runnerStatus }), ...(c.exitCode && { exitCode: c.exitCode }),
+      ...(c.oomKilled && { oomKilled: true }), ...(c.outputProblem && { outputProblem: c.outputProblem }) };
+    const saved = await db.one("SELECT triage_recent,triage_error,triage_last_stop,extract(epoch FROM triage_retry_at-now()) AS delay FROM groups");
+    expect(saved.triage_last_stop).toMatchObject(expected);
+    expect(Number(saved.delay)).toBeGreaterThan(57);
+    expect(Number(saved.delay)).toBeLessThanOrEqual(60);
+    expect(groups[0]).toMatchObject({ triage_failures: 3, triage_pending: 1, triage_recent: [saved.triage_last_stop], triage_last_stop: saved.triage_last_stop });
+    expect(reading).toMatchObject({ ok: false, detail: expect.stringContaining("1 個群組停止判讀") });
+    if (c.kind) expect(reading.detail).toContain(upstreamFailureText({ kind: c.kind, status: c.status }));
+    const notices = await db.query("SELECT text FROM notifications WHERE kind='triage'");
+    expect(JSON.stringify([saved, groups, alerts, health, notices])).not.toContain(privateData);
+  } finally {
+    if (c.limit && prior !== undefined) subscriptionLimits[c.limit] = prior;
+    await app.close();
+  }
+});
+
+const categories = {
+  model_denied: "model_config", model_unavailable: "model_config", auth: "model_config",
+  phase_deadline: "timeout", connection: "service_unavailable", invalid_stream: "service_unavailable",
+  stream_interrupted: "service_unavailable", stream_server_error: "service_unavailable",
+  invalid_request: "upstream_failure", invalid_tools: "upstream_failure", tool_denied: "upstream_failure",
+  tool_limit: "upstream_failure", tool_choice_denied: "upstream_failure", phase_cancelled: "upstream_failure",
+  concurrent_request: "upstream_failure", usage_limit: "upstream_failure", request_limit: "upstream_failure",
+  upstream_http: "upstream_failure", upstream_invalid_request: "upstream_failure", redirect: "upstream_failure",
+  quota: "upstream_failure", quota_unavailable: "upstream_failure", missing_body: "upstream_failure",
+  response_limit: "upstream_failure", frame_limit: "upstream_failure", invalid_event: "upstream_failure",
+  stream_error: "upstream_failure", invalid_usage: "upstream_failure", duplicate_completion: "upstream_failure",
+  output_limit: "upstream_failure", protected_data: "upstream_failure",
+} satisfies Record<UpstreamFailure["kind"], string>;
+it.each(Object.entries(categories))("上游種類 %s 保留原分類與固定說明", (kind, code) => {
+  const failure = modelFailure({ upstreamFailure: { kind, status: 600, privateData } });
+  expect(failure).toMatchObject({ code, evidence: { upstreamKind: kind } });
+  expect(failure).not.toHaveProperty("evidence.upstreamStatus");
+  expect(JSON.stringify(failure)).not.toContain(privateData);
+});
 
 const current = async () => {};
 const recovered = async () => {};

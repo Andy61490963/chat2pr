@@ -1,5 +1,5 @@
 import { TriageFailure, countSources, modelFailure, recordTriageFailure } from "./triage-diagnostic.js";
-import type { TriageDiagnostic, TriageStage } from "../shared/triage-diagnostic.js";
+import type { SchemaIssue, TriageDiagnostic, TriageEvidence, TriageStage } from "../shared/triage-diagnostic.js";
 import { loadChatImage } from "./chat-image.js";
 import { attachedTo, documentsPerTask, hasDocumentText, loadChatDocument } from "./chat-document.js";
 import { Assumptions, Question, clarifyDecision } from "./clarification.js";
@@ -184,12 +184,36 @@ const isTeamConversation = (d: TriageDecision) =>
 const classifierSchema = (messages: Message[]) =>
   messages.some((m) => m.image) ? VisionDecisions : Decisions;
 function readClassification(text: string, messages: Message[], envelope = false): Classification {
+  const invalid = (evidence: TriageEvidence) => new TriageFailure("invalid_output", 422, undefined, undefined, evidence);
+  const parse = (value: string, outer: boolean): unknown => {
+    if (!value.trim()) throw invalid({ outputProblem: "empty" });
+    try { return JSON.parse(value); }
+    catch { throw invalid({ outputProblem: outer ? "envelope" : "json" }); }
+  };
+  let raw = parse(text, envelope);
+  if (envelope) {
+    const wrapped = z.object({ final: z.string() }).safeParse(raw);
+    if (!wrapped.success) throw invalid({ outputProblem: "envelope" });
+    raw = parse(wrapped.data.final, false);
+  }
   try {
-    const json: unknown = JSON.parse(text);
-    return parseClassification(envelope ? JSON.parse(z.object({ final: z.string() }).parse(json).final) : json, messages);
+    return parseClassification(raw, messages);
   } catch (error) {
-    if (error instanceof SyntaxError || error instanceof z.ZodError) throw new TriageFailure("invalid_output");
-    throw error;
+    if (!(error instanceof z.ZodError)) throw error;
+    const schemaIssues: SchemaIssue[] = [];
+    const evidence: TriageEvidence = { outputProblem: "fields", schemaIssues };
+    for (const issue of error.issues) {
+      const top = issue.path[0];
+      const field = top === "decisions" || top === "imageObservations" ? top : undefined;
+      if (!schemaIssues.some(i => i.field === field && i.code === issue.code))
+        schemaIssues.push({ ...(field && { field }), code: issue.code });
+      if (field === "decisions" && issue.path.length === 1 && issue.code === "too_big" && typeof issue.maximum === "number" &&
+          raw && typeof raw === "object" && "decisions" in raw && Array.isArray(raw.decisions)) {
+        evidence.decisionCount = raw.decisions.length;
+        evidence.decisionLimit = issue.maximum;
+      }
+    }
+    throw invalid(evidence);
   }
 }
 
@@ -214,9 +238,13 @@ function parseClassification(
       .map((m) => m.id)
       .sort();
     const actual = parsed.imageObservations.map((o) => o.sourceId).sort();
-    if (JSON.stringify(expected) !== JSON.stringify(actual))
+    if (JSON.stringify(expected) !== JSON.stringify(actual)) {
+      const unique = new Set(actual);
+      const missing = countSources(messages.filter(m => expected.includes(m.id) && !unique.has(m.id)));
       throw new TriageFailure("image_observations", 422, "圖片觀察未完整對應本批來源",
-        countSources(messages.filter(m => expected.includes(m.id) && !actual.includes(m.id))));
+        missing, { observations: { missing: missing.image, extra: [...unique].filter(id => !expected.includes(id)).length,
+          duplicate: actual.length - unique.size } });
+    }
     return Object.assign(parsed.decisions, {
       observations: parsed.imageObservations,
     });
@@ -408,6 +436,7 @@ export class CodexClassifier implements Classifier {
       stdout: string;
       stderr: string;
       upstreamFailure?: unknown;
+      oomKilled?: unknown;
     }>(
       "ai",
       {
@@ -416,6 +445,7 @@ export class CodexClassifier implements Classifier {
         job: {
           mode: "subscription",
           kind: "triage",
+          diagnoseTriage: true,
           model: input.model || undefined,
           effort: input.effort,
           timeoutMs: 290000,
@@ -447,8 +477,8 @@ export class CodexClassifier implements Classifier {
     if (result.exitCode !== 0) {
       if (subscriptionLimited(result.stderr))
         throw new AppError(429, "Codex 訂閱額度已達上限，訊息已保留");
-      const failure = new Error("Codex 需求辨識失敗");
-      throw modelFailure(Object.assign(failure, { upstreamFailure: result.upstreamFailure }));
+      throw modelFailure({ upstreamFailure: result.upstreamFailure }, { exitCode: result.exitCode, oomKilled: result.oomKilled,
+        timedOut: result.exitCode === 124 && result.stdout?.trim() === '{"timedOut":true}' });
     }
     return readClassification(result.stdout, input.messages, true);
   }
@@ -470,7 +500,7 @@ export class ModeClassifier implements Classifier {
     try {
       return await this.subscription.classify(input);
     } catch (error) {
-      if (error instanceof AppError && error.statusCode === 429)
+      if (error instanceof AppError && !(error instanceof TriageFailure) && error.statusCode === 429)
         await this.subscriptionGate.exhausted();
       throw error;
     }
@@ -1196,6 +1226,7 @@ export class Triage {
         const diagnostic: TriageDiagnostic = {
           at: new Date().toISOString(), batchId, elapsedMs: Math.round(performance.now() - started),
           stage: known?.stage ?? stage, code: known?.code ?? "unknown", ...counts,
+          ...known?.evidence,
           ...(known?.missing && { missing: known.missing }),
         };
         await recordTriageFailure(this.db, this.line, groupId, diagnostic).catch(() => {

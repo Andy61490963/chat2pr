@@ -33,7 +33,7 @@ import { syncOpenPullRequests } from "./pr-sync.js";
 import { syncProjectRepos } from "./repo-missing.js";
 import { TriageFailure } from "./triage-diagnostic.js";
 import { exhaustedSubscriptionQuota, reservedQuotaHold, runnerUnreachableQuota, unknownSubscriptionQuota } from "../shared/subscription-quota.js";
-import { triageReasons, triageNextStep } from "../shared/triage-diagnostic.js";
+import { triageReason, triageNextStep } from "../shared/triage-diagnostic.js";
 import { AppError, redact } from "./policy.js";
 import { SubscriptionGate, SubscriptionBlocked } from "./subscription-gate.js";
 import { dailyDockerCleanup } from "./docker-cleanup.js";
@@ -150,7 +150,7 @@ export async function runTriageJob(db: Database, triage: Triage, groupId: string
     }[error.kind] :
       quota ? "判讀額度暫停（429），訊息已保留。" :
       conflict ? "判讀條件已變更（409），訊息已保留。" :
-      `${triageReasons[code]}。${triageNextStep[code]}`;
+      `${triageReason({ code, ...failure?.evidence })}。${triageNextStep[code]}`;
     await save(false, detail, quota || conflict ? "control" : "failure").catch(() => console.warn("群組判讀健康讀數無法寫入"));
     if (!quota) throw error;
   }

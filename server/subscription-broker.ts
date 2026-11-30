@@ -390,7 +390,7 @@ export class SubscriptionBroker {
         onRetry: input.onRetry,
         recordFailure(value) {
           // 並行請求被拒時，進行中的原請求仍可能回報真正的失敗原因。
-          if (!this.failure || this.failure.kind === "concurrent_request") this.failure = value;
+          if (!this.failure || this.failure.kind === "phase_cancelled" || (this.failure.kind === "concurrent_request" && value.kind !== "phase_cancelled")) this.failure = value;
         },
       };
       this.capabilities.set(key, cap);
@@ -425,7 +425,8 @@ export class SubscriptionBroker {
     const cap = this.capabilities.get(key);
     if (!cap) return;
     clearTimeout(cap.timer);
-    if (reason) cap.failure = reason;
+    if (reason?.kind === "phase_cancelled") cap.recordFailure(reason);
+    else if (reason) cap.failure = reason;
     else if (cap.controller) cap.recordFailure({ kind: "phase_cancelled" });
     cap.controller?.abort();
     this.runs.get(cap.runId)?.capabilities.delete(key);
@@ -918,7 +919,8 @@ export class SubscriptionBroker {
           if (publicError.kind === "stream_interrupted" && containsCredential(events, secrets, tail))
             publicError = protectedDataError();
           const failure = parseUpstreamFailure({ kind: publicError.kind, status: upstreamStatus });
-          if (controller.signal.aborted || cap.deadline <= this.now())
+          if (controller.signal.aborted && error instanceof BrokerError && failure && failure.kind !== "phase_cancelled") cap.recordFailure(failure);
+          else if (controller.signal.aborted || cap.deadline <= this.now())
             cap.recordFailure({ kind: cap.deadline <= this.now() ? "phase_deadline" : "phase_cancelled" });
           else if (failure) cap.recordFailure(failure);
           throw publicError;

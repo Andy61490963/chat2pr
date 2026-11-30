@@ -1,5 +1,5 @@
 import { maskCredentials } from "../shared/credentials.js";
-import { ObservationBuffer, safeDetail } from "./observation.js";
+import { ObservationBuffer, RunnerResponseError, safeDetail } from "./observation.js";
 import { registerRunnerSecrets } from "./runner-secrets.js";
 import { registerRunnerAuth } from "./runner-auth.js";
 import Fastify from "fastify";
@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import { Containers, candidatePath } from "./containers.js";
+import { Containers, WorkerImageError, candidatePath } from "./containers.js";
 import { FULL_ACCESS_ENV } from "./containers.js";
 import { ProbeTargets, probeTargets } from "./network-probe.js";
 import { SshLoginInput, testSshLogin } from "./ssh-login.js";
@@ -114,12 +114,10 @@ async function withCapability<T extends { exitCode: number }>(
       },
       remaining,
     );
-    if (phase === "code" || phase === "review") {
-      if (result.exitCode === 0 && capability.inferenceCompleted())
-        return { ...result, inferenceCompleted: true };
-      const failure = result.exitCode !== 0 && capability.failure();
-      if (failure) return { ...result, upstreamFailure: failure };
-    }
+    if ((phase === "code" || phase === "review") && result.exitCode === 0 && capability.inferenceCompleted())
+      return { ...result, inferenceCompleted: true };
+    const failure = result.exitCode !== 0 && capability.failure();
+    if (failure) return { ...result, upstreamFailure: failure };
     return result;
   } finally {
     capability.revoke();
@@ -624,7 +622,7 @@ app.post("/environment", async (req) => {
     false,
   );
 });
-app.post("/ai", async (req) => {
+app.post("/ai", async (req, reply) => {
   const b = z
     .object({
       image: z.string().min(1).max(200),
@@ -652,8 +650,22 @@ app.post("/ai", async (req) => {
           false,
           undefined,
           { sensitive: b.sensitive },
-        ),
+        ).catch((error: unknown) => {
+          if (b.job.diagnoseTriage !== true) throw error;
+          if (error instanceof WorkerImageError)
+            throw new RunnerResponseError(error.statusCode, "工作映像無法使用", undefined, error.imageFailure);
+          if (error instanceof AppError) throw error;
+          const status = error && typeof error === "object" && "statusCode" in error ? error.statusCode : undefined;
+          throw new RunnerResponseError(typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500,
+            "容器引擎無法完成工作", undefined, "container");
+        }),
     );
+  } catch (error) {
+    if (error instanceof BrokerError && error.kind)
+      return reply.code(error.statusCode).send({ error: maskCredentials(error.message).slice(0, 2000), upstreamFailure: { kind: error.kind } });
+    if (error instanceof RunnerResponseError)
+      return reply.code(error.statusCode).send({ error: error.message, runnerFailure: error.runnerFailure });
+    throw error;
   } finally {
     broker.revoke(runId);
   }

@@ -6,7 +6,8 @@ import {
   type WorkerEventRejectionReason,
 } from "../shared/worker-event.js";
 import { Database } from "./db.js";
-import { redact } from "./policy.js";
+import type { UpstreamFailure } from "../shared/upstream-failure.js";
+import { AppError, redact } from "./policy.js";
 
 /** 執行紀錄與動態用：先遮蔽帳密（與其他出口同一套規則），再去掉 http 網址的查詢參數與 ANSI 控制碼。 */
 export function safeDetail(value: string) {
@@ -184,6 +185,13 @@ export class ObservationBuffer {
     if (this.closed.size >= 64)
       this.closed.delete(this.closed.keys().next().value!);
     this.closed.set(runId, Date.now());
+  }
+}
+
+export type RunnerFailure = "container" | "worker_image_invalid" | "worker_image_missing";
+export class RunnerResponseError extends AppError {
+  constructor(status: number, message: string, readonly upstreamFailure?: UpstreamFailure, readonly runnerFailure?: RunnerFailure) {
+    super(status, message);
   }
 }
 

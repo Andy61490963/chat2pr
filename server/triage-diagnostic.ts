@@ -1,21 +1,22 @@
 import OpenAI from "openai";
-import type { SourceCounts, TriageCode, TriageDiagnostic, TriageStage } from "../shared/triage-diagnostic.js";
-import { triageNextStep, triageReasons } from "../shared/triage-diagnostic.js";
+import type { SourceCounts, TriageEvidence, TriageCode, TriageDiagnostic, TriageStage } from "../shared/triage-diagnostic.js";
+import { connectionCodes, triageReason, triageNextStep, triageReasons } from "../shared/triage-diagnostic.js";
 import { parseUpstreamFailure, upstreamFailureCategory } from "../shared/upstream-failure.js";
-import { RunnerConnectionError } from "./observation.js";
+import { RunnerConnectionError, RunnerResponseError } from "./observation.js";
 import { AppError } from "./policy.js";
 import { pendingTriageCount } from "./triage-window.js";
 import type { Database } from "./db.js";
 import type { Line } from "./line.js";
 
 const stages = {
+  worker_exit: "model", worker_oom: "model", runner_error: "model", upstream_failure: "model", worker_image_missing: "model", worker_image_invalid: "model",
   missing_sources: "validate", image_observations: "validate", invalid_output: "validate", invalid_reference: "validate",
   timeout: "model", service_unavailable: "model", image_count: "model", image_size: "model", image_file_size: "images", image_format: "images",
   model_config: "model", model_rate_limit: "model", model_conflict: "model", input_budget: "budget",
 } as const satisfies Record<Exclude<TriageCode, "unknown">, TriageStage>;
 
 export class TriageFailure extends AppError {
-  constructor(readonly code: keyof typeof stages, status = 422, message: string = triageReasons[code], readonly missing?: SourceCounts) {
+  constructor(readonly code: keyof typeof stages, status = 422, message: string = triageReasons[code], readonly missing?: SourceCounts, readonly evidence?: TriageEvidence) {
     super(status, message);
   }
   get stage() { return stages[this.code]; }
@@ -29,36 +30,50 @@ export function countSources(messages: readonly { type: string }[]): SourceCount
 }
 
 // 僅在執行器或模型請求的邊界解讀結構化錯誤，其他階段即使回覆相同狀態碼也不套用。
-export function modelFailure(error: unknown): unknown {
+export function modelFailure(error: unknown, worker?: { exitCode: number; oomKilled?: unknown; timedOut: boolean }): unknown {
   const status = error instanceof OpenAI.APIError ? error.status : error instanceof AppError ? error.statusCode : undefined;
   if (error instanceof TriageFailure) return error;
-  if (status === 409 || status === 429) {
+  const runner = error instanceof RunnerResponseError ? error : undefined;
+  if ((status === 409 || status === 429) && !runner?.runnerFailure) {
     if (error instanceof OpenAI.APIError)
       return new TriageFailure(status === 429 ? "model_rate_limit" : "model_conflict", status);
     return error;
   }
   const upstream = error && typeof error === "object" && "upstreamFailure" in error
     ? parseUpstreamFailure(error.upstreamFailure) : undefined;
+  const connectionCode = error instanceof RunnerConnectionError ? connectionCodes.find(code => code === error.code) : undefined;
+  const evidence: TriageEvidence = {
+    ...(upstream && { upstreamKind: upstream.kind }), ...(upstream?.status !== undefined && { upstreamStatus: upstream.status }),
+    ...(runner && Number.isInteger(runner.statusCode) && runner.statusCode >= 100 && runner.statusCode <= 599 && { runnerStatus: runner.statusCode }),
+    ...(worker && Number.isInteger(worker.exitCode) && { exitCode: worker.exitCode }),
+    ...(typeof worker?.oomKilled === "boolean" && { oomKilled: worker.oomKilled }),
+    ...(connectionCode && { connectionCode }),
+  };
+  const fail = (code: keyof typeof stages, http = status ?? 422) => new TriageFailure(code, http, undefined, undefined, evidence);
+  if (!upstream || upstream.kind === "phase_cancelled") {
+    if (worker?.timedOut) return fail("timeout", 408);
+    if (evidence.oomKilled) return fail("worker_oom");
+  }
   if (upstream) {
-    if (upstream.kind === "phase_deadline") return new TriageFailure("timeout", 408);
-    if (upstreamFailureCategory(upstream) === "transient") return new TriageFailure("service_unavailable", 503);
-    if (["auth", "model_unavailable", "model_denied"].includes(upstream.kind)) return new TriageFailure("model_config", 403);
-    return error;
+    if (upstream.kind === "phase_deadline") return fail("timeout", 408);
+    if (upstreamFailureCategory(upstream) === "transient") return fail("service_unavailable", 503);
+    if (["auth", "model_unavailable", "model_denied"].includes(upstream.kind)) return fail("model_config", 403);
+    return fail("upstream_failure");
   }
-  if (error instanceof RunnerConnectionError) {
-    if (["TIMEOUT", "ETIMEDOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(error.code)) return new TriageFailure("timeout", 408);
-    if (["ECONNRESET", "ECONNREFUSED", "EPIPE", "EAI_AGAIN", "ENOTFOUND"].includes(error.code))
-      return new TriageFailure("service_unavailable", 503);
-  }
+  if (connectionCode) return ["TIMEOUT", "ETIMEDOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(connectionCode)
+    ? fail("timeout", 408) : fail("service_unavailable", 503);
+  if (evidence.exitCode !== undefined) return fail("worker_exit");
+  if (runner?.runnerFailure === "worker_image_missing" || runner?.runnerFailure === "worker_image_invalid") return fail(runner.runnerFailure);
   if (error instanceof OpenAI.APIError) {
     if (error.code === "image_too_large") return new TriageFailure("image_size", status);
     if (error.code === "too_many_images") return new TriageFailure("image_count", status);
   }
   if (status === 408 || status === 504 || error instanceof OpenAI.APIConnectionTimeoutError ||
-      (error instanceof DOMException && error.name === "TimeoutError")) return new TriageFailure("timeout", status ?? 408);
+      (error instanceof DOMException && error.name === "TimeoutError")) return fail("timeout", status ?? 408);
   if ((status !== undefined && status >= 500 && status < 600) || error instanceof OpenAI.APIConnectionError)
-    return new TriageFailure("service_unavailable", status ?? 503);
-  if (status === 401 || status === 403) return new TriageFailure("model_config", status);
+    return fail("service_unavailable", status ?? 503);
+  if (status === 401 || status === 403) return fail("model_config", status);
+  if (runner) return fail("runner_error");
   return error;
 }
 
@@ -82,5 +97,5 @@ export async function recordTriageFailure(db: Database, line: Line, groupId: str
   });
   if (row?.triage_failures === 3)
     await line.notify(null, "triage", `triage:${groupId}:${d.batchId}`,
-      `群組「${row.name}」已停止判讀。原因：${triageReasons[d.code]}。仍有 ${row.pending} 則訊息等待。${triageNextStep[d.code]} 批次編號：${d.batchId}`);
+      `群組「${row.name}」已停止判讀。原因：${triageReason(d)}。仍有 ${row.pending} 則訊息等待。${triageNextStep[d.code]} 批次編號：${d.batchId}`);
 }

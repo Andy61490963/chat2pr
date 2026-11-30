@@ -178,6 +178,41 @@ it.each([
   safe([g.triage_recent, await db.one("SELECT triage_error,triage_recent FROM groups")]);
 });
 
+it.each([
+  ["空白", "  ", { outputProblem: "empty" }],
+  ["外層格式", JSON.stringify({ [exception]: privateText }), { outputProblem: "envelope" }],
+  ["無法解析", JSON.stringify({ final: output }), { outputProblem: "json" }],
+  ["決定超限", JSON.stringify({ final: JSON.stringify({ decisions: Array(24).fill(ignore(["txt"])) }) }),
+    { outputProblem: "fields", schemaIssues: [{ field: "decisions", code: "too_big" }], decisionCount: 24, decisionLimit: 20 }],
+  ["未知欄位", JSON.stringify({ final: JSON.stringify({ decisions: [], [exception]: output }) }),
+    { outputProblem: "fields", schemaIssues: [{ code: "unrecognized_keys" }] }],
+] as const)("輸出驗證辨認%s且只保存固定欄位", async (_name, stdout, expected) => {
+  await ingest([{ type: "text", id: "txt", text: privateText }]);
+  const triage = service(new CodexClassifier({ upload: async () => {}, async call<T>() {
+    return { exitCode: 0, stdout, stderr: exception } as T;
+  } }));
+  await expect(triage.process(group)).rejects.toThrow();
+  const saved = (await state()).groups[0].triage_recent[0];
+  expect(saved).toMatchObject({ stage: "validate", code: "invalid_output", ...expected });
+  safe(saved);
+});
+
+it.each([
+  ["多出五筆", [...Array.from({ length: 6 }, (_, i) => "img" + i), ...Array.from({ length: 5 }, (_, i) => "extra" + i)], [0, 5, 0]],
+  ["漏一筆、多一筆、重複兩筆", ["img0", "img1", "img2", "img3", "img4", exception, "img0", exception], [1, 1, 2]],
+] as const)("圖片觀察%s時只記三種數量", async (_name, ids, [missing, extra, duplicate]) => {
+  await mixedBatch();
+  const triage = service(new CodexClassifier({ upload: async () => {}, async call<T>() {
+    return { exitCode: 0, stderr: exception, stdout: JSON.stringify({ final: JSON.stringify({
+      decisions: [], imageObservations: ids.map(sourceId => ({ sourceId, summary: output, text: "", uncertainties: [], intent: "reference" })),
+    }) }) } as T;
+  } }));
+  await expect(triage.process(group)).rejects.toThrow("圖片觀察");
+  const saved = (await state()).groups[0].triage_recent[0];
+  expect(saved).toMatchObject({ stage: "validate", code: "image_observations", observations: { missing, extra, duplicate } });
+  safe(saved);
+});
+
 it("模型輸出格式錯誤不保存原文，只有管理者可讀批次與按重新辨識", async () => {
   await mixedBatch();
   const triage = service(new CodexClassifier({ upload: async () => {}, async call<T>() {

@@ -5,7 +5,7 @@ import {
 } from "../shared/upstream-failure.js";
 import { runnerUnreachableQuota, subscriptionGateName, unknownSubscriptionQuota, type QuotaHoldKind } from "../shared/subscription-quota.js";
 import { pendingTriageCount } from "./triage-window.js";
-import { noTriageDiagnostic, triageReasons, triageNextStep, type TriageCode } from "../shared/triage-diagnostic.js";
+import { noTriageDiagnostic, triageReason, triageNextStep, type TriageDiagnostic } from "../shared/triage-diagnostic.js";
 import { checkHostResources, parseResources } from "./capacity.js";
 import type { Database } from "./db.js";
 import type { Runner } from "./execution.js";
@@ -66,19 +66,20 @@ export async function systemHealth(db: Database, admin = false) {
         WHERE reading.name='codex_inference' AND reading.reading_ok IS NOT NULL AND reading.checked_at>h.checked_at
         AND (reading.probe_info->>'model') IS NOT DISTINCT FROM (h.probe_info->>'model'))) ORDER BY name`),
     db.settings(),
-    db.query<{ code: TriageCode | null; groups: number; pending: number }>(
-      `SELECT triage_last_stop->>'code' AS code,count(*)::int AS groups,sum(${pendingTriageCount})::int AS pending
-       FROM groups g WHERE g.enabled AND g.triage_failures>=3 GROUP BY 1 ORDER BY 1`),
+    db.query<{ diagnostic: TriageDiagnostic | null; pending: number }>(
+      `SELECT triage_last_stop AS diagnostic,${pendingTriageCount} AS pending
+       FROM groups g WHERE g.enabled AND g.triage_failures>=3 ORDER BY g.id`),
   ]);
   const row = rows.find(reading => reading.name === "triage");
   if (row && !row.ok && row.probe_info?.triageReading !== "control" &&
       !(admin && row.probe_info?.triageReading === "failure"))
     row.detail = admin ? noTriageDiagnostic : "需求判讀需要管理者處理。";
   if (stopped.length) {
-    const groups = stopped.reduce((sum, s) => sum + s.groups, 0);
+    const reasons = new Set(admin ? stopped.map(({ diagnostic: d }) => d ? `${triageReason(d)}。${triageNextStep[d.code]}` : noTriageDiagnostic) : []);
+    const groups = stopped.length;
     const pending = stopped.reduce((sum, s) => sum + s.pending, 0);
     const detail = [row && !row.ok ? row.detail : "", `${groups} 個群組停止判讀，共 ${pending} 則訊息等待。`,
-      ...(admin ? stopped.map(s => s.code ? `${triageReasons[s.code]}（${s.groups} 個群組）。${triageNextStep[s.code]}` : noTriageDiagnostic) : [])]
+      ...reasons]
       .filter(Boolean).join(" ");
     if (row) Object.assign(row, { ok: false, detail });
     else rows.push({ name: "triage", ok: false, detail, checked_at: new Date() });

@@ -30,6 +30,7 @@ it("工作映像版本過舊或未標示時拒絕，避免專案默默使用舊�
 });
 
 it("判讀工作只有自己的期限訊號觸發後才回報逾時", async () => {
+  // @ts-expect-error 工作容器以原生 ESM 執行。
   const { observeTriageTurn } = await import("../worker/observe.mjs");
   const abort = new AbortController();
   const failure = new Error("SyntheticFailure312");

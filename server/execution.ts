@@ -2,7 +2,7 @@ import { taskDocuments } from "./chat-document.js";
 import { validateLabel } from "../shared/project-setup.js";
 import { reservedQuotaHold } from "../shared/subscription-quota.js";
 import { projectQuotaWaitPrefix } from "../shared/status-glossary.js";
-import { saveEvents, safeDetail, connectionFailure } from "./observation.js";
+import { saveEvents, safeDetail, connectionFailure, RunnerResponseError } from "./observation.js";
 import { diskPaused } from "./docker-disk.js";
 import type { RunEvent, RunVerificationScope } from "../shared/observation.js";
 import {
@@ -274,11 +274,6 @@ async function resumableCandidate(
     return undefined;
   return { ...candidate, run: last.id, files };
 }
-class RunnerResponseError extends AppError {
-  constructor(status: number, message: string, readonly upstreamFailure?: UpstreamFailure) {
-    super(status, message);
-  }
-}
 
 export class RunInferenceDiagnostics {
   failure?: UpstreamFailure;
@@ -419,7 +414,7 @@ export class HttpRunner implements Runner {
     return this.response(r) as T;
   }
   private response(r: { status: number; body: string }) {
-    let data: { error?: string; upstreamFailure?: unknown };
+    let data: { error?: string; upstreamFailure?: unknown; runnerFailure?: unknown };
     try {
       data = JSON.parse(r.body);
     } catch {
@@ -430,6 +425,7 @@ export class HttpRunner implements Runner {
         r.status,
         typeof data?.error === "string" ? data.error : "執行器連線失敗",
         parseUpstreamFailure(data?.upstreamFailure),
+        data?.runnerFailure === "container" || data?.runnerFailure === "worker_image_missing" || data?.runnerFailure === "worker_image_invalid" ? data.runnerFailure : undefined,
       );
     return data;
   }
