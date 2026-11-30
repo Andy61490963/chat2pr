@@ -157,7 +157,10 @@ it("模型輸出格式錯誤不保存原文，只有管理者可讀批次與按�
   const triage = service(new CodexClassifier({ upload: async () => {}, async call<T>() {
     return { exitCode: 0, stdout: JSON.stringify({ final: output + exception }), stderr: "" } as T;
   } }));
-  for (let i = 0; i < 3; i++) await expect(triage.process(group)).rejects.toThrow();
+  for (let i = 0; i < 3; i++) {
+    await db.query("UPDATE groups SET first_pending_at=now()-interval '6 minutes',triage_retry_at=NULL");
+    await expect(runTriageJob(db, triage, group)).rejects.toThrow();
+  }
   const admin = await state();
   const g = admin.groups[0];
   expect(g.triage_last_stop).toMatchObject({ stage: "validate", code: "invalid_output" });
@@ -182,9 +185,15 @@ it("健康狀態保留啟用中的停止群組數、等候數與額度讀數，�
   await db.query("INSERT INTO service_health(name,ok,detail) VALUES('triage',true,'最近一次判讀成功')");
   const reading = async () => (await systemHealth(db)).find(r => r.name === "triage");
   expect(await reading()).toMatchObject({ ok: false, detail: expect.stringMatching(/1 個群組.*1 則/) });
-  await db.query("UPDATE service_health SET ok=false,detail='判讀額度暫停（429）' WHERE name='triage'");
+  await db.query("UPDATE service_health SET ok=false,detail='判讀額度暫停（429）',probe_info=jsonb_build_object('triageReading','control') WHERE name='triage'");
   expect((await reading())?.detail).toMatch(/429.*1 個群組/);
   expect((await state()).groups.find((g: { id: string }) => g.id === group).triage_last_stop).toBeNull();
+});
+
+it("舊版共用健康讀數含例外原文時，不會將它當成這次停止的原因", async () => {
+  await db.query("UPDATE groups SET triage_failures=3");
+  await db.query("INSERT INTO service_health(name,ok,detail) VALUES('triage',false,$1)", [exception]);
+  safe((await state()).health);
 });
 
 it.each([409, 429])("控制流程 %i 保留訊息與原有失敗次數", async status => {

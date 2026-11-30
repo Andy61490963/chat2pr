@@ -1,3 +1,5 @@
+import { TriageFailure, countSources, modelFailure, recordTriageFailure } from "./triage-diagnostic.js";
+import type { TriageDiagnostic, TriageStage } from "../shared/triage-diagnostic.js";
 import { loadChatImage } from "./chat-image.js";
 import { attachedTo, documentsPerTask, hasDocumentText, loadChatDocument } from "./chat-document.js";
 import { Assumptions, Question, clarifyDecision } from "./clarification.js";
@@ -181,6 +183,26 @@ const isTeamConversation = (d: TriageDecision) =>
     d.noTaskReason === "undecided_discussion");
 const classifierSchema = (messages: Message[]) =>
   messages.some((m) => m.image) ? VisionDecisions : Decisions;
+function readClassification(text: string, messages: Message[], envelope = false): Classification {
+  try {
+    const json: unknown = JSON.parse(text);
+    return parseClassification(envelope ? JSON.parse(z.object({ final: z.string() }).parse(json).final) : json, messages);
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof z.ZodError) throw new TriageFailure("invalid_output");
+    throw error;
+  }
+}
+
+async function prepareModelImage(message: Message) {
+  try {
+    return await modelImageContent(message.image!, message.image_mime!);
+  } catch (error) {
+    if (error instanceof AppError && [413, 422].includes(error.statusCode))
+      throw new TriageFailure(error.statusCode === 413 ? "image_size" : "image_format", error.statusCode);
+    throw error;
+  }
+}
+
 function parseClassification(
   raw: unknown,
   messages: Message[],
@@ -193,7 +215,8 @@ function parseClassification(
       .sort();
     const actual = parsed.imageObservations.map((o) => o.sourceId).sort();
     if (JSON.stringify(expected) !== JSON.stringify(actual))
-      throw new AppError(422, "圖片觀察未完整對應本批來源");
+      throw new TriageFailure("image_observations", 422, "圖片觀察未完整對應本批來源",
+        countSources(messages.filter(m => expected.includes(m.id) && !actual.includes(m.id))));
     return Object.assign(parsed.decisions, {
       observations: parsed.imageObservations,
     });
@@ -252,7 +275,7 @@ export class OpenAIClassifier implements Classifier {
   constructor(private budget: Budget) {}
   async classify(input: Parameters<Classifier["classify"]>[0]) {
     const key = secrets().openaiKey;
-    if (!key) throw new AppError(503, "OpenAI 尚未設定新的 API 金鑰");
+    if (!key) throw new TriageFailure("model_config", 503, "OpenAI 尚未設定新的 API 金鑰");
     const reservation = input.reservation;
     if (!reservation) throw new AppError(409, "API 模式需要預留額度");
     await this.budget.allowed(reservation);
@@ -284,7 +307,7 @@ export class OpenAIClassifier implements Classifier {
     ];
     for (const m of input.messages)
       if (m.image) {
-        const modelImage = await modelImageContent(m.image, m.image_mime!);
+        const modelImage = await prepareModelImage(m);
         content.push(
           { type: "input_text", text: `以下圖片屬於訊息 ${m.id}` },
           {
@@ -309,12 +332,15 @@ export class OpenAIClassifier implements Classifier {
         0,
       );
     const rate = prices[input.model];
-    if (!rate) throw new AppError(422, "模型沒有估算費率");
+    if (!rate) throw new TriageFailure("model_config", 422, "模型沒有估算費率");
     const estimate =
       ((inputUpper * rate.input + 6000 * rate.output) *
         (input.model === "gpt-6.1-sol" && inputUpper > 272000 ? 2 : 1)) /
       1e6;
-    await this.budget.resize(reservation, estimate);
+    await this.budget.resize(reservation, estimate).catch(error => {
+      if (error instanceof AppError && error.statusCode === 422) throw new TriageFailure("input_budget", 422, error.message);
+      throw error;
+    });
     let settled = false,
       attempted = true;
     try {
@@ -344,10 +370,7 @@ export class OpenAIClassifier implements Classifier {
         );
         settled = true;
       }
-      return parseClassification(
-        JSON.parse(response.output_text),
-        input.messages,
-      );
+      return readClassification(response.output_text, input.messages);
     } catch (e) {
       if (
         e instanceof OpenAI.APIError &&
@@ -355,7 +378,7 @@ export class OpenAIClassifier implements Classifier {
         [400, 401, 403, 404, 429].includes(e.status)
       )
         attempted = false;
-      throw e;
+      throw modelFailure(e);
     } finally {
       if (attempted && !settled)
         await this.budget.charge(reservation, input.model, inputUpper, 0, 6000);
@@ -388,6 +411,7 @@ export class CodexClassifier implements Classifier {
       exitCode: number;
       stdout: string;
       stderr: string;
+      upstreamFailure?: unknown;
     }>(
       "ai",
       {
@@ -404,10 +428,7 @@ export class CodexClassifier implements Classifier {
             input.messages
               .filter((m) => m.image)
               .map(async (m) => {
-                const modelImage = await modelImageContent(
-                  m.image!,
-                  m.image_mime!,
-                );
+                const modelImage = await prepareModelImage(m);
                 return {
                   id: m.id,
                   mime: modelImage.mime,
@@ -426,18 +447,14 @@ export class CodexClassifier implements Classifier {
         },
       },
       300000,
-    );
+    ).catch(error => { throw modelFailure(error); });
     if (result.exitCode !== 0) {
       if (subscriptionLimited(result.stderr))
         throw new AppError(429, "Codex 訂閱額度已達上限，訊息已保留");
-      throw new Error(
-        `Codex 需求辨識失敗：${redact(result.stderr).slice(-800)}`,
-      );
+      const failure = new Error("Codex 需求辨識失敗");
+      throw modelFailure(Object.assign(failure, { upstreamFailure: result.upstreamFailure }));
     }
-    return parseClassification(
-      JSON.parse(JSON.parse(result.stdout).final),
-      input.messages,
-    );
+    return readClassification(result.stdout, input.messages, true);
   }
 }
 export const subscriptionLimited = (stderr: string) =>
@@ -511,19 +528,10 @@ export class Triage {
     private retrieval = new Retrieval(db),
   ) {}
   async process(groupId: string, scheduled = false) {
-    const snapshot = await this.db.settingsSnapshot();
-    const s = snapshot.value;
-    if (s.paused || s.triage_paused) return;
-    const group = await this.db.one<Group>("SELECT * FROM groups WHERE id=$1", [
-      groupId,
-    ]);
-    if (!group?.enabled || group.triage_failures >= 3) return;
-    const projects = await this.db.query<Project>(
-      "SELECT p.* FROM projects p JOIN group_projects gp ON gp.project_id=p.id WHERE gp.group_id=$1 AND p.enabled AND p.validated_at IS NOT NULL ORDER BY p.name",
-      [groupId],
-    );
-    if (!projects.length) return;
     const batchId = randomUUID();
+    const started = performance.now();
+    let stage: TriageStage = "collect";
+    const counts = { sources: countSources([]), suppliedImages: 0, imageBytes: 0, documentTexts: 0, omittedByCount: 0, omittedByBytes: 0 };
     // 每群組使用資料庫鎖，任務重送不會同時判讀相同訊息。
     const lock = await this.db.pool.connect();
     try {
@@ -534,6 +542,16 @@ export class Triage {
         )
       ).rows[0].locked;
       if (!acquired) return;
+      const snapshot = await this.db.settingsSnapshot();
+      const s = snapshot.value;
+      if (s.paused || s.triage_paused) return;
+      const group = await this.db.one<Group>("SELECT * FROM groups WHERE id=$1", [groupId]);
+      if (!group?.enabled || group.triage_failures >= 3) return;
+      const projects = await this.db.query<Project>(
+        "SELECT p.* FROM projects p JOIN group_projects gp ON gp.project_id=p.id WHERE gp.group_id=$1 AND p.enabled AND p.validated_at IS NOT NULL ORDER BY p.name",
+        [groupId],
+      );
+      if (!projects.length) return;
       // 排程後可能又收到一般需求，取得鎖後重新確認彙整時間。
       if (scheduled && !(await dueTriageGroups(this.db, groupId)).length)
         return;
@@ -541,6 +559,7 @@ export class Triage {
       const pending = await pendingTriageMessages(this.db, groupId, scheduled);
       if (!pending.length) return;
       // 各討論串可能開放給不同成員，判讀來源需與回覆目的地一致。
+      counts.sources = countSources(pending);
       const threadId = pending[0].discord_thread_id ?? null;
       // 只有明確引用的同群組訊息才能跟隨指令，不能把附近閒聊或其他群組的圖派工。
       const referenced = await this.db.query<Message>(
@@ -556,6 +575,7 @@ export class Triage {
         ],
       );
       const { roots: messages, attachments } = documentBatch(pending, referenced);
+      counts.sources = countSources(messages);
       messages.push(
         ...attachments.map((m) => ({
           ...m,
@@ -563,6 +583,7 @@ export class Triage {
           contextOrigin: "direct" as const,
         })),
       );
+      stage = "documents";
       let documentCount = 0;
       for (const message of messages) {
         if (message.type !== "document") continue;
@@ -572,11 +593,14 @@ export class Triage {
         } else {
           await loadChatDocument(this.db, this.line, message);
           if (!message.text && !message.document_error) return;
+          if (hasDocumentText(message)) counts.documentTexts++;
         }
       }
+      stage = "budget";
       const reservation =
         s.ai_mode === "api" ? await this.budget.reserve(0.15) : null;
       try {
+        stage = "retrieve";
         // 多專案時縮小每個專案的摘要，讓 AI 能比較所有候選儲存庫。
         const limit =
           projects.length > 1
@@ -707,10 +731,10 @@ export class Triage {
             (m) => Date.now() - new Date(m.received_at).getTime() >= 900000,
           )
           .map((m) => m.id);
-        let imageCount = 0,
-          imageBytes = 0;
+        stage = "images";
         for (const message of messages) {
-          if (message.type === "image" && imageCount >= imageLimits.count) {
+          if (message.type === "image" && counts.suppliedImages >= imageLimits.count) {
+            counts.omittedByCount++;
             message.image = null;
             message.text = "本批圖片超過上限，請拆分需求";
             continue;
@@ -730,15 +754,17 @@ export class Triage {
             }
           }
           if (message.image) {
-            if (imageBytes + message.image.length > imageLimits.bytes) {
+            if (counts.imageBytes + message.image.length > imageLimits.bytes) {
+              counts.omittedByBytes++;
               message.image = null;
               message.text = "本批圖片總容量超過上限，請拆分需求";
             } else {
-              imageCount++;
-              imageBytes += message.image.length;
+              counts.suppliedImages++;
+              counts.imageBytes += message.image.length;
             }
           }
         }
+        stage = "retrieve";
         const query = [
           messages
             .map((m) => m.text)
@@ -830,16 +856,18 @@ export class Triage {
             (h) => h.kind === "image" && h.id === m.id,
           );
           if (
-            imageCount >= imageLimits.count ||
-            imageBytes + m.image!.length > imageLimits.bytes ||
+            counts.suppliedImages >= imageLimits.count ||
+            counts.imageBytes + m.image!.length > imageLimits.bytes ||
             sourceHit?.source_hash !== imageHash(m.image!)
           ) {
+            if (counts.suppliedImages >= imageLimits.count) counts.omittedByCount++;
+            else if (counts.imageBytes + m.image!.length > imageLimits.bytes) counts.omittedByBytes++;
             omittedImageCandidates.push(m.id);
             continue;
           }
           messages.push({ ...m, contextOnly: true, contextOrigin: "rag" });
-          imageCount++;
-          imageBytes += m.image!.length;
+          counts.suppliedImages++;
+          counts.imageBytes += m.image!.length;
           const hit = lookup.hits.find(
             (h) => h.kind === "image" && h.id === m.id,
           );
@@ -904,6 +932,7 @@ export class Triage {
           quotedIds,
           threadId,
         );
+        stage = "model";
         const decisions = await this.classifier.classify({
           messages,
           context: {
@@ -947,6 +976,7 @@ export class Triage {
           effort: s.triage_effort,
           reservation,
         });
+        stage = "validate";
         if (
           decisions.some(
             (d) =>
@@ -954,7 +984,7 @@ export class Triage {
               !pendingItems.some((item) => item.id === d.relatedListItemId),
           )
         )
-          throw new AppError(422, "AI 引用了不屬於此批次的待挑選項目");
+          throw new TriageFailure("invalid_reference", 422, "AI 引用了不屬於此批次的待挑選項目");
         const contextIds = [
           ...new Set(decisions.flatMap((d) => d.contextSourceIds ?? [])),
         ];
@@ -964,7 +994,7 @@ export class Triage {
               !lookup.hits.some((h) => h.kind === "message" && h.id === id),
           )
         )
-          throw new AppError(422, "歷史文字引用不屬於本次合法候選");
+          throw new TriageFailure("invalid_reference", 422, "歷史文字引用不屬於本次合法候選");
         const selectedMessages = await this.db.query<Message>(
           "SELECT * FROM messages WHERE id=ANY($1) AND group_id=$2 AND type='text' AND NOT revoked AND text IS NOT NULL AND received_at>message_retention_cutoff()",
           [contextIds, groupId],
@@ -1040,7 +1070,7 @@ export class Triage {
                 !omittedImageCandidates.includes(id),
             )
           )
-            throw new AppError(422, "圖片引用不屬於可用來源");
+            throw new TriageFailure("invalid_reference", 422, "圖片引用不屬於可用來源");
           const ragIds = [
             ...new Set([
               ...messages
@@ -1070,7 +1100,7 @@ export class Triage {
                 (id) => ragIds.includes(id) && !requested.includes(id),
               )
             )
-              throw new AppError(422, "舊圖未明確選為需求來源");
+              throw new TriageFailure("invalid_reference", 422, "舊圖未明確選為需求來源");
           }
           const priorImage =
             /(?:昨天|前天|上次|之前|先前|剛才|剛剛|那張|這張|[一二三四五六七八九十\d]+天前)[^。\n]{0,24}(?:圖|照片)/.test(
@@ -1113,7 +1143,7 @@ export class Triage {
               messages.some((a) => a.id === id && a.contextOnly),
             )
           )
-            throw new AppError(422, "引用內容不能單獨觸發需求");
+            throw new TriageFailure("invalid_reference", 422, "引用內容不能單獨觸發需求");
           if (
             d.kind !== "ignore" &&
             d.sourceIds.some(
@@ -1122,8 +1152,9 @@ export class Triage {
                 !quoted.some((a) => a.id === id),
             )
           )
-            throw new AppError(422, "附件與觸發指令不相符");
+            throw new TriageFailure("invalid_reference", 422, "附件與觸發指令不相符");
         }
+        stage = "write";
         await this.apply(
           group,
           projects,
@@ -1145,27 +1176,21 @@ export class Triage {
               .map((p) => [p.id, p.branches]),
           ),
         );
-        await this.db.query(
-          "UPDATE groups SET triage_failures=0,triage_error=NULL,triage_retry_at=NULL WHERE id=$1",
-          [groupId],
-        );
+        return true;
       } finally {
         if (reservation) await this.budget.release(reservation);
       }
     } catch (e) {
       if (!(e instanceof AppError && [409, 429].includes(e.statusCode))) {
-        // 失敗後至少等 60 秒；排程與佇列重試都會重查此期限，避免五秒追問加速耗盡三次容錯。
-        const failure = await this.db.one<{ triage_failures: number }>(
-          "UPDATE groups SET triage_failures=triage_failures+1,triage_error=$2,triage_retry_at=now()+interval '60 seconds' WHERE id=$1 RETURNING triage_failures",
-          [groupId, "需求辨識失敗，請檢查服務狀態後重試"],
-        );
-        if (failure.triage_failures === 3)
-          await this.line.notify(
-            null,
-            "triage",
-            `triage:${groupId}:${batchId}`,
-            `群組「${group.name}」需求辨識連續失敗，已停止辨識並保留訊息，請到看板處理。`,
-          );
+        const known = e instanceof TriageFailure ? e : undefined;
+        const diagnostic: TriageDiagnostic = {
+          at: new Date().toISOString(), batchId, elapsedMs: Math.round(performance.now() - started),
+          stage: known?.stage ?? stage, code: known?.code ?? "unknown", ...counts,
+          ...(known?.missing && { missing: known.missing }),
+        };
+        await recordTriageFailure(this.db, this.line, groupId, diagnostic).catch(() => {
+          console.warn("群組判讀失敗診斷或通知無法寫入");
+        });
       }
       throw e;
     } finally {
@@ -1249,16 +1274,16 @@ export class Triage {
           "AGENTS.md 包含本次要求記住的專案規範，保留其他既有規範",
         ];
       }
-      Decision.parse(d);
+      if (!Decision.safeParse(d).success) throw new TriageFailure("invalid_output");
       adjustments.set(d, clarifyDecision(d));
       if (d.sourceIds.some((id) => !allowed.has(id)))
-        throw new AppError(422, "AI 引用了不屬於此批次的來源");
+        throw new TriageFailure("invalid_reference", 422, "AI 引用了不屬於此批次的來源");
       if (
         d.projectId &&
         !bound.has(d.projectId) &&
         !["request", "clarification"].includes(d.kind)
       )
-        throw new AppError(422, "AI 指定了此群組未綁定的專案");
+        throw new TriageFailure("invalid_reference", 422, "AI 指定了此群組未綁定的專案");
       // 引用了機器人的回答：以引用的任務為準，AI 沒有關聯或關聯到別題時都改正。
       const quotedOf = d.sourceIds
         .map((id) => quotedTask.get(id))
@@ -1268,8 +1293,9 @@ export class Triage {
       if (d.relatedTaskId) d.relatedListItemId = null;
       d.sourceIds.forEach((id) => covered.add(id));
     }
-    if ([...roots].some((id) => !covered.has(id)))
-      throw new AppError(422, "AI 未完整處理所有來源訊息，保留整批待重試");
+    const missing = messages.filter(m => !m.contextOnly && !covered.has(m.id));
+    if (missing.length)
+      throw new TriageFailure("missing_sources", 422, "AI 未完整處理所有來源訊息，保留整批待重試", countSources(missing));
     await this.db.transaction(async (c) => {
       const settings = (
         await c.query<{ value: Settings; revision: string }>(
@@ -1541,7 +1567,7 @@ export class Triage {
             !related ||
             (related.project_id && !bound.has(related.project_id))
           )
-            throw new AppError(422, "AI 指定了無效的關聯任務");
+            throw new TriageFailure("invalid_reference", 422, "AI 指定了無效的關聯任務");
         }
         if (d.kind === "duplicate" && related && !unsupported.length) {
           reviewedTasks.add(related.id);
@@ -2026,6 +2052,7 @@ export class Triage {
         group.id,
         [...deferred].some((id) => roots.has(id) && !discussions.has(id)),
       );
+      await c.query("UPDATE groups SET triage_failures=0,triage_error=NULL,triage_retry_at=NULL WHERE id=$1", [group.id]);
       if (incomplete.size)
         await this.db.audit(
           null,
