@@ -49,7 +49,7 @@ test("執行紀錄直接顯示代理失敗原因，四次重連被拒和其他�
   const events = drawer.getByRole("list", { name: "執行事件" });
   const observer = drawer.getByRole("region", { name: "Codex 執行紀錄" });
   await expect(
-    observer.getByText(/訂閱上游回應失敗（上游 HTTP 400）/),
+    observer.getByText(/訂閱上游拒絕了這次請求（上游 HTTP 400）/),
   ).toBeVisible();
   await expect(observer.getByText(/訂閱登入已失效或無法刷新/)).toHaveCount(0);
   const end = events

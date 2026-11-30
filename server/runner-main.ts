@@ -4,6 +4,7 @@ import { registerRunnerSecrets } from "./runner-secrets.js";
 import { registerRunnerAuth } from "./runner-auth.js";
 import Fastify from "fastify";
 import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -143,9 +144,12 @@ app.setErrorHandler(replyRunnerError);
 registerRunnerSecrets(app);
 const brokerPort = subscriptionBrokerPort();
 broker.registerRunnerProbe(app, brokerPort);
+const revision = spawnSync("git", ["rev-parse", "HEAD"], {
+  cwd: new URL("../", import.meta.url), encoding: "utf8", windowsHide: true,
+}).stdout?.trim();
 app.get("/health", async () => {
   await containers.docker.ping();
-  return { ok: true, instance: containers.instance, subscriptionBroker: "v1" };
+  return { ok: true, instance: containers.instance, subscriptionBroker: "v1", revision };
 });
 // 只確認執行器程序有回應，不碰 Docker：`/system` 逾時時，系統頁靠它分辨「執行器沒回應」與「Docker 沒回應」。
 // 一樣經過上面的 x-runner-key 驗證。

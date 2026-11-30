@@ -1,10 +1,10 @@
 // 一鍵部署：npm run deploy。只在部署目錄執行；說明見 README〈升級〉。
 // 用純 Node 撰寫，重裝相依套件時不會把自己正在使用的模組刪掉。
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deployPlan } from "./lib/deploy-plan.mjs";
+import { deployPlan, deployRevision, revisionCheck } from "./lib/deploy-plan.mjs";
 import { smokeHealth } from "./lib/smoke-health.mjs";
 import {
   bringHostBack,
@@ -91,10 +91,12 @@ async function request(url, options = {}) {
     return { status: 0, body: String(error?.cause?.code ?? error?.message) };
   }
 }
-const runnerHealth = () =>
-  request(`${runner}/health`, {
+const authenticatedRequest = (url) =>
+  request(url, {
     headers: { "x-runner-key": localSecrets().runnerSecret ?? "" },
   });
+const runnerHealth = () => authenticatedRequest(`${runner}/health`);
+const appRevision = () => authenticatedRequest(`${app}/internal/deploy/revision`);
 async function until(check, seconds) {
   const deadline = Date.now() + seconds * 1000;
   for (;;) {
@@ -167,7 +169,7 @@ function stopRunner() {
 
 // ── 冒煙測試 ────────────────────────────────────────────────────────
 
-async function smoke(readyAt) {
+async function smoke(expected, readyAt) {
   step("冒煙測試");
   const results = [];
   const add = (name, ok, detail, warning = false) =>
@@ -211,6 +213,10 @@ async function smoke(readyAt) {
   );
 
   const runnerState = await runnerHealth();
+  for (const [name, response] of [["app", await appRevision()], ["執行器", runnerState]]) {
+    const check = revisionCheck(name, response, expected);
+    add(`${name} 版本`, check.ok, check.detail);
+  }
   let instance = "";
   try {
     instance = JSON.parse(runnerState.body).instance ?? "";
@@ -305,10 +311,6 @@ function prepare() {
   run("git", ["fetch", "origin", "--prune"]);
   const before = git("rev-parse", "HEAD");
   const after = git("rev-parse", target);
-  if (before === after && !flag("--rebuild") && !flag("--restart-host")) {
-    console.log(`  已經是最新版本（${after.slice(0, 7)}），只執行冒煙測試。`);
-    return undefined;
-  }
   if (before !== after) {
     console.log(
       git("log", "--oneline", "--no-decorate", `${before}..${after}`),
@@ -320,15 +322,12 @@ function prepare() {
 }
 
 /** 第二階段：由更新後的指令檔執行，確保建置與重啟的步驟跟著新版走。 */
-async function apply(before) {
-  const changed = git("diff", "--name-only", before, "HEAD")
+async function apply(before, expected) {
+  const changed = (before ? git("diff", "--name-only", before, expected) : git("ls-files"))
     .split(/\r?\n/)
     .filter(Boolean);
   const plan = deployPlan(changed, { restartHost: flag("--restart-host") });
-  const short = (sha) => sha.slice(0, 7);
-  console.log(
-    `\n${short(before)} → ${short(git("rev-parse", "HEAD"))}，${changed.length} 個檔案有變更。`,
-  );
+  console.log(`\n部署 ${expected.slice(0, 7)}：${before ? `自上次成功部署以來有 ${changed.length} 個檔案變更` : "沒有可用的成功紀錄，執行完整部署"}。`);
   if (!windows) console.log("  非 Windows 主機：主機程序請自行重啟。");
   // 舊版開機排程工作直接執行 node.exe，會開出可見的主控台視窗；視窗被關掉時
   // 監督程序、執行器與通道會一起被結束。偵測到就改註冊為無視窗執行並重啟主機程序。
@@ -364,7 +363,7 @@ async function apply(before) {
     }
     if (plan.install || !existsSync("node_modules")) {
       step("安裝相依套件");
-      run("npm", ["ci"], { shell: true, what: "npm ci" });
+      run("npm", ["ci", "--fetch-retries=4", "--fetch-retry-maxtimeout=120000", "--fetch-timeout=600000"], { shell: true, what: "npm ci" });
     }
     step("建置工作映像（沒有變更時直接使用快取）");
     run("docker", [
@@ -409,7 +408,7 @@ async function apply(before) {
         ".",
       ]);
     step("建置並重啟服務容器");
-    run("docker", ["compose", "--profile", "full", "build"]);
+    run("docker", ["compose", "--profile", "full", "build", "--build-arg", `DEPLOY_REVISION=${expected}`]);
     const up = () =>
       spawnSync("docker", ["compose", "--profile", "full", "up", "-d"], {
         cwd: root,
@@ -462,10 +461,32 @@ async function apply(before) {
       }
     }, 90);
   }
-  await smoke(readyAt);
   if (plan.workerChanged)
     console.log("\n工作映像有更新：到看板「專案」頁對受影響的專案重新驗證。");
-  console.log(`\n部署完成：${short(git("rev-parse", "HEAD"))}`);
+  return readyAt;
+}
+
+async function deploy(expected) {
+  const file = ".local/deployed-revision";
+  const value = existsSync(file) ? readFileSync(file, "utf8").trim() : "";
+  const recorded = /^[0-9a-f]{40}$/.test(value) && capture("git", ["cat-file", "-t", value]) === "commit" ? value : undefined;
+  await deployRevision({
+    target: expected, recorded, force: flag("--rebuild") || flag("--restart-host"),
+    current: async () => {
+      const [appHealth, hostHealth] = await Promise.all([appRevision(), runnerHealth()]);
+      const matches = revisionCheck("app", appHealth, expected).ok && revisionCheck("執行器", hostHealth, expected).ok;
+      if (matches) console.log(`執行中的服務已是 ${expected.slice(0, 7)}，只執行冒煙測試。`);
+      return matches;
+    },
+    clear: () => rmSync(file, { force: true }),
+    apply: () => apply(recorded, expected),
+    smoke: (readyAt) => smoke(expected, readyAt),
+    record: () => {
+      writeFileSync(`${file}.tmp`, expected);
+      renameSync(`${file}.tmp`, file);
+    },
+  });
+  console.log(`\n部署完成：${expected.slice(0, 7)}`);
 }
 
 if (flag("--help") || flag("-h")) {
@@ -488,26 +509,22 @@ try {
       "這個目錄沒有 .local/secrets.json，不是部署目錄。開發用的工作目錄不能執行部署。",
     );
   const resume = args.indexOf("--after");
-  if (flag("--smoke-only")) await smoke();
-  else if (resume >= 0) await apply(args[resume + 1]);
+  if (flag("--smoke-only")) await smoke(git("rev-parse", "HEAD"));
+  else if (resume >= 0) await deploy(git("rev-parse", "HEAD"));
   else {
     const before = prepare();
-    if (before === undefined) await smoke();
-    else {
-      // 程式已經換成新版：重新載入指令檔，後半段照新版的步驟執行。
-      const next = spawnSync(
-        process.execPath,
-        [script, "--after", before, ...args],
-        { cwd: root, stdio: "inherit" },
-      );
-      process.exit(next.status ?? 1);
-    }
+    // 程式已經換成新版：重新載入指令檔，後半段照新版的步驟執行。
+    const next = spawnSync(process.execPath, [script, "--after", before, ...args], {
+      cwd: root, stdio: "inherit",
+    });
+    if (next.status === null) stop("無法完成第二階段部署");
+    process.exit(next.status);
   }
 } catch (error) {
-  if (!(error instanceof Stop)) throw error;
-  console.error(`\n✘ ${error.message}`);
+  console.error(`\n✘ ${error instanceof Stop ? error.message : "無法完成部署檢查，請確認設定檔格式與部署目錄的讀寫權限。"}`);
+  console.error("排除原因後，重跑 `npm run deploy` 會接著完成。");
   // 第二階段已經動到服務：失敗時說清楚目前哪些東西停著、怎麼恢復（#250）。
-  if (windows && args.includes("--after")) {
+  if (error instanceof Stop && windows && args.includes("--after")) {
     console.error("\n目前狀態：");
     const advice = hostStateAdvice({
       supervisor: supervisorRunning(),

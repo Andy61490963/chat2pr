@@ -100,6 +100,28 @@ async function fixture(
 }
 describe("訂閱上游診斷的白名單", () => {
   it.each([
+    ["明確的錯誤代碼", 400, { code: "invalid_request_error" }, true],
+    ["已知型別搭配未知代碼", 422, { code: "unknown", type: "invalid_request_error" }, true],
+    ["只有訊息恰為錯誤代碼", 400, { message: "invalid_request_error" }, false],
+    ["未列入清單的代碼", 403, { code: "other" }, false],
+    ["本文超過大小上限", 400, { type: "invalid_request_error", message: "甲".repeat(3000) }, false],
+  ] as const)("上游拒絕請求時，看板與群組說明原因和下一步且不重試：%s", async (_label, status, error, known) => {
+    const marker = "SyntheticBody123";
+    const f = await fixture({ credentials: async () => identity, upstreamFetch: async () =>
+      Response.json({ error: { ...error, detail: marker } }, { status }) });
+    expect((await f.send()).body).not.toContain(marker);
+    const failure = f.lease.failure();
+    const notice = classifyFailure("", "code", "task", undefined, failure);
+    for (const text of [failureNotice(notice), groupFailureText(notice)]) {
+      expect(text).toContain(known ? "上游不接受這次請求的內容或參數" : "上游拒絕了這次請求");
+      expect(text).toContain("執行紀錄");
+      expect(text).toContain(`HTTP ${status}`);
+      expect(text).not.toContain(marker);
+    }
+    expect(taskRetryDelays("transient", failure)).toEqual([]);
+    expect((await f.send()).statusCode).toBe(403);
+  });
+  it.each([
     ["代碼指出模型不存在", { code: "model_not_found", message: identity.accessToken }, true],
     ["訊息恰為模型不存在代碼", { message: "model_not_found" }, true],
     ["一般說明恰好提及代碼", { message: `model_not_found ${identity.accessToken}` }, false],
@@ -840,7 +862,7 @@ const taskRetryCases = {
   model_denied: [], model_unavailable: [], invalid_request: [], invalid_tools: [],
   tool_denied: [], tool_limit: [], tool_choice_denied: [], phase_deadline: [],
   phase_cancelled: [30], concurrent_request: [30], usage_limit: [], request_limit: [],
-  upstream_http: [30], connection: [30, 180], redirect: [30], auth: [], quota: [],
+  upstream_http: [30], upstream_invalid_request: [], connection: [30, 180], redirect: [30], auth: [], quota: [],
   quota_unavailable: [], missing_body: [30], invalid_stream: [30, 180], response_limit: [],
   frame_limit: [30], invalid_event: [30], stream_error: [30], invalid_usage: [30],
   duplicate_completion: [30], output_limit: [], stream_interrupted: [30, 180], protected_data: [],

@@ -5,7 +5,7 @@ FROM node:24-bookworm-slim AS build
 WORKDIR /app
 # 與服務映像相同的前兩層，可以共用建置快取。
 COPY package*.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci --fetch-retries=4 --fetch-retry-maxtimeout=120000 --fetch-timeout=600000
 COPY server ./server
 COPY shared ./shared
 RUN npx esbuild server/check-agent.ts server/check-forwarder.ts \
@@ -20,5 +20,5 @@ COPY --from=build /out /opt/check
 USER 1000:1000
 # 改了 server/check-agent.ts、server/check-forwarder.ts 及其引用的程式或本檔時，同步提高這裡與 server/check-environments.ts 的 CHECK_REV。
 # 映像標籤不能用 io.agentflow.check：容器會繼承映像標籤，那是檢查容器記錄所屬檢查的標籤。
-LABEL io.agentflow.check-image="v1" io.agentflow.check-rev="2026-11-14.1"
+LABEL io.agentflow.check-image="v1" io.agentflow.check-rev="2026-11-30.1"
 CMD ["node", "/opt/check/agent.cjs"]
