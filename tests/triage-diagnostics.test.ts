@@ -271,6 +271,21 @@ it.each([
   safe(g.triage_recent);
 });
 
+it.each([
+  [429, "model_rate_limit"],
+  [409, "model_conflict"],
+] as const)("模型服務回覆 HTTP %i 時保留狀態與既有佇列失敗行為", async (status, code) => {
+  await mixedBatch();
+  await db.query("UPDATE groups SET first_pending_at=now()-interval '6 minutes'");
+  vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: { message: exception } }),
+    { status, headers: { "Content-Type": "application/json" } }));
+  await expect(runTriageJob(db, service(new OpenAIClassifier(new Budget(db))), group)).rejects.toThrow();
+  const admin = await state();
+  expect(admin.groups[0]).toMatchObject({ triage_failures: 1, triage_pending: 24, triage_recent: [{ stage: "model", code }] });
+  expect(admin.health.find((h: { name: string }) => h.name === "triage").detail).toContain(String(status));
+  safe([admin.groups[0], admin.health]);
+});
+
 it("批次容量超限只省略圖檔；模型漏掉該來源時仍記漏判與容量數量", async () => {
   await ingest(Array.from({ length: 4 }, (_, i) => ({ id: "pic" + i, type: "image" })));
   await db.query("UPDATE messages SET image=decode(repeat('00',8*1024*1024),'hex'),image_mime='image/png'");
