@@ -449,13 +449,13 @@ async function memory(c: Context) {
       assert(v.task.status === "queued" && !v.runs.length, "回升後跳過穩定期");
       const { health } = z
         .object({
-          health: z.array(
-            z.object({ name: z.string(), ok: z.boolean(), recovering_since: z.string().nullable() }),
-          ),
+          health: z.array(z.looseObject({ name: z.string() })),
         })
         .parse(await ctx.admin("GET", "/api/state"));
-      const h = health.find((row) => row.name === "host_resources");
-      if (!h?.recovering_since || h.ok) return undefined;
+      const host = health.find((row) => row.name === "host_resources");
+      if (!host) return undefined;
+      const h = z.object({ ok: z.boolean(), recovering_since: z.string().nullable() }).parse(host);
+      if (!h.recovering_since || h.ok) return undefined;
       const time = Date.parse(h.recovering_since);
       assert(time >= releasedAt, "看板回報的回升起點早於解除低讀數");
       return time;

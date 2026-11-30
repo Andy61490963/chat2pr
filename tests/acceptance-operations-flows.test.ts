@@ -356,7 +356,8 @@ it.each([true, false])("F17 低讀數不派工、通過穩定期才接受有回�
   f.ctx.admin.mockImplementation(async (m, p, b) => {
     if (p === "/api/state" && since)
       return Object.assign({}, await read(m, p, b), {
-        health: [{ name: "host_resources", ok: false, recovering_since: new Date(since).toISOString() }],
+        health: [{ name: "codex", ok: false, inferenceStatus: "unknown" },
+          { name: "host_resources", ok: false, recovering_since: new Date(since).toISOString() }],
       });
     if (p === "/api/capacity")
       return {
