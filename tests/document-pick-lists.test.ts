@@ -1,6 +1,6 @@
 import { quickApproval } from "../src/app/review-queue-list.js";
 import type { State } from "../src/app/shared.js";
-import { revokePickSource } from "../server/pick-lists.js";
+import { matchingPickLists, revokePickSource } from "../server/pick-lists.js";
 import { taskDocuments } from "../server/chat-document.js";
 import { readFile } from "node:fs/promises";
 import { recordContextEvidence } from "../server/task-context.js";
@@ -1731,4 +1731,27 @@ it.each(["建立清單","加入不同文件根的清單"])("%s時回覆鏈的指
   expect(tasks).toHaveLength(0);
   expect(pickLists.map(l=>l.items.length)).toEqual([mode==="建立清單"?3:6]);
   expect(await db.query("SELECT text FROM notifications WHERE group_id='group-a' ORDER BY created_at")).toEqual([{text:"收到 3 項待辦，管理者挑選後才會開始處理。"}]);
+});
+
+it.each(["文字","文件"])("%s根依來源類型追加，可讀與到期適用相同規則",async(kind)=>{
+  if(kind==="文件") await lineDocument();
+  else await lineMessage({id:"spec",type:"text",text:"範例清單"});
+  await lineMessage({id:"shared",type:"text",text:"共同文字說明"});
+  await processGroup("group-a",async()=>[request(titles[0],"spec","shared"),request(titles[1],"spec"),request(titles[2],"spec")]);
+  const [list]=(await state()).pickLists;
+  for (const [i,status] of ["可讀","到期"].entries()){
+    if(status==="到期") await db.query("UPDATE messages SET received_at=message_retention_cutoff() WHERE id='spec'");
+    const id="extra"+i;
+    await lineMessage({id,type:"text",text:"另外調整頁尾",quotedMessageId:"shared"});
+    await processGroup("group-a",async()=>[request("另外調整頁尾"+i,id)]);
+    const snapshot=await state();
+    expect.soft(snapshot.pickLists[0].items.length,status).toBe(3+(kind==="文件"?i+1:0));
+    expect.soft(snapshot.tasks.length,status).toBe(kind==="文件"?0:i+1);
+  }
+  await lineMessage({id:"outside",type:"text",text:"獨立需求"});
+  await processGroup("group-a",async()=>[request("獨立需求","outside")]);
+  expect((await state()).tasks.map(t=>t.title)).toContain("獨立需求");
+  expect(await matchingPickLists(db.pool,"group-a","範例討論串",["shared"])).toEqual([]);
+  expect((await matchingPickLists(db.pool,"group-a",null,["shared"])).map(l=>l.root_id)).toEqual(["spec"]);
+  expect((await state()).pickLists[0].id).toBe(list.id);
 });
