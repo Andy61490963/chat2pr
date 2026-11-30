@@ -68,6 +68,16 @@ export function PickListForm({
         <legend className="text-sm">
           勾選你要建立的任務，送出後這張清單就會結束。
         </legend>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="mt-2 min-h-11"
+          disabled={selected.length === list.items.length}
+          onClick={() => setSelected(list.items.map((item) => item.id))}
+        >
+          全選
+        </Button>
         <ul className="mt-2 divide-y">
           {list.items.map((item) => (
             <li key={item.id}>

@@ -13,6 +13,18 @@ const readableToken = `CASE WHEN NOT m.revoked AND m.received_at>message_retenti
   THEN m.content_revision::text || ':' || ${messageHash} END`;
 const selectedText = "e.phase='triage-selected' AND e.source_kind='message'";
 
+const adoptedDocument = `EXISTS (SELECT 1 FROM task_context_evidence e WHERE e.task_id=$3 AND e.version=$4
+  AND ${selectedText} AND e.mechanism='direct' AND e.source_id=m.id)`;
+export const nextDocumentStep = "，請結束這題，從新版文件重新提出。";
+
+// 任務詳情與修改需求回傳同一個失效原因。原先就讀不到的附件仍沿用既有缺漏處理。
+export const documentReviewHint = `CASE WHEN m.type='document' OR ${adoptedDocument} THEN
+  (CASE WHEN m.revoked THEN '來源訊息已撤回'
+        WHEN m.received_at<=message_retention_cutoff() THEN '來源訊息已到期'
+        WHEN (nullif(btrim(m.text),'') IS NULL OR m.document_error IS NOT NULL)
+          AND ${adoptedDocument} THEN '採用的來源正文無法讀取'
+   END) || '${nextDocumentStep}' END`;
+
 // 與畫面正文在同一列讀取。內容相同但已另行編輯也需要重新檢視。
 export const pendingSourceReview = `CASE WHEN EXISTS (
   SELECT 1 FROM task_context_evidence e WHERE e.task_id=$3 AND e.version=$4 AND ${selectedText}
@@ -27,19 +39,20 @@ export async function changedSourceHashes(
 ) {
   const { rows } = await c.query<{
     id: string;
+    review_hint: string | null;
     unavailable: string | null;
     old_hash: string | null;
     hash: string | null;
     token: string | null;
     selected: boolean;
   }>(
-    `SELECT s.id, CASE WHEN m.id IS NULL THEN '來源訊息不存在或不屬於此群組'
+    `SELECT s.id, ${documentReviewHint} AS review_hint, CASE WHEN m.id IS NULL THEN '來源訊息不存在或不屬於此群組'
        WHEN m.revoked THEN '來源訊息已撤回' WHEN m.received_at<=message_retention_cutoff() THEN '來源訊息已到期'
        END AS unavailable, e.source_id IS NOT NULL AS selected, e.source_hash AS old_hash,
        CASE WHEN e.source_id IS NOT NULL THEN ${messageHash} END AS hash,
        CASE WHEN e.source_id IS NOT NULL THEN ${readableToken} END AS token
      FROM unnest($1::text[]) s(id)
-     LEFT JOIN LATERAL (SELECT id,text,revoked,received_at,document_error,content_revision FROM messages
+     LEFT JOIN LATERAL (SELECT id,type,text,revoked,received_at,document_error,content_revision FROM messages
        WHERE id=s.id AND group_id=$2 ${lock ? "FOR SHARE" : ""}) m ON true
      LEFT JOIN task_context_evidence e ON e.task_id=$3 AND e.version=$4 AND e.source_id=s.id AND ${selectedText}
      ORDER BY s.id`,
@@ -47,6 +60,7 @@ export async function changedSourceHashes(
   );
   const changed = new Map<string, { token: string; hash: string }>();
   for (const source of rows) {
+    if (source.review_hint) throw new AppError(409, source.review_hint);
     if (source.unavailable)
       throw new AppError(409, source.unavailable + "，請重新確認需求");
     if (!source.selected) continue;

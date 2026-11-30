@@ -14,7 +14,7 @@ import {
 import { referencedSources } from "./retrieval.js";
 import { taskImageEvidence } from "./image-context.js";
 import { readReportImages } from "./query-report.js";
-import { confirmedSourceHashes, pendingSourceReview, readTaskContextEvidence } from "./task-context.js";
+import { confirmedSourceHashes, documentReviewHint, pendingSourceReview, readTaskContextEvidence } from "./task-context.js";
 import { memberNames } from "./line-members.js";
 import { z } from "zod";
 import {
@@ -686,6 +686,7 @@ export class Tasks {
         SourceMessage & { user_id: string | null; quoted_id: string | null }
       >(
         `SELECT id,type,quoted_id,received_at,${pendingSourceReview} AS "reviewToken",
+          ${documentReviewHint} AS "reviewHint",
           CASE
             WHEN revoked THEN 'revoked'
             WHEN received_at>message_retention_cutoff() THEN 'readable'

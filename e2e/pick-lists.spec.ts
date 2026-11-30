@@ -186,23 +186,35 @@ test("全部不做可以返回清單，也可以一次結束", async ({ page }) 
 });
 
 test("手機可全選追加後的二十五項並一次建立", async ({ page }) => {
-  const items = Array.from({ length: 25 }, (_, i) => ({ ...list.items[0], id: String(i), title: `範例需求 ${i + 1}` }));
+  const items = Array.from({ length: 25 }, (_, i) => ({
+    ...list.items[0],
+    id: String(i),
+    title: `範例需求 ${i + 1}`,
+  }));
   const expanded = { ...list, version: 3, items };
   await page.setViewportSize({ width: 375, height: 812 });
   await mockDashboard(page, { state: { tasks: [], pickLists: [expanded] } });
   await page.route(`**/api/pick-lists/${list.id}/resolve`, async (route) => {
-    expect(route.request().postDataJSON()).toEqual({ version: 3, itemIds: items.map((i) => i.id) });
-    await page.route("**/api/state?*", (r) => r.fulfill({json:{...defaultState, pickLists:[], tasks:[]}}));
-    await route.fulfill({ json: {created:25} });
+    expect(route.request().postDataJSON()).toEqual({
+      version: 3,
+      itemIds: items.map((i) => i.id),
+    });
+    await page.route("**/api/state?*", (r) =>
+      r.fulfill({ json: { ...defaultState, pickLists: [], tasks: [] } }),
+    );
+    await route.fulfill({ json: { created: 25 } });
   });
   await page.goto("/");
-  await page.getByRole("list", {name:"待決策佇列"}).getByRole("button", {name:/範例需求 1/}).click();
-  const card = page.getByRole("article", {name:"待挑選清單"});
-  const all = card.getByRole("button", {name:"全選", exact:true});
+  await page
+    .getByRole("list", { name: "待決策佇列" })
+    .getByRole("button", { name: /範例需求 1/ })
+    .click();
+  const card = page.getByRole("article", { name: "待挑選清單" });
+  const all = card.getByRole("button", { name: "全選", exact: true });
   await all.focus();
   await page.keyboard.press("Enter");
-  await expect(card.getByRole("checkbox", {checked:true})).toHaveCount(25);
-  await card.getByRole("button", {name:"建立選取的任務"}).click();
+  await expect(card.getByRole("checkbox", { checked: true })).toHaveCount(25);
+  await card.getByRole("button", { name: "建立選取的任務" }).click();
   await expect(card).toHaveCount(0);
   await expect(page.getByText("已建立 25 張待確認任務")).toBeVisible();
 });

@@ -32,7 +32,8 @@ import { suggestUnboundProjects } from "./project-suggestions.js";
 import { recordContextEvidence } from "./task-context.js";
 import {
   pendingPickItems,
-  pickRoots,
+  matchingPickLists,
+  pickGroups,
   savePickList,
   updatePickItem,
   type PickItem,
@@ -984,7 +985,6 @@ export class Triage {
             contextOrigin: "rag" as const,
           })),
         );
-        const citations = new Map(decisions.map((d) => [d, [...d.sourceIds]]));
         // 即使模型只回傳指令 ID，也一併保存明確引用的附件，供派工與撤回檢查。
         for (const d of decisions) {
           // 同事分工與未定案討論不因引用或附件不清楚而轉成補問。
@@ -1143,7 +1143,6 @@ export class Triage {
               .filter((p) => p.branches)
               .map((p) => [p.id, p.branches]),
           ),
-          citations,
         );
         await this.db.query(
           "UPDATE groups SET triage_failures=0,triage_error=NULL,triage_retry_at=NULL WHERE id=$1",
@@ -1187,7 +1186,6 @@ export class Triage {
     settingsRevision?: string,
     routingSources: RoutingSource[] = [],
     branchCatalogs: Record<string, BranchCatalog> = {},
-    citations = new Map<TriageDecision, string[]>(),
   ) {
     // 直接呼叫 apply 也在入口固定版本；正式 process 使用開始判讀時的同一份快照。
     const expectedRevision =
@@ -1352,14 +1350,8 @@ export class Triage {
         throw new AppError(409, "來源訊息已改變，重新彙整");
       await saveImageObservations(c, messages, observations);
       const openLists = group.trigger_mode === "auto"
-        ? (await c.query<{ root_id: string }>(
-            "SELECT root_id FROM pick_lists WHERE group_id=$1 AND closed_at IS NULL AND root_id=ANY($2)",
-            [group.id, [...allowed]],
-          )).rows
-        : [];
-      const pickByDecision = pickRoots(
-        group.trigger_mode, messages, decisions, citations, new Set(openLists.map(l => l.root_id)),
-      );
+        ? await matchingPickLists(c, group.id, threadId, [...allowed]) : [];
+      const pickByDecision = pickGroups(group.trigger_mode, messages, decisions, openLists);
       const documentEvidence = new Map(messages.filter(hasDocumentText).map((m) => [m.id, {
         mechanism: "direct" as const,
         source_kind: "message" as const,
@@ -1412,9 +1404,10 @@ export class Triage {
           );
       };
       for (const d of decisions) {
-        const pickRoot = pickByDecision.get(d);
-        const sourceIds = pickRoot && !documentEvidence.size
-          ? [...new Set([pickRoot, ...d.sourceIds])]
+        const pick = pickByDecision.get(d);
+        const pickRoot = pick?.root;
+        const sourceIds = pick?.textRoot
+          ? [...new Set([pick.textRoot, ...d.sourceIds])]
           : d.sourceIds;
         const documents = sourceIds.flatMap(id => documentEvidence.get(id) ?? []);
         const unsupported = messages.filter(

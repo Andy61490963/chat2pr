@@ -309,7 +309,8 @@ export function TaskReviewPanel({
   const reviewKey = JSON.stringify([t.id, t.version, sourceReview]);
   const [checkedReview, setCheckedReview] = useState<string | null>(null);
   const reviewed = sourceReview.length > 0 && checkedReview === reviewKey;
-  const canSaveSources = !sourceReview.length || (admin && reviewed);
+  const unavailableSource = detail.sources.find((source) => source.reviewHint);
+  const canSaveSources = !unavailableSource && (!sourceReview.length || (admin && reviewed));
   const amendDirty =
     canAmend && (summary !== base.summary || acceptance !== base.acceptance || reviewed);
   useUnsaved("task", amendDirty);
@@ -503,6 +504,7 @@ export function TaskReviewPanel({
               <p className={cn("whitespace-pre-wrap wrap-anywhere", inWorkbench && "order-1 w-full")}>
                 {previewSources && preview !== text ? preview.trimEnd() + "…" : text}
               </p>
+              {m.reviewHint && <p className="order-1 w-full text-sm text-warn">{m.reviewHint}</p>}
               {m.has_image && m.availability === "readable" && (
                 inWorkbench ? (
                   <a
@@ -1496,11 +1498,12 @@ export function TaskReviewPanel({
                   </Button>
                 </p>
               )}
+              {unavailableSource && <p className="text-sm text-warn">{unavailableSource.reviewHint}</p>}
               {reviewSources.length > 0 && (
                 <fieldset className="flex flex-col gap-2">
                   <legend className="text-sm font-medium">來源已變更，請檢視目前正文</legend>
                   <div role="region" aria-label="變更後的來源正文" tabIndex={0}
-                    className="flex max-h-40 flex-col gap-2 overflow-y-auto rounded-md bg-muted px-2 py-1.5 focus-visible:ring-2 focus-visible:ring-ring">
+                    className="flex max-h-40 flex-col gap-2 overflow-y-auto rounded-md bg-muted px-2 py-1.5 focus-visible:focus-frame">
                     {reviewSources.map((source) => (
                       <p key={source.id} className="whitespace-pre-wrap wrap-anywhere text-sm">{source.text}</p>
                     ))}

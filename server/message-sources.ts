@@ -1,4 +1,5 @@
 import type { Database, DbClient } from "./db.js";
+import { nextDocumentStep } from "./task-context.js";
 import { revokePickSource } from "./pick-lists.js";
 
 /** 聊天室及任務來源共用同一份文件預覽；呼叫端先檢查來源可見性。 */
@@ -18,8 +19,11 @@ export async function invalidateMessageSources(
   change: "撤回" | "編輯",
 ) {
   for (const id of ids) await revokePickSource(c, group, id);
-  const { rows: affected } = await c.query<{ id: string; status: string }>(
-    "SELECT id,status FROM tasks WHERE group_id=$1 AND source_ids && $2::text[] ORDER BY id FOR UPDATE",
+  const { rows: affected } = await c.query<{ id: string; status: string; document: boolean }>(
+    `SELECT t.id,t.status,EXISTS (
+       SELECT 1 FROM messages m WHERE m.group_id=t.group_id AND m.id=ANY(t.source_ids)
+       AND m.id=ANY($2) AND m.type='document'
+     ) AS document FROM tasks t WHERE t.group_id=$1 AND t.source_ids && $2::text[] ORDER BY t.id FOR UPDATE OF t`,
     [group, ids],
   );
   for (const task of affected) {
@@ -37,7 +41,9 @@ export async function invalidateMessageSources(
          last_error=CASE WHEN $3::text IS NOT NULL THEN $3 ELSE last_error END,updated_at=now() WHERE id=$1`,
         [
           task.id,
-          `來源訊息已${change}，請重新確認需求`,
+          task.document
+            ? (change === "撤回" ? `來源訊息已撤回${nextDocumentStep}` : "來源文件已編輯，請查看目前的來源原文與處理方式")
+            : `來源訊息已${change}，請重新確認需求`,
           running ? `來源已${change}，執行中止並待重新審核` : null,
         ],
       );

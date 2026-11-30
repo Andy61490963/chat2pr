@@ -877,13 +877,30 @@ for (const width of [1440, 375]) {
   });
 }
 
-test("文件永久失效時，來源提示說明結束這題並重新提出", async ({page}) => {
+test("文件永久失效時，來源提示說明結束這題並重新提出", async ({ page }) => {
   const fixture = reviewWorkbenchFixture();
   const task = fixture.tasks[0];
   const source = fixture.details.get(task.id)!.sources[0];
-  Object.assign(source, {type:"document", text:null, availability:"revoked", revoked:true,
-    reviewHint:"來源訊息已撤回，請結束這題，從新版文件重新提出。"});
-  await openFixture(page,fixture);
+  Object.assign(source, {
+    type: "document",
+    text: null,
+    availability: "revoked",
+    revoked: true,
+    reviewHint: "來源訊息已撤回，請結束這題，從新版文件重新提出。",
+  });
+  await openFixture(page, fixture);
   await page.goto("/");
-  await expect(panel(page).getByText("來源訊息已撤回，請結束這題，從新版文件重新提出。")).toBeVisible();
+  const review = panel(page);
+  await expect(
+    review
+      .getByRole("region", { name: "來源原文" })
+      .getByText(source.reviewHint!),
+  ).toBeVisible();
+  await review.getByRole("button", { name: "修改這一題" }).click();
+  const form = review.locator("#amend-task");
+  await expect(form.getByText(source.reviewHint!)).toBeVisible();
+  await form.getByLabel("需求說明").fill("範例文件的新需求");
+  await expect(
+    form.getByRole("button", { name: "儲存為新版本" }),
+  ).toBeDisabled();
 });

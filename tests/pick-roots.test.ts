@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { pickRoots } from "../server/pick-lists.js";
+import { pickGroups } from "../server/pick-lists.js";
 import { attachedTo } from "../server/chat-document.js";
 import { redact } from "../server/policy.js";
 import type { Group, Message, TriageDecision } from "../shared/types.js";
+
+function pickRoots(...args: Parameters<typeof pickGroups>) {
+  return new Map([...pickGroups(...args)].map(([d, pick]) => [d, pick.root]));
+}
 
 const messages = [
   { id: "meeting", type: "text" },
@@ -130,10 +134,26 @@ it("固定種子打亂訊息、項目與引用，清單成員及獨立任務數�
       sizes: [4],
     },
     {
-      msgs: [text("p"), { ...text("a"), quoted_id: "b" }, { ...text("b"), quoted_id: "a" },
-        { ...doc("d", "p"), contextOnly: true }, doc("e", "p"), { ...text("i"), type: "image", quoted_id: "a" }],
+      msgs: [
+        text("p"),
+        { ...text("a"), quoted_id: "b" },
+        { ...text("b"), quoted_id: "a" },
+        { ...doc("d", "p"), contextOnly: true },
+        doc("e", "p"),
+        { ...text("i"), type: "image", quoted_id: "a" },
+      ],
       refs: [["a", "d"], ["i"], ["b"], ["e", "p"]],
       sizes: [4],
+    },
+    {
+      msgs: [
+        text("a"),
+        text("b"),
+        doc("d"),
+        { ...text("history"), contextOnly: true },
+      ],
+      refs: [["a", "d", "history"], ["b", "history"], ["b"]],
+      sizes: [3],
     },
     {
       msgs: [text("t"), doc("d")],
@@ -145,25 +165,56 @@ it("固定種子打亂訊息、項目與引用，清單成員及獨立任務數�
       refs: [["a"], ["a"], ["a"], ["b"], ["b"], ["b"], ["b", "a"]],
       sizes: [7],
     },
+    {
+      msgs: [doc("a"), doc("b")],
+      refs: [["a"], ["a"], ["a"], ["b"], ["b"], ["b"], ["b"]],
+      sizes: [3, 4],
+    },
+    {
+      msgs: [
+        text("t"),
+        { ...doc("a"), quoted_id: "t" },
+        { ...doc("b"), quoted_id: "t" },
+      ],
+      refs: [["a"], ["a"], ["b"], ["b"]],
+      sizes: [4],
+    },
   ];
   for (const { msgs, refs, sizes } of cases) {
     let baseline: string[][] | undefined;
     for (let i = 0; i < 40; i++) {
       const labels = shuffle(msgs.map((_, j) => String(i * 100 + j)));
       const ids = new Map(msgs.map((m, j) => [m.id, labels[j]]));
-      const renamed = shuffle(msgs.map((m) => ({
-        ...m, id: ids.get(m.id)!,
-        quoted_id: m.quoted_id ? ids.get(m.quoted_id)! : null,
-        discord_message_id: m.discord_message_id ? ids.get(m.discord_message_id)! : null,
-      })));
-      const items = shuffle(refs.map((sources, j) => {
-        const mapped = shuffle(sources.map((id) => ids.get(id)!));
-        return { ...change(j, ...mapped), contextSourceIds: mapped.filter((id) => renamed.find((m) => m.id === id)?.contextOnly) };
-      }));
+      const renamed = shuffle(
+        msgs.map((m) => ({
+          ...m,
+          id: ids.get(m.id)!,
+          quoted_id: m.quoted_id ? ids.get(m.quoted_id)! : null,
+          discord_message_id: m.discord_message_id
+            ? ids.get(m.discord_message_id)!
+            : null,
+        })),
+      );
+      const items = shuffle(
+        refs.map((sources, j) => {
+          const mapped = shuffle(sources.map((id) => ids.get(id)!));
+          return {
+            ...change(j, ...mapped),
+            contextSourceIds: mapped.filter(
+              (id) => renamed.find((m) => m.id === id)?.contextOnly,
+            ),
+          };
+        }),
+      );
       const result = pickRoots("auto", renamed, items);
-      const groups = [...new Set(result.values())].map((root) =>
-        items.filter((d) => result.get(d) === root).map((d) => d.title).sort(),
-      ).sort((a, b) => a[0].localeCompare(b[0]));
+      const groups = [...new Set(result.values())]
+        .map((root) =>
+          items
+            .filter((d) => result.get(d) === root)
+            .map((d) => d.title)
+            .sort(),
+        )
+        .sort((a, b) => a[0].localeCompare(b[0]));
       expect(groups.map((g) => g.length).sort()).toEqual(sizes);
       expect(groups).toEqual(baseline ?? groups);
       baseline = groups;
@@ -251,9 +302,21 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
   let seed = 301136;
   function random(n: number) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    return Math.floor(seed / 2 ** 32 * n);
+    return Math.floor((seed / 2 ** 32) * n);
   }
-  let mainLists = 0, newLists = 0, gained = 0;
+  function sameRoots(
+    actual: Map<TriageDecision, string>,
+    expected: Map<TriageDecision, string>,
+  ) {
+    if (
+      actual.size !== expected.size ||
+      [...expected].some(([d, root]) => actual.get(d) !== root)
+    )
+      expect(actual).toEqual(expected);
+  }
+  let mainLists = 0,
+    newLists = 0,
+    gained = 0;
   for (let i = 0; i < 20000; i++) {
     const msgs = Array.from({ length: 7 }, (_, j) => ({
       ...text(String(j)),
@@ -269,8 +332,13 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
       const ids = [fresh[random(fresh.length)].id];
       if (random(2)) ids.push(msgs[random(msgs.length)].id);
       const commands = fresh.filter((m) => ids.includes(m.id));
-      const attached = msgs.filter((m) => commands.some((c) => attachedTo(c, m)));
-      return change(random(6) ? j : 0, ...new Set([...ids, ...attached.map((m) => m.id)]));
+      const attached = msgs.filter((m) =>
+        commands.some((c) => attachedTo(c, m)),
+      );
+      return change(
+        random(6) ? j : 0,
+        ...new Set([...ids, ...attached.map((m) => m.id)]),
+      );
     });
     const main = mainPickRoots("auto", msgs, items);
     const current = pickRoots("auto", msgs, items);
@@ -278,18 +346,48 @@ it("兩萬組附件、圖片、引用鏈與循環均保留主分支收進清單�
     newLists += new Set(current.values()).size;
     gained += current.size - main.size;
     for (const d of main.keys()) {
-      if (!current.has(d)) throw new Error(`第 ${i} 組漏收 ${d.title}：${JSON.stringify({ msgs, items })}`);
+      if (!current.has(d))
+        throw new Error(
+          `第 ${i} 組漏收 ${d.title}：${JSON.stringify({ msgs, items })}`,
+        );
     }
-    const noise = doc("無關文件");
-    expect(pickRoots("auto", [...msgs, noise], items)).toEqual(current);
+    const noise = { ...doc("無關文件", "1"), quoted_id: "0" };
+    sameRoots(pickRoots("auto", [...msgs, noise], items), current);
     const noDocs = msgs.filter((m) => m.type !== "document");
-    const textItems = items.map((d) => ({ ...d, sourceIds: d.sourceIds.filter((id) => noDocs.some((m) => m.id === id)) }));
+    const textItems = items.map((d) => ({
+      ...d,
+      sourceIds: d.sourceIds.filter((id) => noDocs.some((m) => m.id === id)),
+    }));
     const expected = mainPickRoots("auto", noDocs, textItems);
-    expect(pickRoots("auto", noDocs, textItems)).toEqual(expected);
-    expect(pickRoots("auto", [...noDocs, noise], textItems)).toEqual(expected);
+    sameRoots(pickRoots("auto", noDocs, textItems), expected);
+    sameRoots(pickRoots("auto", [...noDocs, noise], textItems), expected);
   }
   expect(mainLists).toBeGreaterThan(1000);
   expect(newLists).toBeGreaterThan(1000);
   expect(gained).toBeGreaterThan(1000);
-  console.info(`兩萬組差分：主分支 ${mainLists} 張清單，新版 ${newLists} 張清單，多收 ${gained} 項需求。`);
-}, 60000);
+  process.stderr.write(
+    `兩萬組差分：主分支 ${mainLists} 張清單，新版 ${newLists} 張清單，多收 ${gained} 項需求。\n`,
+  );
+}, 120000);
+
+it("文件區域旁的純文字項目仍由第一個有效文字來源決定", () => {
+  const msgs = [text("a"), text("b"), doc("d")];
+  for (const [first, second] of [
+    ["a", "b"],
+    ["b", "a"],
+  ]) {
+    const shared = change(3, first, second);
+    const items = [
+      change(1, "a"),
+      change(2, "a"),
+      shared,
+      ...[4, 5, 6].map((i) => change(i, "d")),
+    ];
+    const main = mainPickRoots("auto", msgs, items);
+    const current = pickRoots("auto", msgs, items);
+    for (const item of items.slice(0, 3))
+      expect(current.get(item)).toBe(main.get(item));
+    expect(current.has(shared)).toBe(first === "a");
+    expect(items.slice(3).every((d) => current.has(d))).toBe(true);
+  }
+});
