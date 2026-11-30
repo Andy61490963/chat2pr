@@ -1851,77 +1851,54 @@ it("純文字三項沿用逐項風險，追加一項及指定項目補充仍檢�
   ]);
 });
 
-it.each(["附件清單", ""])(
-  "Discord 說明「%s」的同名項目分別保留驗收，移除甲附件後仍能挑選乙",
-  async (caption) => {
-    const second = {
-      ...attachment,
-      name: "乙規格.txt",
-      url: attachment.url.replace("/301/", "/305/"),
-    };
-    await discordDocument(caption, [attachment, second]);
-    const parent = discordId("302");
-    const a = caption ? parent + ":document:301" : parent;
-    const b = parent + ":document:305";
-    const rows = [a, b].map((id, i) => ({
-      ...request("更新標題", id),
-      acceptance: [i ? "核對乙標題" : "核對甲標題"],
-    }));
-    const batch = [...rows, request("更新欄位", a, b), request("更新說明", b)];
-    const hold = {
-      ...request("稍後補充", parent, a, b),
-      kind: "defer" as const,
-    };
-    await processGroup(discordGroup, async () => [...batch, hold]);
-    const [list] = (await state()).pickLists;
-    expect(list.items).toHaveLength(4);
-    await processGroup(discordGroup, async () => [
-      ...batch.map((d) => ({ ...d, sourceIds: [...d.sourceIds].reverse() })),
-      hold,
-    ]);
-    expect((await state()).pickLists).toEqual([list]);
-    const stored = await db.one<{ items: Task[] }>(
-      "SELECT items FROM pick_lists WHERE id=$1",
-      [list.id],
-    );
-    expect(
-      stored!.items.slice(0, 2).map((i) => [i.source_ids, i.acceptance]),
-    ).toEqual([
-      [caption ? [a] : [a, b], ["核對甲標題"]],
-      [[b], ["核對乙標題"]],
-    ]);
-    const approved = await db.one<{ id: string }>(
-      "INSERT INTO tasks(project_id,group_id,title,summary,status,approved_version,source_ids,dedupe_key) VALUES($1,$2,'核對欄位','依乙規格核對欄位','queued',1,$3,'範例核准任務') RETURNING id",
-      [project, discordGroup, [b]],
-    );
-    const removal = {
-      type: "update" as const,
-      channel,
-      id: "302",
-      botId: "304",
-      text: caption,
-      documents: [second],
-      editedAt: new Date().toISOString(),
-    };
-    await ingestDiscord(db, removal);
-    await ingestDiscord(db, removal);
-    const snapshot = await state();
-    expect(snapshot.tasks.find((t) => t.id === approved.id)).toMatchObject({
-      status: "awaiting_approval",
-      approved_version: null,
-      version: 2,
-    });
-    expect(snapshot.pickLists.map((l) => l.id)).toEqual([list.id]);
-    const [after] = (await state()).pickLists;
-    expect(after.items.map((i) => i.title)).toEqual(["更新標題", "更新說明"]);
-    expect((await resolve(after)).json()).toEqual({ created: 1 });
-    const task = (await state()).tasks.find((t) => t.title === "更新標題")!;
-    expect(task.acceptance).toEqual(["核對乙標題"]);
-    expect(await taskDocuments(db, task)).toEqual([
-      { name: "乙規格.txt", text: content },
-    ]);
-  },
-);
+it.each(["附件清單", ""])("Discord 說明「%s」的同名項目分別保留驗收，移除甲附件後仍能挑選乙", async (caption) => {
+  const second = {
+    ...attachment,
+    name: "乙規格.txt",
+    url: attachment.url.replace("/301/", "/305/"),
+  };
+  await discordDocument(caption, [attachment, second]);
+  const parent = discordId("302");
+  const a = caption ? parent + ":document:301" : parent;
+  const b = parent + ":document:305";
+  const rows = [a, b].map((id, i) => ({
+    ...request("更新標題", id),
+    acceptance: [i ? "核對乙標題" : "核對甲標題"],
+  }));
+  const batch = [...rows, request("更新欄位", a, b), request("更新說明", b)];
+  const hold = { ...request("稍後補充", parent, a, b), kind: "defer" as const };
+  await processGroup(discordGroup, async () => [...batch, hold]);
+  const [list] = (await state()).pickLists;
+  expect(list.items).toHaveLength(4);
+  await processGroup(discordGroup, async () => [
+    ...batch.map((d) => ({ ...d, sourceIds: [...d.sourceIds].reverse() })),
+    hold,
+  ]);
+  expect((await state()).pickLists).toEqual([list]);
+  const stored = await db.one<{ items: Task[] }>(
+    "SELECT items FROM pick_lists WHERE id=$1",
+    [list.id],
+  );
+  expect(
+    stored!.items.slice(0, 2).map((i) => [i.source_ids, i.acceptance]),
+  ).toEqual([
+    [[a], ["核對甲標題"]],
+    [[b], ["核對乙標題"]],
+  ]);
+  const removal = {type:"update" as const, channel,id:"302",botId:"304",text:caption,
+    documents:[second],editedAt:new Date().toISOString()};
+  await ingestDiscord(db,removal);
+  await ingestDiscord(db,removal);
+  expect((await state()).pickLists.map(l=>l.id)).toEqual([list.id]);
+  const [after] = (await state()).pickLists;
+  expect(after.items.map((i) => i.title)).toEqual(["更新標題", "更新說明"]);
+  expect((await resolve(after)).json()).toEqual({ created: 1 });
+  const [task] = (await state()).tasks;
+  expect(task.acceptance).toEqual(["核對乙標題"]);
+  expect(await taskDocuments(db, task)).toEqual([
+    { name: "乙規格.txt", text: content },
+  ]);
+});
 
 it("到期文件的處理提示與各狀態的取消或拒絕權限一致", async () => {
   const list = await documentList();
@@ -2140,23 +2117,13 @@ it("文件下載中只在目前可修改任務時提示重開確認", async () =
   expect((await resolve(list)).statusCode).toBe(200);
   const [task] = (await state()).tasks;
   await db.query("UPDATE messages SET text=NULL WHERE id='spec'");
-  for (const status of [
-    "merged",
-    "ready",
-    "running",
-    "answered",
-    "awaiting_approval",
-  ]) {
-    await db.query("UPDATE tasks SET status=$2 WHERE id=$1", [task.id, status]);
-    const detail = (
-      await app.inject({ url: "/api/tasks/" + task.id, headers })
-    ).json();
-    const expected = ["answered", "awaiting_approval"].includes(status)
+  for (const status of ["merged", "ready", "running", "answered", "awaiting_approval"]) {
+    await db.query("UPDATE tasks SET status=$2 WHERE id=$1",[task.id,status]);
+    const detail = (await app.inject({url:"/api/tasks/"+task.id,headers})).json();
+    const expected = ["answered","awaiting_approval"].includes(status)
       ? "系統正在讀取文件，請稍後重新開啟任務，再確認來源。"
       : "系統正在讀取文件。";
-    expect.soft(detail.sources[0].reviewHint, status).toBe(expected);
-    await expect(
-      validateTaskSources(db, task.id, task.version),
-    ).rejects.toThrow(expected);
+    expect.soft(detail.sources[0].reviewHint,status).toBe(expected);
+    await expect(validateTaskSources(db,task.id,task.version)).rejects.toThrow(expected);
   }
 });

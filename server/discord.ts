@@ -83,7 +83,6 @@ function messageRows(
   text: string,
   urls: readonly string[],
   documents: readonly DiscordDocument[],
-  previous: Map<string, ExistingMessage>,
 ) {
   const images = urls.flatMap((raw) => {
     const url = discordImageUrl(raw);
@@ -111,14 +110,11 @@ function messageRows(
       },
     ];
   });
-  // 沒有說明時以第一份附件代表主訊息。已有獨立來源的文件要保留原 ID，
-  // 否則移除甲後，仍引用乙的項目會被當成引用已消失的來源。
+  // 只有附件時，第一份沿用原訊息識別碼，讓引用仍能找到它。
   const attachments = [...images, ...files];
-  const primary = text ? -1 : attachments.findIndex(row => !row.document || !previous.has(row.id));
-  const first = primary < 0 ? undefined : attachments.splice(primary, 1)[0];
-  const caption = text || (!first && attachments.length ? "" : null);
+  const first = text ? undefined : attachments.shift();
   return [
-    { id, text: caption, url: first?.url ?? null, document: first?.document ?? null },
+    { id, text: text || null, url: first?.url ?? null, document: first?.document ?? null },
     ...attachments,
   ];
 }
@@ -273,17 +269,21 @@ export async function ingestDiscord(db: Database, event: DiscordMessageEvent, pl
       row.document_url && row.document_name
         ? [{ url: row.document_url, name: row.document_name, size: Number(row.document_size) }]
         : []);
+    const rows = messageRows(id, text, urls, documents);
     const previous = new Map(active.map((row) => [row.id, row]));
-    const rows = messageRows(id, text, urls, documents, previous);
     if (event.type === "update") {
-      const modified = rows.filter(row => {
-        const old = previous.get(row.id);
-        return !old || (!old.document_name && old.text !== row.text) ||
-          attachmentKey(old.image_source_url) !== attachmentKey(row.url) || !sameDocument(old, row.document);
-      });
-      const current = new Set(rows.map(row => row.id));
-      const removed = active.filter(row => !current.has(row.id));
-      if (!modified.length && !removed.length) {
+      const changed =
+        rows.length !== previous.size ||
+        rows.some((row) => {
+          const old = previous.get(row.id);
+          return (
+            !old ||
+            (!old.document_name && old.text !== row.text) ||
+            attachmentKey(old.image_source_url) !== attachmentKey(row.url) ||
+            !sameDocument(old, row.document)
+          );
+        });
+      if (!changed) {
         for (const row of rows) {
           if (row.document && previous.get(row.id)?.document_url !== row.document.url)
             await c.query("UPDATE messages SET document_url=$2 WHERE id=$1", [row.id, row.document.url]);
@@ -294,16 +294,19 @@ export async function ingestDiscord(db: Database, event: DiscordMessageEvent, pl
         ]);
         return;
       }
-      // 只移除文件時，其他清單項目的正文仍相同。已建立任務照原規則撤銷核准。
-      const onlyRemovedDocuments = removed.every(row => row.document_url) &&
-        modified.every(row => row.id === id && previous.get(id)?.document_url &&
-          !row.text && !row.document && !row.url);
-      const removedIds = removed.map(row => row.id);
       await invalidateMessageSources(
-        db, c, groupId, [...previous.keys()], `${id}:edit:${event.editedAt}`, "編輯",
-        onlyRemovedDocuments ? [...removedIds, ...modified.map(row => row.id)] : undefined,
+        db,
+        c,
+        groupId,
+        [...previous.keys()],
+        `${id}:edit:${event.editedAt}`,
+        "編輯",
       );
-      await clearDiscordMessages(c, removedIds);
+      const current = new Set(rows.map((row) => row.id));
+      await clearDiscordMessages(
+        c,
+        [...previous.keys()].filter((key) => !current.has(key)),
+      );
     }
 
     const review =
@@ -376,7 +379,7 @@ export async function ingestDiscord(db: Database, event: DiscordMessageEvent, pl
           editedAt,
           user,
           sender,
-          row.document ? "document" : row.url ? "image" : row.text !== null ? "text" : "attachment",
+          row.document ? "document" : row.url ? "image" : row.text ? "text" : "attachment",
           row.text,
           row.id === id ? (quote ?? null) : null,
           row.url,

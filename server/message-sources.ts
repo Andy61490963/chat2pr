@@ -17,9 +17,8 @@ export async function invalidateMessageSources(
   ids: string[],
   eventId: string,
   change: "撤回" | "編輯",
-  pickSourceIds = ids,
 ) {
-  for (const id of pickSourceIds) await revokePickSource(c, group, id);
+  for (const id of ids) await revokePickSource(c, group, id);
   const { rows: affected } = await c.query<{ id: string; status: string; document: boolean }>(
     `SELECT t.id,t.status,EXISTS (
        SELECT 1 FROM messages m WHERE m.group_id=t.group_id AND m.id=ANY(t.source_ids)
