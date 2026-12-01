@@ -1306,3 +1306,10 @@ it("保存期限縮短後首次讀取即清除整份規劃，保留有效項目�
   expect.soft(JSON.stringify(stale)).not.toContain("虛構青瓷校訂風險");
   expect(await db.one("SELECT draft_steps,prior_risks,work_id FROM spec_plans WHERE id=$1",[plan.id])).toEqual({draft_steps:[],prior_risks:{},work_id:null});
 });
+it("管理者動態保留規劃稽核，但不提供無法開啟的任務連結", async () => {
+  const plan = await start((await seed(1)).source);
+  const task = await db.one<{id:string}>("SELECT id FROM tasks WHERE spec_plan_id=$1", [plan.id]);
+  await db.audit(task.id, "fixture_plan_activity", "虛構規劃稽核");
+  const state = (await app.inject({url:"/api/state?activity=80",headers})).json();
+  expect(state.activity.find((row:{kind:string})=>row.kind === "fixture_plan_activity")).toMatchObject({task_id:null,task_title:null,detail:"虛構規劃稽核"});
+});
