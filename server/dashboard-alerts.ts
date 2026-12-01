@@ -4,6 +4,7 @@ import { groupReplyStillUncertain } from "./reply-uncertain.js";
 import { notificationProject } from "./notification-project.js";
 import { livePickListNotice, pickListNotice } from "./pick-lists.js";
 import { liveStuckNotice } from "./stuck-tasks.js";
+import { taskNoticeBranches } from "./task-notice.js";
 
 /** 依目前狀態判斷通知是否仍待處理，歷史通知與 LINE 投遞紀錄照常保留。 */
 export function dashboardAlerts(db: Database, admin: boolean) {
@@ -14,18 +15,7 @@ export function dashboardAlerts(db: Database, admin: boolean) {
            WHEN NOT $1 AND n.task_id IS NULL AND n.group_id IS NULL THEN false
            WHEN n.kind='reply_uncertain' THEN ${groupReplyStillUncertain}
            WHEN ${pickListNotice} THEN ${livePickListNotice}
-           WHEN n.kind IN ('approval','risk','input_required','ready')
-             AND split_part(n.dedupe_key,':',3) ~ '^[0-9]+$'
-             AND split_part(n.dedupe_key,':',3)<>t.version::text THEN false
-           WHEN n.kind IN ('approval','risk','group_received') AND n.task_id IS NOT NULL
-             THEN t.status='awaiting_approval'
-           WHEN n.kind IN ('input_required','group_question')
-             THEN coalesce(t.status='awaiting_approval' AND t.question IS NOT NULL
-               AND n.dedupe_key IN ('input:'||t.id||':'||t.version,'group:question:'||t.id||':'||t.version),false)
-           WHEN n.kind IN ('failed','group_failed','interrupted') AND n.task_id IS NOT NULL
-             THEN t.status='failed'
-           WHEN n.kind IN ('ready','group_ready','ci') AND n.task_id IS NOT NULL
-             THEN t.status='ready'
+           ${taskNoticeBranches}
            WHEN n.kind='project_input'
              THEN coalesce(n.dedupe_key IN ('project-input:'||(p.setup_input->>'id'),
                'project-input:'||p.id||':'||(p.setup_input->>'id')),false)
