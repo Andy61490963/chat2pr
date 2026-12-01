@@ -229,7 +229,6 @@ export class Line {
             group,
             data,
             "LINE",
-            e.source?.userId,
           );
           if (replyOn) {
             const { uncertain } = await claimPendingGroupReplies(c, group, 0, "line", null, "important");

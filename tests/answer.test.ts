@@ -300,7 +300,6 @@ describe("在 LINE 回覆補問", () => {
         "group-a",
         answerPostbackData(updated!, 0),
         "LINE",
-        "ExampleMember320",
       ),
     );
     expect(saved).toBeNull();

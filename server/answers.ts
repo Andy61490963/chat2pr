@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { Database, DbClient } from "./db.js";
 import {
   AppError,
@@ -90,7 +89,6 @@ export async function answerByPostback(
   groupId: string,
   data: string,
   platform: "LINE" | "Discord",
-  memberId: string | undefined,
 ) {
   const m = answerPostback.exec(data);
   if (!m) return null;
@@ -109,10 +107,7 @@ export async function answerByPostback(
     containsCredential(choice)
   )
     return null;
-  const member = memberId
-    ? `成員 ${createHash("md5").update(`${groupId}:${memberId}`).digest("hex").slice(0, 6)}`
-    : "未提供成員識別碼";
-  return applyAnswer(db, c, t, choice, `群組成員（${platform}）${member} 按鈕作答`);
+  return applyAnswer(db, c, t, choice, `群組成員（${platform}）按鈕作答`);
 }
 
 /** 成員引用的是這一版需求的補問，且需求仍在等回答時，回傳該任務（已鎖定）。 */

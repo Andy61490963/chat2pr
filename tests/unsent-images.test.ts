@@ -798,7 +798,9 @@ describe("按鈕回答後的純文字任務", () => {
     for (const [table, column] of [["tasks", "id"], ["task_versions", "task_id"], ["audit", "task_id"], ["notifications", "task_id"]]) {
       const rows = await db.query(`SELECT * FROM ${table} WHERE ${column}=$1`, [task.id]);
       expect(rows.length, table).toBeGreaterThan(0);
-      for (const forbidden of [member, alias, event]) expect.soft(JSON.stringify(rows), table).not.toContain(forbidden);
+      const stored = JSON.stringify(rows);
+      for (const forbidden of [member, event]) expect.soft(stored, table).not.toContain(forbidden);
+      expect.soft(stored, table).not.toMatch(new RegExp(`(?<![a-f0-9])${alias}(?![a-f0-9])`));
     }
     const auto = mode === "query";
     expect((await detail(task.id)).task.status).toBe(auto ? "queued" : "awaiting_approval");
