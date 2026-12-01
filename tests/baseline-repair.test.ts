@@ -43,6 +43,7 @@ async function autoScenario(
   opts: {
     path?: string;
     additions?: string[];
+    deleted?: string[];
     previousContent?: string;
     keepSetup?: boolean;
     dotnet?: boolean;
@@ -159,8 +160,8 @@ async function autoScenario(
           ...ok,
           stdout: JSON.stringify({
             ...(opts.excludedProof ? { comparison: opts.excludedProof } : {}),
-            ...(workspaceChanged && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: opts.previousContent === undefined ? null : metadata(Buffer.from(opts.previousContent)), after: metadata(content(path)) })) } : {}),
-            files: workspaceChanged && opts.additions ? opts.additions.map(path => ({ path, content: observations.length === opts.changedOnReview ? "Yg==" : content(path).toString("base64"), mode: "100644" })) : workspaceChanged
+            ...(workspaceChanged && opts.additions ? { manifest: [...opts.additions.map(path => ({ path, before: opts.previousContent === undefined ? null : metadata(Buffer.from(opts.previousContent)), after: metadata(content(path)) })), ...(opts.deleted ?? []).map(path => ({path, before:metadata(content(path)),after:null}))] } : {}),
+            files: workspaceChanged && opts.additions ? [...opts.additions.map(path => ({ path, content: observations.length === opts.changedOnReview ? "Yg==" : content(path).toString("base64"), mode: "100644" })), ...(opts.deleted ?? []).map(path => ({path,content:null,mode:"100644"}))] : workspaceChanged
               ? [
                   {
                     path: opts.path ?? "src/stock.ts",
@@ -237,13 +238,24 @@ it("只新增說明與一項測試，兩次完整命令成功而有三十四項�
   expect(task.review_note).toContain("沒有觀察到既有測試由通過變成失敗");
 });
 
-it.each(["src/button.ts", "tests/test_stock.py", "src/stock.test.ts", "conftest.py", "vitest.config.ts", "Directory.Build.props"])("新增 %s 的完整差異只證明新增，不代表測試選取未變", async path => {
-  const run = await autoScenario([ok,ok,ok], { additions:[path], review:{passed:true,blocker:"none",evidenceBasis:"commandPair",evidenceRequest:"none",findings:[],notes:[]} });
+const modes = ["none", "commandPair"];
+it.each(modes.flatMap(basis => ["src/button.ts", "tests/test_stock.py", "src/stock.test.ts", "conftest.py", "vitest.config.ts", "Directory.Build.props", "scripts/test.sh"].map(path => ({basis,path}))))("新增 $path 的完整差異只證明新增，不代表測試選取未變（$basis）", async ({path,basis}) => {
+  const run = await autoScenario([ok,ok,ok], { additions:[path], review:{...reviewDecision(),evidenceBasis:basis} });
   await run.execution.execute(run.task.id);
   expect(run.observations[0]).toMatchObject({ conclusion:"兩邊完整命令成功，差異僅新增一般檔案" });
   expect(run.counts()).toMatchObject({published:1,coded:1});
   const task = await db.one<{review_note:string}>("SELECT review_note FROM tasks WHERE id=$1", [run.task.id]);
-  expect(task.review_note).toContain("不能證明既有測試未受影響");
+  expect(task.review_note.includes("不能證明既有測試未受影響")).toBe(basis === "commandPair");
+});
+
+it.each(modes.flatMap(basis => ["刪除", "改名"].map(action => ({basis,action}))))("$action 既有程式仍發布，不能宣稱只有新增（$basis）", async ({basis,action}) => {
+  const run = await autoScenario([ok,ok,ok], { additions:action === "改名" ? ["src/current.ts"] : [], deleted:["src/previous.ts"], review:{...reviewDecision(),evidenceBasis:basis} });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({published:1,coded:1});
+  expect(run.observations[0]).toMatchObject({conclusion:null});
+  const task = await db.one<{status:string; review_note:string}>("SELECT status,review_note FROM tasks WHERE id=$1",[run.task.id]);
+  expect(task.status).toBe("ready");
+  expect(task.review_note.includes("不能證明既有測試未受影響")).toBe(basis === "commandPair");
 });
 
 it("只有命令比對時，即使審查漏寫備註也不能讓使用者誤認略過項目已逐項核對", async () => {
@@ -299,14 +311,14 @@ it("逐項證據判決引用不存在的驗收條件時，不接受為有效退�
   expect((await run.reload()).last_error).toContain("沒有對應的驗收條件");
 });
 
-it.each(["src/stock.ts", "tests/ExampleTests.cs", "tests/vitest.config.ts", "Directory.Build.props", "scripts/test.sh"])("更動既有 %s 時發布通過審查的候選，並說明證據限制", async path => {
-  const run = await autoScenario([ok,ok,ok], { additions:[path], previousContent:"既有內容", review:{passed:true,blocker:"none",evidenceBasis:"commandPair",evidenceRequest:"none",findings:[],notes:[]} });
+it.each(modes.flatMap(basis => ["src/stock.ts", "tests/ExampleTests.cs", "tests/vitest.config.ts", "Directory.Build.props", "scripts/test.sh"].map(path => ({basis,path}))))("更動既有 $path 時發布通過審查的候選，並說明證據限制（$basis）", async ({path,basis}) => {
+  const run = await autoScenario([ok,ok,ok], { additions:[path], previousContent:"既有內容", review:{...reviewDecision(),evidenceBasis:basis} });
   await run.execution.execute(run.task.id);
   expect(run.observations[0]).toMatchObject({conclusion:null});
   expect(run.counts()).toMatchObject({published:1,coded:1});
   const task = await db.one<{ status: string; review_note: string }>("SELECT status,review_note FROM tasks WHERE id=$1", [run.task.id]);
   expect(task.status).toBe("ready");
-  expect(task.review_note).toContain("不能證明既有測試未受影響");
+  expect(task.review_note.includes("不能證明既有測試未受影響")).toBe(basis === "commandPair");
 });
 
 it.each(["必須提供逐項報告，讓倉管核對庫存", "須提供逐項報告匯出檔", "需提供逐項報告畫面", "不需提供既有測試的逐項報告"])("業務或否定條件「%s」不會要求系統補測試報告", async acceptance => {
@@ -801,8 +813,8 @@ it("不是基底驗證失敗的任務不能建立修復任務", async () => {
   );
 });
 
-it("修復任務可在紅基底開始，記下已知失敗清單；完整測試全過才進審查並開 PR", async () => {
-  const s = await autoScenario([ok, redBaseline, redBaseline, ok]);
+it.each(modes)("修復任務可在紅基底開始，記下已知失敗清單；完整測試全過才進審查並開 PR（%s）", async basis => {
+  const s = await autoScenario([ok, redBaseline, redBaseline, ok], {review:{...reviewDecision(),evidenceBasis:basis}});
   const repair = await repairFrom(s);
   await s.execution.execute(repair.id);
   const done = await s.reload(repair.id);
