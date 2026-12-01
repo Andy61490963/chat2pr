@@ -8,17 +8,6 @@ UI 改動先讀 [`src/AGENTS.md`](../src/AGENTS.md)，以便重用已有元件�
 
 每條規則都附上原因。原因不再成立時，連同規則一起刪掉。
 
-按鈕事件不是成員訊息（#320）。`tasks.source_ids` 只放可回查同群組 `messages` 的來源。引用回答保留該訊息，按鈕回答只沿用原來源；作答方式與群組內的成員代稱寫入既有回答稽核，不另外存帳號或為按鈕建立訊息。事件去重與需求版本檢查不可改用來源清單代替。
-
-部署期間若舊版仍處理了按鈕事件，以唯讀查詢盤點任務，不輸出群組、摘要或成員資料：
-
-```sql
-SELECT id, status, version FROM tasks
-WHERE EXISTS (SELECT 1 FROM unnest(source_ids) AS s(id) WHERE s.id LIKE 'postback:%');
-```
-
-有結果不代表可安全刪除來源。缺少對應訊息的任務仍由來源檢查擋下；不要重試、改資料或略過檢查。管理者應保留稽核、檢查是否已有工作分支或 PR，結束舊任務，再從仍可查看的原始訊息重新提出並依規則確認。
-
 ## 1. 語言與協作
 
 | 規則                                                                                                                                                                                                           | 原因                                                                                                                                                                                                                                                                                                    |
@@ -74,6 +63,15 @@ WHERE EXISTS (SELECT 1 FROM unnest(source_ids) AS s(id) WHERE s.id LIKE 'postbac
 圖片能否交給 AI，只由 `server/image-context.ts` 的 `inspect` 判斷，核准前、自動排程、任務詳情與執行檢查共用（#318）。`blockers` 只看圖片本身，群組與綁定是否有效另外看 `ready`。兩者混在一起時，停用群組曾讓正常任務無法核准，也蓋過圖片到期等真正原因；`ready` 只用在派工前（無效就留在佇列）與執行期間（無效就停止）。新增會核准任務的人工操作時，要在持有任務列鎖的交易內呼叫 `requireUsableImages`。不會新增圖片的自動排程，先用 `imageBlockersFor` 檢查，再用一次更新同時寫入內容與狀態。只有判讀要先存任務、寫好圖片引用，再以 `queueIfImagesUsable` 排程。通過後才寫核准紀錄與專案確認。原因：補圖與改接曾跳過執行前檢查，核准或自動排程後才以系統錯誤失敗；判讀若先檢查再寫引用，會誤擋新圖。
 
 圖片檢查只讀取資料，不要加鎖。每次寫入 `messages`，觸發器都會更新唯一的 `chat_revision` 列，並占住它直到交易提交。圖片下載與到期清理會先鎖訊息列，再等 `chat_revision`。收訊已寫入訊息後若再鎖圖片，就會互相等待；LINE 會回 500，Discord 的回答會遺失。看板回答與改接也不要先鎖群組，因為 `markRepoMissing` 會依專案、任務、群組的順序取得鎖。同一交易第二次更新任務列時，PostgreSQL 會重新檢查外鍵並對群組加 `FOR KEY SHARE`，即使群組沒有改變；回答與改接因此只能更新任務一次，否則會和已鎖群組、正在等任務的撤回互相等待。判讀已持有群組鎖，可以更新多次。改動這些交易時，執行 `tests/unsent-images.test.ts` 的「鎖順序」與「撤回與編輯」案例（#318）。圖片失效以 `ImagesBlocked` 型別辨識，不比對訊息；文案集中在 `shared/status-glossary.ts`，不要建議補圖到原任務、修改或重試，這些做法都不會移除原本的來源。還沒建立執行紀錄就因圖片失敗時，失敗通知的鍵使用 `<任務>:<該次失敗的稽核編號>`。同一版本可能恢復後再次失敗；只用版本會漏掉後來的通知，用目前時間或隨機值則可能重送同一次失敗。
+
+按鈕事件不是訊息來源（#320）。按鈕回答保留原 `source_ids`；引用回答才附上實際訊息。按鈕的作答者只記平台與方式，不寫入成員識別碼、固定代稱或雜湊：稽核與需求版本不會隨訊息到期，也會進入每日備份。去重仍用原有事件與版本檢查。
+
+部署後可用下列唯讀查詢檢查舊版留下的任務。缺少來源訊息時仍須擋下；管理者應核對稽核、工作分支與 PR，再結束舊題，從仍可查看的訊息重新提出，不可刪除來源或略過檢查。
+
+```sql
+SELECT id, status, version FROM tasks
+WHERE EXISTS (SELECT 1 FROM unnest(source_ids) AS s(id) WHERE s.id LIKE 'postback:%');
+```
 
 單次執行逾時、修改已保留時自動接續一次（#256）的計數以 `audit` 的 `auto_resume` 為準（detail 含「需求版本 N，」），由 `server/execution.ts` 的 `claimAutoResume` 在鎖住任務列的同一交易內計數、放回排隊、寫稽核與排入群組進度 `group_resumed`。改 `auto_resume` 的稽核文字時要保留「需求版本 N，」，否則計數歸零，同一版本會接續兩次。接續前由 `resumeShortfall` 核對今日執行次數（訂閱模式）或今日預算（API 模式，不算這次執行自己的預留）；不夠就不接續，照 #246 的說明失敗，並在建議與群組訊息寫出額度原因。原因：重新排隊後才在派工時被額度擋下，任務會停在「等待額度」到隔天，管理者以為已經在接續；先判斷才能如實說明。新增群組通知種類 `group_resumed` 時已同步 `retrievable` 與 `staleNotification`，只在這個需求版本的接續還沒結束時可取回（鍵 `group:resumed:<任務>:<版本>`）。群組失敗說明 `group_failed` 的鍵是 `group:failed:<執行>`，每次失敗各一則，同任務有較新的一則時舊的過期。原因：鍵若只含任務，重試或接續後再失敗會撞鍵不寫入，群組最後一則停在「系統會自動接續」。舊版鍵 `group:failed:<任務>` 的列不遷移，與新鍵並存時一樣依建立時間只送最新的。被接續的那次執行 `runs.outcome` 記成 `auto_resumed`，執行紀錄與鈴鐺共用 `notificationLabels.autoResumed`。
 
