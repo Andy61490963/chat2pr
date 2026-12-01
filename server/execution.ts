@@ -1534,7 +1534,7 @@ export class Execution {
               "UPDATE runs SET upstream_failure=$2 WHERE id=$1 AND run_content_visible(id)",
               [runId, failure],
             );
-          if (!failure && r.exitCode === 137 && !r.stderr.trim())
+          if (!planWork && !failure && r.exitCode === 137 && !r.stderr.trim())
             throw new Error("工作容器遭強制終止（退出碼 137）");
           const limited = failure
             ? failure.kind === "quota" || failure.kind === "quota_unavailable"

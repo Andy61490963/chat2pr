@@ -172,6 +172,7 @@ async function work(
   const snapshotUpload=vi.fn();
   const relatedUpload=vi.fn(async()=>{});
   const runner: Runner = {
+    account:async()=>({allowed:true,checkedAt:new Date().toISOString()}),
     uploadEnvironment:relatedUpload,
     async upload() {},
     async call<T>(path: string, value: unknown): Promise<T> {
@@ -1540,4 +1541,21 @@ it.each(['建立','捨棄'])('儲存庫遺失先鎖專案時，%s計畫不會占
     expect([200,409]).toContain((await pending).statusCode);
     expect((await db.one<{missing:boolean}>('SELECT repo_missing_at IS NOT NULL AS missing FROM projects WHERE id=$1',[target.projectId])).missing).toBe(true);
   } finally {await c.query('ROLLBACK');c.release();await pending;}
+});
+it.each([
+  ['登入','model_config',/登入|授權|驗證/],['連線','service_unavailable',/ECONNRESET/],['逾時','timeout',/ETIMEDOUT/],
+  ['結束碼','worker_exit',/結束碼 17/],['記憶體','worker_oom',/結束碼 137/],
+] as const)('規劃工作保留安全的%s診斷並顯示原因',async(kind,code,reason)=>{
+  if(kind==="記憶體") await db.query(`UPDATE settings SET value=value||'{"ai_mode":"subscription"}'::jsonb`);
+  const plan=await start((await seed(1)).source);
+  await work(plan,()=>'',false,undefined,false,async()=>{
+    if(kind==='登入') throw new RunnerResponseError(403,'虛構琥珀內部路徑',{kind:'auth',status:403});
+    if(kind==='連線'||kind==='逾時') throw new RunnerResponseError(502,'虛構琥珀內部路徑',undefined,undefined,kind==='連線'?'ECONNRESET':'ETIMEDOUT');
+    return {exitCode:kind==='記憶體'?137:17,oomKilled:kind==='記憶體',stdout:'',stderr:''};
+  });
+  const result=await get(plan.id);
+  expect.soft(result.status).toBe('failed');
+  expect.soft(result.detail).toMatch(reason);
+  expect.soft(await db.one('SELECT failure FROM spec_plans WHERE id=$1',[plan.id])).toMatchObject({failure:{code}});
+  expect(JSON.stringify(result)).not.toContain('虛構琥珀內部路徑');
 });
