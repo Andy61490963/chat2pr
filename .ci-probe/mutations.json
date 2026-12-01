@@ -1,0 +1,496 @@
+[
+ [
+  "5",
+  "server/repo-missing.ts",
+  [
+   [
+    "id=$2 AND repo_revision=$3)) FOR UPDATE",
+    "id=$2 AND repo_revision=$3 AND config_version=$4)) FOR UPDATE"
+   ],
+   [
+    "[repo, checked?.id, checked?.repo_revision]",
+    "[repo, checked?.id, checked?.repo_revision, (checked as Project)?.config_version]"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "儲存.*期間的.*移除"
+   ]
+  ],
+  "移除",
+  "expected"
+ ],
+ [
+  "6",
+  "server/repo-missing.ts",
+  [
+   [
+    "(repo_revision=$2 AND repo=$3)) FOR UPDATE",
+    "(repo_revision=$2 AND repo=$3 AND config_version=$4)) FOR UPDATE"
+   ],
+   [
+    "        checked?.repo,\n",
+    "        checked?.repo,\n        (checked as Project)?.config_version,\n"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "儲存.*期間的.*盤點接回"
+   ]
+  ],
+  "盤點接回",
+  "expected"
+ ],
+ [
+  "11",
+  "server/validation-queue.ts",
+  [
+   [
+    "AND ${validationState}=$5",
+    "AND $5::text IS NOT NULL"
+   ]
+  ],
+  [
+   [
+    "validation-queue-pgboss",
+    "新驗證完成|新驗證已成功"
+   ]
+  ],
+  "新驗證已成功",
+  "expected"
+ ],
+ [
+  "12",
+  "server/validation-queue.ts",
+  [
+   [
+    "WHERE attempt.locked AND",
+    "WHERE true AND"
+   ]
+  ],
+  [
+   [
+    "validation-queue-pgboss",
+    "新驗證持鎖|持有驗證鎖"
+   ]
+  ],
+  "持有驗證鎖",
+  "expected"
+ ],
+ [
+  "C0",
+  "server/app.ts",
+  [
+   [
+    ": \"SELECT id FROM projects WHERE id=$1 FOR KEY SHARE\", [change.id]",
+    ": \"SELECT id FROM projects WHERE id=$1\", [change.id]"
+   ]
+  ],
+  [
+   [
+    "retrieval",
+    "X1"
+   ]
+  ],
+  "X1",
+  "40P01"
+ ],
+ [
+  "C1",
+  "server/validation-queue.ts",
+  [
+   [
+    "          original: job.data.original,\n",
+    ""
+   ]
+  ],
+  [
+   [
+    "validation-queue-pgboss",
+    "Q3|Q4"
+   ]
+  ],
+  "Q3",
+  "expected"
+ ],
+ [
+  "C2",
+  "server/validation-queue.ts",
+  [
+   [
+    "      throw error;\n    }\n  }\n\n  private async runAttempt(",
+    "    }\n  }\n\n  private async runAttempt("
+   ]
+  ],
+  [
+   [
+    "validation-queue-pgboss",
+    "Q0"
+   ]
+  ],
+  "Q0",
+  "expected"
+ ],
+ [
+  "C3",
+  "server/validation-queue.ts",
+  [
+   [
+    "AND validation_error IS NULL AND ${validationState}=$5",
+    "AND ${validationState}=$5"
+   ]
+  ],
+  [
+   [
+    "validation-queue-pgboss",
+    "Q9"
+   ]
+  ],
+  "Q9",
+  "expected"
+ ],
+ [
+  "C4",
+  "server/repo-missing.ts",
+  [
+   [
+    "const restorable = waiting.filter(t => t.status !== \"running\" && t.status !== \"reviewing\");",
+    "const restorable: typeof waiting = [];"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "接回只掛回"
+   ]
+  ],
+  "接回只掛回",
+  "expected"
+ ],
+ [
+  "C5",
+  "server/repo-missing.ts",
+  [
+   [
+    "(repo_revision=$2 AND repo=$3)) FOR UPDATE",
+    "($2::integer IS NOT NULL AND repo=$3)) FOR UPDATE"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "較早的接回結果|重新檢查的舊結果"
+   ]
+  ],
+  "舊結果",
+  "expected"
+ ],
+ [
+  "A1 拿掉重查",
+  "server/repo-missing.ts",
+  [
+   [
+    "  await lockRepoBindings(c);\n  // 編號相同",
+    "  await lockRepoBindings(c);\n  if (first) return first;\n  // 編號相同"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "改名或轉移事件等綁定表時"
+   ]
+  ],
+  "R1",
+  "expected"
+ ],
+ [
+  "A2 備援放寬成完整條件",
+  "server/repo-missing.ts",
+  [
+   [
+    "($3::boolean AND id=$4 AND repo_id IS NULL AND lower(repo)=lower($2) AND\n          (repo_revision=$5::integer OR ($6::boolean AND repo_missing_at IS NOT NULL AND repo_revision=$5::integer+1)))",
+    "(repo_id IS NULL AND lower(repo)=lower($2) AND ROW($3::boolean,$4::uuid,$5::integer,$6::boolean) IS NOT NULL)"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "改名或轉移事件等綁定表時"
+   ]
+  ],
+  "由驗證接回",
+  "expected"
+ ],
+ [
+  "A2b 第一次用編號也可改用舊名稱",
+  "server/repo-missing.ts",
+  [
+   [
+    "($3::boolean AND id=$4",
+    "($3::boolean IS NOT NULL AND id=$4"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "改名或轉移事件等綁定表時"
+   ]
+  ],
+  "重查時編號是空的",
+  "expected"
+ ],
+ [
+  "A3 拿掉同一個專案",
+  "server/repo-missing.ts",
+  [
+   [
+    "AND id=$4 AND repo_id IS NULL",
+    "AND $4::uuid IS NOT NULL AND repo_id IS NULL"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "改名或轉移事件等綁定表時"
+   ]
+  ],
+  "舊名稱改由沒有編號的新專案",
+  "expected"
+ ],
+ [
+  "A4 拿掉版本條件",
+  "server/repo-missing.ts",
+  [
+   [
+    "(repo_revision=$5::integer OR ($6::boolean AND repo_missing_at IS NOT NULL AND repo_revision=$5::integer+1))",
+    "($5::integer IS NOT NULL AND $6::boolean IS NOT NULL)"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "改名或轉移事件等綁定表時"
+   ]
+  ],
+  "由驗證接回",
+  "expected"
+ ],
+ [
+  "A4b 遺失後版本可增加不只 1",
+  "server/repo-missing.ts",
+  [
+   [
+    "repo_revision=$5::integer+1",
+    "repo_revision>$5::integer"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "改名或轉移事件等綁定表時"
+   ]
+  ],
+  "移除、驗證接回又移除",
+  "expected"
+ ],
+ [
+  "A4c 不查第一次是否已遺失",
+  "server/repo-missing.ts",
+  [
+   [
+    "($6::boolean AND repo_missing_at",
+    "($6::boolean IS NOT NULL AND repo_missing_at"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "改名或轉移事件等綁定表時"
+   ]
+  ],
+  "版本加 1 但仍遺失",
+  "expected"
+ ],
+ [
+  "A4d 不接受剛被移除",
+  "server/repo-missing.ts",
+  [
+   [
+    "($6::boolean AND repo_missing_at",
+    "($6::boolean AND false AND repo_missing_at"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "改名或轉移事件等綁定表時"
+   ]
+  ],
+  "在等待時被移除",
+  "expected"
+ ],
+ [
+  "A5 拿掉重查時的編號空值條件",
+  "server/repo-missing.ts",
+  [
+   [
+    "id=$4 AND repo_id IS NULL AND lower(repo)",
+    "id=$4 AND lower(repo)"
+   ]
+  ],
+  [
+   [
+    "repo-missing",
+    "改名或轉移事件等綁定表時"
+   ]
+  ],
+  "補上編號 99",
+  "expected"
+ ],
+ [
+  "T 拿掉判讀排序",
+  "server/triage.ts",
+  [
+   [
+    "WHERE id=ANY($1) ORDER BY id FOR SHARE",
+    "WHERE id=ANY($1) FOR SHARE"
+   ]
+  ],
+  [
+   [
+    "unsent-images",
+    "判讀或改派會鎖定多個專案"
+   ]
+  ],
+  "T1",
+  "deadlock detected"
+ ],
+ [
+  "B 雜湊加回 setup_status",
+  "server/validation-queue.ts",
+  [
+   [
+    "enabled,validated_at,setup_input",
+    "enabled,validated_at,setup_status,setup_input"
+   ]
+  ],
+  [
+   [
+    "validation-queue-pgboss",
+    "Q1|Q2"
+   ]
+  ],
+  "Q1",
+  "expected"
+ ],
+ [
+  "Q5a 丟出寫入錯誤",
+  "server/validation-queue.ts",
+  [
+   [
+    ".catch(() => console.warn(\"無法保存驗證重試用完的原因，請確認資料庫連線。\"))",
+    ""
+   ]
+  ],
+  [
+   [
+    "validation-queue-pgboss",
+    "Q5"
+   ]
+  ],
+  "Q5",
+  "08006"
+ ],
+ [
+  "Q5b 換成內容相同的新錯誤",
+  "server/validation-queue.ts",
+  [
+   [
+    "      throw error;\n    }\n  }\n\n  private async runAttempt(",
+    "      throw Object.assign(new Error((error as Error).message), { code: (error as { code?: string }).code });\n    }\n  }\n\n  private async runAttempt("
+   ]
+  ],
+  [
+   [
+    "validation-queue-pgboss",
+    "Q5"
+   ]
+  ],
+  "Q5",
+  "Object.is equality"
+ ],
+ [
+  "Q5c 警告附上錯誤",
+  "server/validation-queue.ts",
+  [
+   [
+    ".catch(() => console.warn(\"無法保存驗證重試用完的原因，請確認資料庫連線。\"))",
+    ".catch((e) => console.warn(\"無法保存驗證重試用完的原因，請確認資料庫連線。\", e))"
+   ]
+  ],
+  [
+   [
+    "validation-queue-pgboss",
+    "Q5"
+   ]
+  ],
+  "Q5",
+  "expected"
+ ],
+ [
+  "W1 單一專案改派不排序",
+  "server/tasks.ts",
+  [
+   [
+    "OR p.id=$2::uuid ORDER BY p.id FOR SHARE OF p",
+    "OR ($2::uuid IS NOT NULL AND false) FOR SHARE OF p"
+   ]
+  ],
+  [
+   [
+    "unsent-images",
+    "改派（"
+   ]
+  ],
+  "單一專案",
+  "40P01"
+ ],
+ [
+  "W2 加上參考專案時不先鎖目標",
+  "server/tasks.ts",
+  [
+   [
+    "p.id=t.project_id OR p.id=$3::uuid OR (t.mode",
+    "p.id=t.project_id OR ($3::uuid IS NOT NULL AND false) OR (t.mode"
+   ]
+  ],
+  [
+   [
+    "unsent-images",
+    "改派（"
+   ]
+  ],
+  "加上參考專案",
+  "40P01"
+ ],
+ [
+  "P 清單不先排序鎖定",
+  "server/pick-lists.ts",
+  [
+   [
+    "ORDER BY p.id FOR SHARE OF p`,\n          [group.id, items.map",
+    "ORDER BY p.id`,\n          [group.id, items.map"
+   ]
+  ],
+  [
+   [
+    "pick-lists",
+    "清單項目的專案順序"
+   ]
+  ],
+  "清單項目",
+  "40P01"
+ ]
+]
