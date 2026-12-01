@@ -8,6 +8,7 @@ import {
 import { GitHub } from "../server/github.js";
 import { Line } from "../server/line.js";
 import { Budget } from "../server/budget.js";
+import { AppError } from "../server/policy.js";
 import { subscriptionGateName } from "../server/subscription-gate.js";
 import type { Project, Task } from "../shared/types.js";
 import { parseFailure } from "../shared/failure-text.js";
@@ -168,12 +169,37 @@ async function autoScenario(
     task,
     github,
     execution,
+    runner,
+    restart: () => new Execution(db, github, new Line(db), new Budget(db), runner),
     setSha: (next: string) => (sha = next),
     counts: () => ({ coded, testCalls, published, prompt, feedback }),
     reload: (id = task.id) =>
       db.one<Task>("SELECT * FROM tasks WHERE id=$1", [id]),
   };
 }
+
+it.each([false, true])("探索：修改前的基底測試中斷（命令已完成：%s）時，恢復不能跳過候選測試或重複發布", async completed => {
+  const run = await autoScenario([]);
+  let interrupted = false;
+  const call = run.runner.call;
+  run.runner.call = async <T>(path: string, body: unknown): Promise<T> => {
+    if (interrupted || path !== "phase" || (body as {phase?:string}).phase !== "test") return call<T>(path, body);
+    interrupted = true;
+    if (completed) await call<T>(path, body);
+    await db.query("UPDATE settings SET value=jsonb_set(value,'{paused}','true')");
+    throw new AppError(409, "工作已取消");
+  };
+  await run.execution.execute(run.task.id);
+  expect(interrupted).toBe(true);
+  expect(run.counts()).toMatchObject({published:0, coded:0});
+  expect((await run.reload()).status).toBe("queued");
+  await db.query("UPDATE settings SET value=jsonb_set(value,'{paused}','false')");
+  await run.restart().execute(run.task.id);
+  expect((await run.reload()).status).toBe("ready");
+  expect(run.counts()).toMatchObject({published:1, coded:1});
+  expect(await db.query("SELECT id FROM runs WHERE completed_at IS NULL OR proxy_active")).toEqual([]);
+  expect(await db.query("SELECT id FROM reservations WHERE NOT released")).toEqual([]);
+});
 
 it("基底驗證失敗：看板與群組列出失敗的測試名稱與錯誤訊息，不再只有統計數字", async () => {
   // 第一次是專案驗證（通過），第二次是派工的基底驗證（失敗）。

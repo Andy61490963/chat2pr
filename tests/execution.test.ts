@@ -303,6 +303,30 @@ it.each([false, true])("探索：最後文字否認已收集的檔案時，發�
   expect(run.publishedFiles).toEqual([[expect.objectContaining({ path: "src/button.ts" })]]);
   expect(summary).toContain("src/button.ts");
 });
+it("探索：第一次下載短暫失敗且第二次安裝用完期限，不能繼續修改或留下預算與執行連線", async () => {
+  const run = await scenario();
+  const call = run.runner.call;
+  const now = Date.now;
+  let offset = 0, installs = 0;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + offset);
+  try {
+    run.runner.call = async <T>(path: string, body: unknown): Promise<T> => {
+      const phase = body as {phase?:string;timeoutMs:number};
+      if (path === "phase" && phase.phase === "install") {
+        installs++;
+        if (installs === 1) return {exitCode:1,stdout:"",stderr:"ECONNRESET"} as T;
+        offset += phase.timeoutMs + 1;
+      }
+      return call<T>(path, body);
+    };
+    await run.execution.execute(run.task.id);
+    expect(installs).toBe(2);
+    expect(run.counts()).toMatchObject({published:0, codeCalls:0});
+    expect(await db.query("SELECT id FROM reservations WHERE NOT released")).toEqual([]);
+    expect(await db.query("SELECT id FROM runs WHERE completed_at IS NULL OR proxy_active")).toEqual([]);
+  } finally { clock.mockRestore(); }
+});
+
 it("需求已符合時結束空變更任務，並以同一句話通知群組與管理者", async () => {
   const s = await scenario();
   const explanation = "範例按鈕已是綠色，且有現成的測試覆蓋。";
@@ -1165,6 +1189,25 @@ it("安裝與基底測試都通過後才自動啟用專案，清除舊錯誤", a
   await s.execution.execute(s.task.id);
   expect((await db.one<Task>("SELECT * FROM tasks")).status).toBe("ready");
 });
+it("探索：額度不足時連續驗證不執行測試，恢復後由新執行器驗證同一專案", async () => {
+  const run = await scenario();
+  await db.query("UPDATE settings SET value=value || $1::jsonb", [JSON.stringify({ai_mode:"subscription",codex_reserve_percent:60})]);
+  await db.query("DELETE FROM service_health WHERE name=$1", [subscriptionGateName]);
+  let usedPercent = 41, probes = 0;
+  run.runner.account = async () => { probes++; return {allowed:true,checkedAt:new Date().toISOString(),limits:[{windows:[{usedPercent,resetsAt:null}]}]}; };
+  const restart = () => new Execution(db,run.github,run.line,run.budget,run.runner);
+  const project = await db.one<Project>("SELECT * FROM projects");
+  for (let attempt = 0; attempt < 2; attempt++) expect(await restart().validate(project)).toMatchObject({ok:false,quota:expect.any(String)});
+  expect(run.counts().testCalls).toBe(0);
+  expect(probes).toBe(1);
+  usedPercent = 39;
+  await db.query("UPDATE service_health SET checked_at=now()-interval '2 minutes' WHERE name=$1", [subscriptionGateName]);
+  expect(await restart().validate(project)).toEqual({ok:true});
+  expect(run.counts().testCalls).toBe(1);
+  expect(probes).toBe(2);
+  expect(await db.query("SELECT id FROM reservations WHERE NOT released")).toEqual([]);
+});
+
 it("專案驗證達到個人保留上限時保留原狀，額度恢復後可繼續驗證", async () => {
   const s = await scenario();
   await db.query(

@@ -98,6 +98,19 @@ it("群組解鎖失敗會丟棄持鎖連線並保留判讀原錯誤", async () =
 
 const complete: Classifier = { classify: async ({ messages }) => [ignore(messages.map(m => m.id))] };
 
+it("探索：等待模型期間保留的專用資料庫連線有斷線處理，完成後仍可查詢", async () => {
+  await ingest([{type:"text",id:"sampleLock",text:"示範鎖定期間的訊息"}]);
+  let lock!: PoolClient;
+  db.pool.once("acquire", client => { lock = client; });
+  let handlers: number | undefined;
+  await service({ classify: async ({messages}) => {
+    handlers = lock.listenerCount("error");
+    return [ignore(messages.map(message => message.id))];
+  } }).process(group);
+  expect(await db.one("SELECT 1 AS alive")).toEqual({alive:1});
+  expect(handlers).toBeGreaterThan(0);
+});
+
 it("探索：較新的訊息先到、舊訊息重送且專案讀取短暫失敗，恢復後每個來源只判讀一次", async () => {
   const newer = { type: "text", id: "sample002", text: "請整理示範訂單" };
   const older = { type: "text", id: "sample001", text: "補充示範訂單的標題" };
