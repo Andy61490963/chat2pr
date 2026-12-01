@@ -28,7 +28,8 @@ import { Budget } from "../server/budget.js";
 import { Tasks } from "../server/tasks.js";
 import { recoverInterrupted, startJobs } from "../server/jobs.js";
 import { AppError } from "../server/policy.js";
-import { syncProjectRepos } from "../server/repo-missing.js";
+import { markRepoMissing, syncProjectRepos } from "../server/repo-missing.js";
+import { NeedsProjectInput } from "../server/project-context.js";
 import type { Project, Task } from "../shared/types.js";
 import sharp from "sharp";
 import { saveTaskImageRefs, imageHash } from "../server/image-context.js";
@@ -1241,20 +1242,54 @@ it("重新驗證通過時，標成找不到儲存庫的專案接回、重新啟�
   expect(task.project_id).toBe(p.id);
   expect(task.approved_version).toBeNull();
 });
-it.each(["成功", "失敗"])("驗證途中儲存庫遺失，舊驗證%s仍保留遺失狀態與原因", async outcome => {
+it.each(["成功", "失敗", "補問"])("驗證途中儲存庫遺失，舊驗證%s仍保留遺失狀態與原因", async outcome => {
   const s = await scenario();
   const original = await db.one<Project>("SELECT * FROM projects");
   s.github.archive = async () => {
     await syncProjectRepos(db, { locateRepo: async () => null });
     if (outcome === "失敗") throw new Error("虛構的驗證失敗");
+    if (outcome === "補問") throw new NeedsProjectInput("範例專案如何執行測試？");
     return new Blob(["archive"]).stream();
   };
-  await expect(s.execution.validate(original)).rejects.toThrow();
+  const validating = s.execution.validate(original);
+  if (outcome === "補問") await validating;
+  else await expect(validating).rejects.toThrow();
   const saved = await db.one<Project>("SELECT * FROM projects");
   expect(saved).toMatchObject({ enabled: false, validated_at: null, validation_error: expect.stringContaining("找不到") });
   expect(saved.repo_missing_at).not.toBeNull();
   expect(await db.query("SELECT group_id FROM group_projects")).toHaveLength(0);
-  expect(await db.query("SELECT id FROM notifications WHERE kind='repo_found'")).toHaveLength(0);
+  expect(saved.setup_input).toBeNull();
+  expect(await db.query("SELECT id FROM notifications WHERE kind IN ('repo_found','project_input')")).toHaveLength(0);
+});
+it("驗證途中儲存庫遺失，在最後一次檢查後才提交仍不能重新啟用", async () => {
+  const s = await scenario();
+  const original = await db.one<Project>("SELECT * FROM projects");
+  const owner = await db.pool.connect();
+  let validation: Promise<unknown> | undefined;
+  try {
+    await owner.query("BEGIN");
+    const { rows: [session] } = await owner.query("SELECT pg_backend_pid() AS pid");
+    s.github.archive = async () => {
+      await markRepoMissing(owner, original.repo, "missing");
+      return new Blob(["archive"]).stream();
+    };
+    validation = s.execution.validate(original).then(() => "已接回", error => error);
+    await vi.waitFor(async () => {
+      const waiting = await db.query(`SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a USING(pid)
+        WHERE a.datname=current_database() AND NOT l.granted AND l.relation='group_projects'::regclass
+        AND $1=ANY(pg_blocking_pids(l.pid))`, [session.pid]);
+      expect(waiting).toHaveLength(1);
+    }, { timeout: 5000 });
+    await owner.query("COMMIT");
+    expect(await validation).toMatchObject({ statusCode: 409 });
+    expect(await db.one("SELECT enabled,validated_at,repo_missing_at IS NOT NULL AS missing FROM projects"))
+      .toEqual({ enabled: false, validated_at: null, missing: true });
+    expect(await db.query("SELECT id FROM notifications WHERE kind='repo_found'")).toHaveLength(0);
+  } finally {
+    await owner.query("ROLLBACK");
+    owner.release();
+    await validation;
+  }
 });
 it("沒有測試命令時驗證失敗、停用專案並依儲存庫建議命令", async () => {
   const s = await scenario();
