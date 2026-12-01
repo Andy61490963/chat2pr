@@ -1106,12 +1106,12 @@ describe("管理 API", () => {
 
 it("接回只掛回遺失前未執行的四種狀態，保留人工改派及重送結果", async () => {
   const id = await fixture();
+  const other = await db.one<{id: string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('示範專案二','example/second',true,now()) RETURNING id");
+  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-a',$1)", [other.id]);
   const states = ["awaiting_approval", "queued", "failed", "budget_wait", "running", "reviewing"];
   const created = [];
   for (const state of states) created.push((await task(id, state, state)).id);
   const changed = (await task(id, "failed", "reassigned")).id;
-  const other = await db.one<{id: string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('示範專案二','example/second',true,now()) RETURNING id");
-  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-a',$1)", [other.id]);
   const app = await buildApp(db);
   const headers = await session();
   const send = webhook(app);

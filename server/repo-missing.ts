@@ -1,12 +1,12 @@
 import type { Database, DbClient } from "./db.js";
 import type { GitHub } from "./github.js";
-import type { Project, RepoMissingState, Task } from "../shared/types.js";
+import type { Project, RepoMissingState } from "../shared/types.js";
 // 看板靠這兩句分辨「接回後請重新驗證」和真正的驗證失敗（src/app/project-form.ts）。
 import { repoNotice } from "../shared/project-setup.js";
 
 export type RepoGoneReason = "deleted" | "access" | "missing";
 export type RepoLocation = { id: number; full_name: string };
-export type CheckedRepo = Pick<Project, "id" | "repo" | "config_version"> & {
+export type CheckedRepo = Pick<Project, "id" | "repo"> & {
   repo_revision: number;
 };
 const reasons: Record<RepoGoneReason, string> = {
@@ -60,8 +60,8 @@ export async function markRepoMissing(
   const project = (
     await c.query(
       `SELECT * FROM projects WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL
-       AND ($2::uuid IS NULL OR (id=$2 AND repo_revision=$3 AND config_version=$4)) FOR UPDATE`,
-      [repo, checked?.id, checked?.repo_revision, checked?.config_version],
+       AND ($2::uuid IS NULL OR (id=$2 AND repo_revision=$3)) FOR UPDATE`,
+      [repo, checked?.id, checked?.repo_revision],
     )
   ).rows[0] as Project | undefined;
   if (!project) return null;
@@ -74,38 +74,17 @@ export async function markRepoMissing(
   const waiting = (
     await c.query(
       `WITH previous AS MATERIALIZED (
-        SELECT id,branch,target_branch,status FROM tasks WHERE project_id=$1 AND status IN
+        SELECT id,status FROM tasks WHERE project_id=$1 AND status IN
           ('awaiting_approval','queued','budget_wait','failed','running','reviewing') ORDER BY id FOR UPDATE
        ) UPDATE tasks t SET status='awaiting_approval',approved_version=NULL,version=t.version+1,project_id=NULL,last_error=$2,updated_at=now()
-         FROM previous p WHERE t.id=p.id RETURNING t.id,CASE WHEN p.status='reviewing' THEN p.branch END AS branch,p.target_branch`,
+         FROM previous p WHERE t.id=p.id RETURNING t.id,p.status`,
       [
         project.id,
-        `專案「${project.name}」的儲存庫找不到了，請重新指定專案、拒絕，或等儲存庫接回`,
+        `專案「${project.name}」的儲存庫找不到了，請檢查專案綁定，重新指定專案或拒絕任務`,
       ],
     )
-  ).rows as {
-    id: string;
-    branch: string | null;
-    target_branch: string | null;
-  }[];
-  const publishing = waiting.filter(
-    (task) => task.branch && task.target_branch,
-  );
-  if (publishing.length) {
-    // 遺失會清空任務分支。保留已開始發布的來源與目標，供管理者重新核准後核對遠端。
-    await c.query(
-      `UPDATE runs r SET result=coalesce(r.result,'{}') || jsonb_build_object('lostPublication',
-        jsonb_build_object('branch',p.branch,'base',p.target_branch,'repo',$3::text,'repoId',$4::text))
-      FROM jsonb_to_recordset($1::jsonb) p(id uuid,branch text,target_branch text)
-      WHERE r.task_id=p.id AND r.change_project_id=$2 AND r.completed_at IS NULL AND r.status='publish'`,
-      [
-        JSON.stringify(publishing),
-        project.id,
-        project.repo,
-        project.repo_id ?? null,
-      ],
-    );
-  }
+  ).rows as { id: string; status: string }[];
+  const restorable = waiting.filter(t => t.status !== "running" && t.status !== "reviewing");
   const deleted = reason === "deleted";
   const ready = (
     await c.query(
@@ -128,7 +107,7 @@ export async function markRepoMissing(
     validated_at: project.validated_at,
     config_version: project.config_version,
     groups: groups.map((g) => g.id),
-    tasks: waiting.map((t) => t.id),
+    tasks: restorable.map((t) => t.id),
     closed: deleted ? ready.map((t) => t.id) : [],
   };
   await c.query(
@@ -142,7 +121,7 @@ export async function markRepoMissing(
       ? `，並暫時從群組${quoted(groups.map((g) => g.name))}解除綁定`
       : "",
     waiting.length
-      ? `；${waiting.length} 個待處理或執行中的任務請重新指定專案，或等儲存庫接回`
+      ? `；${waiting.length} 個待處理或執行中的任務已撤銷核准。接回後，原已開始執行的任務須重新指定專案`
       : "",
     ready.length
       ? deleted
@@ -155,39 +134,6 @@ export async function markRepoMissing(
   ].join("");
   await announce(c, "repo_missing", project.id, text);
   return project;
-}
-
-/** 接回專案後須先確認上次發布的結果；管理者核准了新版本也不能把舊 PR 當作新成果。 */
-export async function checkLostPublication(db: Database, github: GitHub, project: Project, task: Task) {
-  const previous = await db.one<{ target: { repo: string; repoId: string | null; branch: string; base: string; number?: number } }>(
-    `SELECT result->'lostPublication' AS target FROM runs
-     WHERE task_id=$1 AND change_project_id=$2 AND result ? 'lostPublication' ORDER BY started_at DESC LIMIT 1`,
-    [task.id, project.id],
-  );
-  if (!previous) return false;
-  const { target } = previous;
-  const repo = project.repo.toLowerCase();
-  const same = target.repoId && project.repo_id
-    ? target.repoId === String(project.repo_id)
-    : target.repo.toLowerCase() === repo;
-  const pr = same ? await github.findPr(project, target.branch, target.number) : undefined;
-  const repoId = target.repoId ?? project.repo_id;
-  const matches = (remote: { id: number; full_name: string } | null) =>
-    remote?.full_name.toLowerCase() === repo && (repoId == null || String(remote.id) === String(repoId));
-  const confirmed = pr && (target.number === undefined || target.number === pr.number) &&
-    pr.head.ref === target.branch && pr.base.ref === target.base && matches(pr.head.repo) && matches(pr.base.repo);
-  if (confirmed && pr.state === "closed" && !pr.merged_at) return false;
-  const detail = confirmed
-    ? `儲存庫遺失前已發布 PR #${pr.number}。請先檢視該 PR；若已合併，請結束此任務；若決定另做，請先關閉原 PR 再重試。`
-    : "儲存庫遺失前可能已發布修改，目前無法核對原 PR。請檢視原儲存庫與執行紀錄，確認後再處理這個任務。";
-  await db.transaction(async c => {
-    const changed = await c.query(`UPDATE tasks SET status='failed',approved_version=NULL,last_error=$4,
-      pr_number=$5,pr_url=$6,updated_at=now() WHERE id=$1 AND project_id=$2 AND version=$3
-      AND approved_version=$3 AND status='queued' RETURNING id`,
-      [task.id, project.id, task.version, detail, confirmed ? pr.number : null, confirmed ? pr.html_url : null]);
-    if (changed.rowCount) await db.audit(task.id, "publish_race", detail, c);
-  });
-  return true;
 }
 
 // 把找不到時記下的群組綁定與任務掛回專案；已經不存在的群組、被改派或處理掉的任務不動。
@@ -268,12 +214,11 @@ export async function repoFound(
   const p = (
     await c.query(
       `SELECT * FROM projects WHERE id=$1 AND ($2::integer IS NULL OR
-      (repo_revision=$2 AND repo=$3 AND config_version=$4)) FOR UPDATE`,
+      (repo_revision=$2 AND repo=$3)) FOR UPDATE`,
       [
         projectId,
         checked?.repo_revision,
         checked?.repo,
-        checked?.config_version,
       ],
     )
   ).rows[0] as (Project & CheckedRepo) | undefined;
