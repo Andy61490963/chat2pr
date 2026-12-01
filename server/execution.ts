@@ -1454,7 +1454,7 @@ export class Execution {
       const phase = async (
         name: string,
         extra: Record<string, unknown> = {},
-        beforeDispatch?: () => Promise<void>,
+        beforeDispatch?: () => Promise<() => Promise<void>>,
       ) => {
         await assertCurrent();
         if (subscription && ["code", "review"].includes(name))
@@ -1466,9 +1466,10 @@ export class Execution {
           "UPDATE runs SET status=$2,proxy_active=$3 WHERE id=$1",
           [runId, name, ["code", "review"].includes(name)],
         );
-        if (beforeDispatch) await beforeDispatch();
+        const markNotDispatched = await beforeDispatch?.();
         const phaseTimeoutMs = deadline - Date.now();
         if (phaseTimeoutMs < 1000) {
+          await markNotDispatched?.();
           throw new AppError(408, `任務超過 ${s.task_minutes} 分鐘限制`);
         }
         const started = new Date();
@@ -2240,6 +2241,9 @@ ${querySummary(answer)}`,
               if (prior.rowCount) throw new ReviewBlocked({category:"system",plain:"缺少可信測試證據；同一候選已安排過補證，未發布",action:"請核對先前的複驗紀錄與測試設定；原樣重跑不能再次補證",group:"請管理者核對複驗紀錄",detail:"同一候選最多補證一次"});
               if (deadline - Date.now() < 1000) throw new AppError(408, `任務超過 ${s.task_minutes} 分鐘限制`);
               await this.db.audit(task.id, "candidate_replay", key, client);
+              return async () => {
+                await this.db.query("UPDATE audit SET kind='candidate_replay_not_started' WHERE task_id=$1 AND kind='candidate_replay' AND detail=$2", [task.id, key]);
+              };
             });
               await stable();
               const replay = await phase("test", { command: testCommand, image: test.imageId }, claimReplay);
