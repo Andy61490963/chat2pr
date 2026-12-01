@@ -640,19 +640,12 @@ export class GitHub {
     ).data;
     return { aheadBy: data.ahead_by, url: data.html_url };
   }
-  async findPr(project: Project, branch: string, number?: number) {
+  async findPr(project: Project, branch: string) {
     const p = this.parts(project.repo);
-    const api = await this.client(project.repo);
-    if (number !== undefined) {
-      try {
-        return (await api.pulls.get({ ...p, pull_number: number })).data;
-      } catch (error) {
-        if ((error as { status?: number }).status === 404) return undefined;
-        throw error;
-      }
-    }
     return (
-      await api.pulls.list({
+      await (
+        await this.client(project.repo)
+      ).pulls.list({
         ...p,
         state: "all",
         head: `${p.owner}:${branch}`,

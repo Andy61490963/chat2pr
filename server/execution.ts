@@ -40,7 +40,6 @@ import {
 import { recordContextEvidence } from "./task-context.js";
 import { scheduleRepoIndex } from "./repo-index.js";
 import {
-  checkLostPublication,
   lockRepoGroups,
   validatedWhileMissing,
 } from "./repo-missing.js";
@@ -171,7 +170,7 @@ export class ValidationPhaseError extends Error {
   }
 }
 
-function transientDatabaseError(error: unknown) {
+export function transientDatabaseError(error: unknown) {
   if (!(error instanceof Error) || error instanceof ValidationPhaseError)
     return false;
   // pg 的連線在查詢中斷開時可能沒有 SQLSTATE。
@@ -1260,11 +1259,6 @@ export class Execution {
         return;
       // 專案設定提供執行環境；本次來源與 PR 基底只使用任務已確認的分支。
       project.base_branch = task.target_branch!;
-      if (
-        task.mode === "change" &&
-        (await checkLostPublication(this.db, this.github, project, task))
-      )
-        return;
       if (task.branch && task.branch.endsWith(`-v${task.version}`)) {
         const pr = await this.github.findPr(project, task.branch);
         if (pr) {
@@ -2366,14 +2360,7 @@ ${querySummary(answer)}`,
           "UPDATE tasks SET status='ready',pr_number=$2,pr_url=$3,last_error=NULL,updated_at=now() WHERE id=$1 AND version=$4 AND status='reviewing' RETURNING id",
           [task.id, pr.number, pr.html_url, task.version],
         );
-        if (!updated.rowCount) {
-          // 遺失時已記下分支。遠端回覆後補記確切的 PR 編號，供重新核准時比對。
-          await c.query(
-            "UPDATE runs SET result=jsonb_set(result,'{lostPublication,number}',to_jsonb($2::int)) WHERE id=$1 AND result ? 'lostPublication'",
-            [runId, pr.number],
-          );
-          return false;
-        }
+        if (!updated.rowCount) return false;
         await c.query("UPDATE runs SET result=$2 WHERE id=$1", [
           runId,
           JSON.stringify({
