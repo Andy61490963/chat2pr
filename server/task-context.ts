@@ -131,6 +131,7 @@ export async function readTaskContextEvidence(db: Database, taskId: string) {
         WHEN 'repo' THEN (e.phase='routing' AND e.mechanism='direct' AND e.version=t.version AND EXISTS(SELECT 1 FROM jsonb_array_elements(t.project_routing->'evidence') ref WHERE ref->>'sourceId'=e.source_id)) OR EXISTS(SELECT 1 FROM repo_indexes r WHERE r.project_id=e.project_id AND r.active_sha=e.index_sha AND (t.base_sha IS NULL OR t.project_id<>e.project_id OR t.base_sha=e.index_sha))
         ELSE false END) AS valid
     FROM task_context_evidence e JOIN tasks t ON t.id=e.task_id WHERE e.task_id=$1
+      AND NOT EXISTS (SELECT 1 FROM tasks private_task WHERE e.source_kind IN ('task','outcome') AND private_task.spec_plan_id IS NOT NULL AND private_task.id::text=e.source_id)
     ORDER BY e.version DESC,e.observed_at DESC,e.id LIMIT 800`,
     [taskId],
   );

@@ -304,6 +304,7 @@ CREATE TABLE IF NOT EXISTS spec_plan_claims (
  item_id uuid PRIMARY KEY, plan_id uuid NOT NULL REFERENCES spec_plans(id) ON DELETE CASCADE
 );
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS spec_plan_id uuid REFERENCES spec_plans(id);
+DELETE FROM task_context_evidence e USING tasks t WHERE e.source_kind IN ('task','outcome') AND t.spec_plan_id IS NOT NULL AND e.source_id=t.id::text;
 UPDATE rag_references r SET task_ids=ARRAY(
  SELECT id FROM unnest(r.task_ids) WITH ORDINALITY AS ref(id,pos)
  WHERE NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id=ref.id AND t.spec_plan_id IS NOT NULL) ORDER BY pos)

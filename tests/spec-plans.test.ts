@@ -1626,9 +1626,14 @@ it('舊檢索參照混入規劃時即時隱藏並由遷移清除，只保留一�
   const member=await db.one<{id:string}>("INSERT INTO tasks(group_id,title,summary,acceptance,dedupe_key) VALUES('group-a','範例任務','摘要','[]','member') RETURNING id");
   const row=await db.one<{id:string}>("INSERT INTO audit(task_id,kind,detail) VALUES($1,'retrieval','範例參照') RETURNING id",[member.id]);
   await db.query('INSERT INTO rag_references(audit_id,message_ids,task_ids) VALUES($1,$2,$3)',[row.id,[],[member.id,work_id]]);
+  await db.query(`INSERT INTO task_context_evidence(task_id,version,phase,mechanism,source_kind,source_id)
+    SELECT $1,1,'triage-selected','rag',kind,$2 FROM unnest(ARRAY['task','outcome']) kind`,[member.id,work_id]);
+  const {readTaskContextEvidence}=await import('../server/task-context.js');
+  expect.soft(await readTaskContextEvidence(db,member.id)).toEqual([]);
   const {referencedSources}=await import('../server/retrieval.js');
   expect.soft((await referencedSources(db,member.id,'group-a'))[0].tasks).toEqual([{id:member.id,title:'範例任務'}]);
   await db.migrate();
+  expect(await db.query('SELECT source_id FROM task_context_evidence WHERE task_id=$1',[member.id])).toEqual([]);
   expect(await db.one('SELECT task_ids FROM rag_references WHERE audit_id=$1',[row.id])).toEqual({task_ids:[member.id]});
 });
 it('來源正文編輯提交時即停止舊規劃並釋放占用，清單直接顯示過期',async()=>{
