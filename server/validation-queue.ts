@@ -91,6 +91,30 @@ export class ValidationQueue {
     job: JobWithMetadata<ValidationJob>,
     execution: Pick<Execution, "validate">,
   ) {
+    try {
+      await this.runAttempt(job, execution);
+    } catch (error) {
+      if (transientDatabaseError(error) && Number.isInteger(job.retryCount) &&
+          job.retryCount === job.retryLimit && job.retryCount >= 0 && job.data.original) {
+        const original = job.data.original;
+        // 和同步驗證使用同一把鎖；若有較新的工作或結果，不寫這次失敗原因。
+        await this.db.query(
+          `WITH attempt AS MATERIALIZED (SELECT pg_try_advisory_xact_lock(hashtext('validate:'||$1::text)) AS locked)
+           UPDATE projects SET validation_error='驗證期間資料庫暫時無法完成操作，自動重試次數已用完。',
+             setup_status='請確認資料庫服務恢復後，重新驗證專案。'
+           FROM attempt WHERE attempt.locked AND projects.id=$1::uuid AND config_version=$2 AND repo=$3 AND repo_revision=$4
+             AND repo_missing_at IS NULL AND validation_error IS NULL AND ${validationState}=$5`,
+          [job.data.id, job.data.version, original.repo, original.revision, original.validation],
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async runAttempt(
+    job: JobWithMetadata<ValidationJob>,
+    execution: Pick<Execution, "validate">,
+  ) {
     const project = await this.db.one<Project>(
       "SELECT * FROM projects WHERE id=$1",
       [job.data.id],
@@ -121,19 +145,6 @@ export class ValidationQueue {
       if (typeof result.quota === "string") quotaWait = result.quota;
     } catch (error) {
       // 驗證已寫下原因，只有暫時性問題需要 pg-boss 退避重試。
-      if (transientDatabaseError(error) && Number.isInteger(job.retryCount) &&
-          job.retryCount === job.retryLimit && job.retryCount >= 0 && job.data.original) {
-        const original = job.data.original;
-        // 和同步驗證使用同一把鎖；若有較新的工作或結果，不寫這次失敗原因。
-        await this.db.query(
-          `WITH attempt AS MATERIALIZED (SELECT pg_try_advisory_xact_lock(hashtext('validate:'||$1::text)) AS locked)
-           UPDATE projects SET validation_error='驗證期間資料庫暫時無法完成操作，自動重試次數已用完。',
-             setup_status='請確認資料庫服務恢復後，重新驗證專案。'
-           FROM attempt WHERE attempt.locked AND projects.id=$1::uuid AND config_version=$2 AND repo=$3 AND repo_revision=$4
-             AND repo_missing_at IS NULL AND validation_error IS NULL AND ${validationState}=$5`,
-          [project.id, job.data.version, original.repo, original.revision, original.validation],
-        );
-      }
       if (isTransientValidationFailure(error)) throw error;
       return;
     }
