@@ -36,7 +36,7 @@ describe("LINE 私訊摘要的送出時機", () => {
     return body.messages[0].text;
   }
 
-  it.each(["LINE", "Discord"])("%s 摘要送出失敗後，排除已核准、拒絕、取消與改版的通知，保留紀錄並改用新重試鍵", async platform => {
+  it.each(["LINE", "Discord"].flatMap(platform => [false,true].map(replaced=>({platform,replaced}))))("$platform 摘要重試排除已處理項目；有新版只提醒新版，沒有新版保留舊提醒（已有新版：$replaced）", async ({platform,replaced}) => {
     const project = await fixture();
     await db.query("UPDATE settings SET value=value || $1::jsonb", [JSON.stringify({ admin_notify_platform: platform.toLowerCase(), admin_line_id: "ExampleAdmin", admin_discord_id: discordId("305") })]);
     const discord = new DiscordChatPlatform({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn() });
@@ -45,7 +45,7 @@ describe("LINE 私訊摘要的送出時機", () => {
     try {
       const cases = [["已核准示範", "approval", "queued"], ["已拒絕示範", "risk", "rejected"], ["已取消補問", "input_required", "cancelled"], ["舊版示範", "approval", "awaiting_approval"], ["仍需處理", "approval", "awaiting_approval"]];
       for (const [title, kind] of cases) {
-        const task = await db.one<{ id: string }>("INSERT INTO tasks(project_id,group_id,title,summary,dedupe_key,question) VALUES($1,'group-a',$2,$2,$2,'{}') RETURNING id", [project, title]);
+        const task = await db.one<{ id: string }>("INSERT INTO tasks(project_id,group_id,title,summary,dedupe_key,question) VALUES($1,'group-a',$2,$2,$2,$3) RETURNING id", [project, title, JSON.stringify({text:"哪一月？",choices:[]})]);
         await db.query("INSERT INTO notifications(task_id,kind,dedupe_key,text,created_at) VALUES($1,$2,$3,$4,$5)", [task.id, kind, `${kind === "input_required" ? "input" : kind}:${task.id}:1`, title, new Date()]);
       }
       await flush();
@@ -54,12 +54,16 @@ describe("LINE 私訊摘要的送出時機", () => {
         expect(initial).toContain(title);
         await db.query("UPDATE tasks SET status=$2,version=$3 WHERE title=$1", [title, status, title === "舊版示範" ? 2 : 1]);
       }
+      if(replaced) await db.query("INSERT INTO notifications(task_id,kind,dedupe_key,text,created_at) SELECT id,'approval','approval:'||id||':2','新版示範',$1 FROM tasks WHERE title='舊版示範'",[new Date()]);
       await flush();
       expect(send).toHaveBeenCalledTimes(2);
       const [, current, secondKey] = send.mock.calls[1];
       expect(current).toContain("仍需處理");
       const alerts = await dashboardAlerts(db, true);
-      for (const [title] of cases.slice(0, 4)) {
+      expect(current.includes("舊版示範")).toBe(!replaced);
+      expect(current.includes("新版示範")).toBe(replaced);
+      expect(alerts).toContainEqual(expect.objectContaining({text:"舊版示範",disposition:replaced?"resolved":"inbox"}));
+      for (const [title] of cases.slice(0, 3)) {
         expect(current).not.toContain(title);
         expect(alerts).toContainEqual(expect.objectContaining({ text: title, disposition: "resolved" }));
       }
@@ -73,7 +77,7 @@ describe("LINE 私訊摘要的送出時機", () => {
     const project = await fixture();
     for (const key of ["已取消示範", "仍待核准示範"]) {
       const task = await db.one<{id: string}>("INSERT INTO tasks(project_id,group_id,title,summary,dedupe_key) VALUES($1,'group-a',$2,$2,$2) RETURNING id", [project, key]);
-      await db.query("INSERT INTO notifications(task_id,kind,dedupe_key,text,created_at) VALUES($1,'approval',$2,$2,$3)", [task.id,key,new Date()]);
+      await db.query("INSERT INTO notifications(task_id,kind,dedupe_key,text,created_at) VALUES($1,'approval',$2,$3,$4)", [task.id,`approval:${task.id}:1`,key,new Date()]);
     }
     await db.query("INSERT INTO service_health(name,ok,detail) VALUES('line_quota',true,'本月已用 200／上限 200 則') ON CONFLICT(name) DO UPDATE SET ok=true,detail=EXCLUDED.detail");
     await flushLinePrivate(db, "ExampleToken305");
