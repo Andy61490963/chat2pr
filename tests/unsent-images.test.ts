@@ -1039,7 +1039,7 @@ describe("按鈕回答後的純文字任務", () => {
     expect((await latestTask()).status).toBe(valid ? "queued" : "awaiting_approval");
   });
 
-  it.each(["換分支", "換類型", "改假設", "重新開啟", "修改需求", "指定其他專案", "加入參考專案"] as const)("%s升版後不能沿用先前許可", async action => {
+  it.each(["換分支", "換類型", "改假設", "重新開啟", "修改需求", "指定其他專案", "加入參考專案", "清空參考專案"] as const)("%s升版後不能沿用先前許可", async action => {
     const [other] = await db.query<{ id: string }>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('示範專案','sample/example',true,now()) RETURNING id");
     await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)", [group, other.id]);
     const task = await waitingQuery("可用", 0);
@@ -1060,6 +1060,9 @@ describe("按鈕回答後的純文字任務", () => {
       case "修改需求": await must(task.id, "amend", amendment); break;
       case "指定其他專案": await must(task.id, "assign", { project_id: other.id }); break;
       case "加入參考專案": await must(task.id, "assign", { related_project_ids: [other.id] }); break;
+      case "清空參考專案":
+        await db.query("UPDATE tasks SET project_routing=jsonb_set(project_routing,'{relatedProjects}',$2) WHERE id=$1", [task.id, JSON.stringify([{ id: other.id, name: "示範專案", repo: "sample/example" }])]);
+        await must(task.id, "assign", { related_project_ids: [] }); break;
     }
     const updated = await latestTask();
     expect(updated.version).toBeGreaterThan(task.version);
@@ -1076,6 +1079,20 @@ describe("按鈕回答後的純文字任務", () => {
     await db.query("UPDATE tasks SET auto_continue_version=NULL WHERE id=$1", [task.id]);
     expect((await post(task, "relink", { parent_id: parent.id })).json()).toEqual({ id: task.id, status: "awaiting_approval" });
     expect((await detail(task.id)).task.approved_version).toBeNull();
+  });
+  it.each(["回答後", "先改接後"] as const)("%s再改接到已確認父題，不沿用前一版本的許可", async first => {
+    const parent = await answeredParent();
+    const task = await waitingQuery("可用", 0);
+    if (first === "回答後") {
+      expect((await post(task, "answer", { text: "請提供金鑰的實際值" })).json()).toMatchObject({ status: "awaiting_approval" });
+    } else {
+      const other = await ready("query", 0);
+      expect((await post(task, "relink", { parent_id: other.id })).json()).toMatchObject({ status: "awaiting_approval" });
+    }
+    const updated = (await detail(task.id)).task;
+    expect(updated.auto_continue_version).not.toBe(updated.version);
+    expect((await post(updated, "relink", { parent_id: parent.id })).json()).toMatchObject({ status: "awaiting_approval" });
+    expect(await approvals(task.id)).toEqual(held);
   });
   it.each(["已編輯", "已到期"] as const)("已完成查詢的來源%s，即使版本沒變，改接仍須確認", async reason => {
     await start("discord");
