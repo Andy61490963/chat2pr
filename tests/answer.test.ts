@@ -114,7 +114,7 @@ describe("在群組發問", () => {
       .rejects.toMatchObject({ code: "23514", constraint: "tasks_auto_continue_version_check" });
     expect(await reload(task.id)).toEqual(before);
   });
-  it("判讀缺一件事時，在群組發出補問與常見答案", async () => {
+  it.each([false, true])("判讀缺一件事時發出補問；分支不明確時不給許可（%s）", async (uncertain) => {
     const id = randomUUID();
     await new Line(db).ingest({
       events: [
@@ -150,6 +150,7 @@ describe("在群組發問", () => {
         {
           kind: "clarification",
           projectId: project,
+          ...(uncertain && { targetBranch: { name: projects[0].base_branch, basis: "uncertain" as const, reason: "請確認分支", evidence: [] } }),
           taskType: "query",
           title: "匯出問題",
           summary: "匯出怪怪的",
@@ -174,6 +175,8 @@ describe("在群組發問", () => {
     expect(n.text).toContain("是按了沒下載，還是下載後內容不對？");
     expect(n.text).toContain("沒有下載／內容不對");
     expect(n.text).toContain("「回覆」這則訊息");
+    const task = await db.one<Task>("SELECT * FROM tasks WHERE group_id='group-a'");
+    expect(task.auto_continue_version).toBe(uncertain ? null : task.version);
   });
 });
 
