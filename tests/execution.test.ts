@@ -1,4 +1,6 @@
 import { beforeEach, afterAll, it, expect, vi } from "vitest";
+import { groupGate, queuedAt } from "./transaction-order.js";
+import { Retrieval } from "../server/retrieval.js";
 import { reviewVerdict } from "../server/pr-body.js";
 import { phaseEndEvents } from "../server/test-failures.js";
 import { transientFailure, claimAutoResume, isTransientValidationFailure } from "../server/execution.js";
@@ -1028,8 +1030,10 @@ it("GitHub 請求進行中取消任務，不會被完成回覆覆蓋，並通知
 it.each([
   { cleaned:true, remote:"原分支" }, { cleaned:false, remote:"原分支" },
   { cleaned:true, remote:"來源不符" }, { cleaned:true, remote:"編號不符" },
+  { cleaned:true, remote:"儲存庫編號不符" },
 ])("發布完成時儲存庫遺失後接回，取消成功 $cleaned、$remote，不重複開 PR", async ({cleaned,remote}) => {
   const s = await scenario();
+  await db.query("UPDATE projects SET repo_id=17 WHERE id=$1",[s.task.project_id]);
   const publish = s.github.publish.bind(s.github);
   let publishedBranch: string | undefined;
   s.github.publish = async (...args) => {
@@ -1043,7 +1047,7 @@ it.each([
   };
   const find = vi.spyOn(s.github, "findPr").mockImplementation(async (_p, branch) => {
     if (branch !== publishedBranch) return undefined!;
-    return {number:remote==="編號不符"?3:2,html_url:"https://github.com/test/repo/pull/2",state:"open",head:{ref:branch,repo:{full_name:remote==="來源不符"?"example/other":"test/repo"}},base:{ref:"main",repo:{full_name:"test/repo"}}} as Awaited<ReturnType<GitHub["findPr"]>>;
+    return {number:remote==="編號不符"?3:2,html_url:"https://github.com/test/repo/pull/2",state:"open",head:{ref:branch,repo:{id:remote==="儲存庫編號不符"?18:17,full_name:remote==="來源不符"?"example/other":"test/repo"}},base:{ref:"main",repo:{id:17,full_name:"test/repo"}}} as Awaited<ReturnType<GitHub["findPr"]>>;
   });
   const call = s.runner.call.bind(s.runner);
   s.runner.call = async <T>(path:string, raw:unknown, timeout?:number) => {
@@ -1061,7 +1065,7 @@ it.each([
   expect(await db.query("SELECT id FROM runs WHERE completed_at IS NULL")).toHaveLength(cleaned ? 0 : 1);
   expect(s.counts().published).toBe(1);
   if (cleaned) {
-    expect(find.mock.calls.some(([,branch]) => branch===publishedBranch)).toBe(true);
+    expect(find).toHaveBeenCalledWith(expect.objectContaining({id:s.task.project_id}),publishedBranch,2);
     const saved=await db.one<Task>("SELECT * FROM tasks");
     expect(saved).toMatchObject({status:"failed",approved_version:null,
       pr_number:remote==="原分支"?2:null,pr_url:remote==="原分支"?"https://github.com/test/repo/pull/2":null});
@@ -1256,6 +1260,25 @@ it.each(["成功", "失敗", "補問"].flatMap(result =>
     expect(!!saved.setup_input).toBe(result === "補問");
     if (result === "失敗") expect(saved.validation_error).toContain("範例指令失敗");
   });
+
+it.each(["驗證","索引"])("跨群組的訊息索引與環境驗證交錯，%s先開始，兩邊的結果都保存", async first => {
+  const s = await scenario();
+  const project = await db.one<Project>("SELECT * FROM projects");
+  await db.query("INSERT INTO groups(id,name) VALUES('group-b','第二範例群組')");
+  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)", [project.id]);
+  await db.query("UPDATE settings SET value=jsonb_set(value,'{rag_enabled}','true')");
+  await db.query("INSERT INTO messages(id,group_id,type,text) VALUES('sample1','group-a','text','範例一'),('sample2','group-b','text','範例二')");
+  const index = () => new Retrieval(db,{embed:async texts => texts.map(() => Array<number>(1024).fill(1))}).indexBatch();
+  const validate = () => s.execution.validate(project);
+  const pair = first === "驗證" ? [validate,index] as const : [index,validate] as const;
+  const results = await queuedAt(groupGate, "group-a", pair[0], pair[1]);
+  expect(results[first === "驗證" ? 0 : 1]).toEqual({ok:true});
+  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid,validation_error FROM projects WHERE id=$1",[project.id]))
+    .toEqual({enabled:true,valid:true,validation_error:null});
+  expect(await db.query("SELECT ref_id,group_id FROM embeddings WHERE kind='message' ORDER BY ref_id"))
+    .toEqual([{ref_id:"sample1",group_id:"group-a"},{ref_id:"sample2",group_id:"group-b"}]);
+  expect(await index()).toBe(0);
+});
 
 it("已停用且驗證過的專案遇到無關變動，保存成功結果並保留停用", async () => {
   const s = await scenario();
