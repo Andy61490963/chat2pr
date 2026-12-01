@@ -2227,6 +2227,9 @@ ${querySummary(answer)}`,
             const verdict = JSON.parse(JSON.parse(review.stdout).final);
             if (typeof verdict?.passed !== "boolean" || !Array.isArray(verdict.findings))
               throw new ReviewBlocked({ category: "system", plain: "審查沒有回傳有效判決，未發布", action: "請核對審查紀錄及執行器版本，再接續驗證已保留的候選", group: "審查結果不完整，請管理者核對紀錄", detail: "缺少通過或退回判決，或問題清單格式不符" });
+            if (verdict.evidenceRequest !== undefined && verdict.evidenceRequest !== "none" &&
+                (verdict.passed || verdict.blocker !== "evidence" || !["candidateReplay", "unavailable"].includes(verdict.evidenceRequest)))
+              throw new ReviewBlocked({ category: "system", plain: "補證要求與審查判決不一致，未發布", action: "請管理者核對審查判決與缺少的證據，再接續驗證已保留的候選", group: "審查判決不一致，請管理者核對紀錄", detail: "非阻擋的判決不應同時要求補證，或補證種類無法辨識" });
             return verdict;
           };
           let result = await reviewCandidate();
