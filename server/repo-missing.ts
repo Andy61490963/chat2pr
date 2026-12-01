@@ -155,9 +155,12 @@ export async function checkLostPublication(db: Database, github: GitHub, project
   const same = target.repoId && project.repo_id
     ? target.repoId === String(project.repo_id)
     : target.repo.toLowerCase() === repo;
-  const pr = same ? await github.findPr(project, target.branch) : undefined;
-  const confirmed = pr && (target.number === undefined || target.number === pr.number) && pr.head.ref === target.branch && pr.base.ref === target.base &&
-    pr.head.repo?.full_name.toLowerCase() === repo && pr.base.repo.full_name.toLowerCase() === repo;
+  const pr = same ? await github.findPr(project, target.branch, target.number) : undefined;
+  const repoId = target.repoId ?? project.repo_id;
+  const matches = (remote: { id: number; full_name: string } | null) =>
+    remote?.full_name.toLowerCase() === repo && (repoId == null || String(remote.id) === String(repoId));
+  const confirmed = pr && (target.number === undefined || target.number === pr.number) &&
+    pr.head.ref === target.branch && pr.base.ref === target.base && matches(pr.head.repo) && matches(pr.base.repo);
   if (confirmed && pr.state === "closed" && !pr.merged_at) return false;
   const detail = confirmed
     ? `儲存庫遺失前已發布 PR #${pr.number}。請先檢視該 PR；若已合併，請結束此任務；若決定另做，請先關閉原 PR 再重試。`
