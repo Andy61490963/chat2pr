@@ -1470,7 +1470,7 @@ export class Execution {
         const phaseTimeoutMs = Math.max(1000, deadline - Date.now());
         const started = new Date();
         const pendingPhase = this.runner.call<PhaseResult>(
-            "phase",
+            planWork ? "phase/spec-plan" : "phase",
             {
               runId,
               image: project.image,

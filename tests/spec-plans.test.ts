@@ -154,6 +154,7 @@ async function work(
   }) => Promise<string> | string,
   twice = false,
   diagnostics?: string,
+  legacyRunner = false,
 ) {
   const { id } = await db.one<{ id: string }>(
     "SELECT id FROM tasks WHERE spec_plan_id=$1 ORDER BY created_at DESC LIMIT 1",
@@ -180,7 +181,8 @@ async function work(
           images: TaskImage[];
         };
       };
-      if (path === "phase") {
+      if (path === "phase/spec-plan" && legacyRunner) throw new AppError(404, "執行器不支援唯讀規劃");
+      if (path === "phase" || path === "phase/spec-plan") {
         expect(b.phase).toBe("code");
         expect(b.open).toBe(false);
         expect(b.job).toMatchObject({
@@ -1194,4 +1196,9 @@ it.each(["超量", "未送出"])("圖片%s時，建立規劃回傳處理方式�
   expect(response.statusCode).toBe(409);
   expect(response.json().error).toContain("重新送出");
   expect(await db.query("SELECT id FROM tasks WHERE spec_plan_id IS NOT NULL")).toEqual([]);
+});
+it("舊執行器拒絕唯讀規劃時不會以一般階段執行", async () => {
+  const plan=await start((await seed(1)).source);
+  expect(await work(plan,({items})=>output(items),false,undefined,true)).toBe(0);
+  expect((await get(plan.id)).status).toBe("failed");
 });

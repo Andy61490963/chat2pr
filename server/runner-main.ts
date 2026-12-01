@@ -3,7 +3,7 @@ import { maskCredentials } from "../shared/credentials.js";
 import { ObservationBuffer, RunnerResponseError, safeDetail } from "./observation.js";
 import { registerRunnerSecrets } from "./runner-secrets.js";
 import { registerRunnerAuth } from "./runner-auth.js";
-import Fastify from "fastify";
+import Fastify, { type FastifyRequest, type FastifyReply } from "fastify";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -472,7 +472,7 @@ app.post("/derived-image", async (req) => {
   });
   return result;
 });
-app.post("/phase", async (req, reply) => {
+async function runPhase(req: FastifyRequest, reply: FastifyReply) {
   const b = Job.extend({
     phase: z.enum(["install", "test", "code", "review", "collect"]),
     command: z.string().max(8000).optional(),
@@ -498,6 +498,8 @@ app.post("/phase", async (req, reply) => {
     egress: Domains.optional(),
   }).parse(req.body);
   const planning = b.phase === "code" && b.job?.specPlan === true;
+  if (req.routeOptions.url === "/phase/spec-plan" && (!planning || b.full || b.open || b.env?.length || b.job?.packages || b.job?.open))
+    throw new AppError(400, "唯讀規劃的階段或權限設定不符。");
   const observe = (e: Parameters<ObservationBuffer["add"]>[2]) => {
     if (planning && e.kind !== "phase_start" && e.kind !== "phase_end") return;
     observations.add(b.runId, b.phase, planning ? { kind: e.kind, exitCode: e.exitCode } : e);
@@ -605,7 +607,9 @@ app.post("/phase", async (req, reply) => {
   } finally {
     reviewDeadline?.close();
   }
-});
+}
+app.post("/phase", runPhase);
+app.post("/phase/spec-plan", runPhase);
 // 需求辨識：不掛載任何儲存庫的一次性容器。
 app.post("/environment", async (req) => {
   const { image } = z
