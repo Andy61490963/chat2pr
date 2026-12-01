@@ -264,6 +264,8 @@ export class Tasks {
             )
           ).rows[0]
         : null;
+      // 改派會再取得新專案的外鍵鎖，所以和目前的專案一起依 ID 鎖定，順序和群組設定相同。
+      const target = assignment?.data?.project_id ?? null;
       let references: AssignmentProject[] = [];
       if (relatedIds?.length && relatedIds.length <= maxRelatedProjects) {
         // 先鎖專案再鎖任務，和專案設定異動觸發器的順序一致。
@@ -271,18 +273,18 @@ export class Tasks {
           await c.query<AssignmentProject>(
             `SELECT p.id,p.name,p.repo,p.enabled,p.validated_at,p.repo_missing_at
              FROM projects p JOIN tasks t ON t.id=$1
-             WHERE p.id=t.project_id OR (t.mode='query' AND EXISTS (
+             WHERE p.id=t.project_id OR p.id=$3::uuid OR (t.mode='query' AND EXISTS (
                SELECT 1 FROM group_projects gp WHERE gp.group_id=t.group_id
                AND gp.project_id=p.id AND gp.project_id::text=ANY($2::text[])
              ))
              ORDER BY p.id FOR SHARE OF p`,
-            [id, relatedIds],
+            [id, relatedIds, target],
           )
         ).rows;
       } else if (!binding)
         await c.query(
-          "SELECT p.id FROM projects p JOIN tasks t ON t.project_id=p.id WHERE t.id=$1 FOR SHARE OF p",
-          [id],
+          "SELECT p.id FROM projects p JOIN tasks t ON t.id=$1 WHERE p.id=t.project_id OR p.id=$2::uuid ORDER BY p.id FOR SHARE OF p",
+          [id, target],
         );
       const t = (
         await c.query("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", [id])

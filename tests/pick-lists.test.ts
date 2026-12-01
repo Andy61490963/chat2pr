@@ -294,7 +294,7 @@ describe("待挑選清單和任務建立", () => {
 it("清單項目的專案順序和識別碼相反，另一個群組同時解除綁定，兩邊都完成", async () => {
   const small = "00000000-0000-4000-8000-00000000000a";
   const large = "ffffffff-ffff-4fff-bfff-fffffffffff0";
-  await meeting(2);
+  await meeting(3);
   await db.query("INSERT INTO groups(id,name) VALUES('group-b','範例乙群組')");
   for (const [id, repo] of [
     [large, "example/b"],
@@ -307,7 +307,7 @@ it("清單項目的專案順序和識別碼相反，另一個群組同時解除�
   for (const group of ["group-a", "group-b"])
     for (const id of [large, small])
       await db.query("INSERT INTO group_projects VALUES($1,$2)", [group, id]);
-  // 兩個項目依序屬於較大與較小的專案；按下建立時走真正的 API。
+  // 前兩個項目依序屬於較大與較小的專案；按下建立時走真正的 API。
   await db.query(
     "UPDATE pick_lists SET items=jsonb_set(jsonb_set(items,'{0,project_id}',to_jsonb($1::text)),'{1,project_id}',to_jsonb($2::text))",
     [large, small],
@@ -337,7 +337,7 @@ it("清單項目的專案順序和識別碼相反，另一個群組同時解除�
             headers,
             payload: {
               version: list.version,
-              itemIds: list.items.map((item) => item.id),
+              itemIds: list.items.slice(0, 2).map((item) => item.id),
             },
           }),
       ],
