@@ -581,7 +581,7 @@ async function refused(id: string, action: Action, reason: string, body: object 
 /** 圖片都交給 AI 看過、已指定專案的待確認任務。 */
 async function ready(mode: Mode = "change", images = 1) {
   await send({ images, text: "請依附圖調整範例表格欄寬" });
-  await triage((fresh) => [decision(ids(fresh), { taskType: mode })]);
+  await triage((fresh) => [decision(ids(fresh), { taskType: mode, projectId })]);
   const { id } = await latestTask();
   await must(id, "assign");
   return (await detail(id)).task;
@@ -773,6 +773,23 @@ async function answeredParent() {
 }
 
 describe("按鈕回答後的純文字任務", () => {
+  it.each([true, false])("指定同一專案只能延續原有許可（%s）", async valid => {
+    const task = await waitingQuery("可用", 0);
+    await db.query("UPDATE tasks SET auto_continue_version=CASE WHEN $2 THEN version END WHERE id=$1", [task.id, valid]);
+    await must(task.id, "assign");
+    const updated = await latestTask();
+    expect(updated.auto_continue_version).toBe(valid ? updated.version : null);
+    await memberAnswer(updated, "看板回答");
+    expect((await latestTask()).status).toBe(valid ? "queued" : "awaiting_approval");
+  });
+
+  it("改接到已確認的上一題不能替代本版許可", async () => {
+    const parent = await answeredParent();
+    const task = await ready("query", 0);
+    await db.query("UPDATE tasks SET auto_continue_version=NULL WHERE id=$1", [task.id]);
+    expect((await post(task, "relink", { parent_id: parent.id })).json()).toEqual({ id: task.id, status: "awaiting_approval" });
+    expect((await detail(task.id)).task.approved_version).toBeNull();
+  });
   it.each(combinations)("%s：回答後按任務類型執行，修改須先編輯與人工確認（%s）", async (where, mode) => {
       await start(where);
       const way = where === "line" ? "LINE 按鈕" : "Discord 按鈕";
@@ -1012,6 +1029,9 @@ describe("自動排程：先存內容與圖片引用，可用才排程", () => {
     const [parent] = await db.query<{ id: string }>(
       `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,dedupe_key)
        VALUES($1,$2,'上一題','說明','[]','answered','query','relink-parent') RETURNING id`, [other.id, group]);
+    await db.query(`INSERT INTO task_project_confirmations(task_id,version,project_id,config_version,binding_version,mode,kind,actor,target_branch)
+      SELECT t.id,t.version,p.id,p.config_version,g.binding_version,t.mode,'manual','範例管理者',t.target_branch
+      FROM tasks t JOIN projects p ON p.id=t.project_id JOIN groups g ON g.id=t.group_id WHERE t.id=$1`, [parent.id]);
     const relinked = await app.inject({ method: "POST", url: `/api/tasks/${task.id}/relink`, headers,
       payload: { version: task.version, parent_id: parent.id } });
     expect(relinked.json()).toEqual({ id: task.id, status: "queued" });

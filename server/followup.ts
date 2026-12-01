@@ -388,7 +388,7 @@ export async function relinkTask(
       throw new AppError(409, "處理中的任務不能改接，請等它結束或先取消");
     if (parentId === t.parent_id) throw new AppError(422, "已經是接續這一題");
     let parent: Task | undefined;
-    let usable: { binding_version: number } | undefined;
+    let usable: { binding_version: number; confirmed: boolean; base_branch: string } | undefined;
     if (parentId) {
       parent = (
         await c.query<Task>("SELECT * FROM tasks WHERE id=$1 AND group_id=$2", [
@@ -402,23 +402,25 @@ export async function relinkTask(
         throw new AppError(422, "不能改接到這一題後面的追問");
       usable = (
         await c.query(
-          `SELECT g.binding_version FROM projects p JOIN group_projects gp ON gp.project_id=p.id JOIN groups g ON g.id=gp.group_id
+          `SELECT g.binding_version,task_project_confirmed($3) AS confirmed,p.base_branch FROM projects p JOIN group_projects gp ON gp.project_id=p.id JOIN groups g ON g.id=gp.group_id
            WHERE p.id=$1 AND g.id=$2 AND p.enabled AND p.validated_at IS NOT NULL AND g.left_at IS NULL`,
-          [parent.project_id, t.group_id],
+          [parent.project_id, t.group_id, parent.id],
         )
-      ).rows[0] as { binding_version: number } | undefined;
+      ).rows[0];
       if (!usable || !parent.target_branch)
         throw new AppError(409, "那一題的專案已停用或不再綁定此群組");
     }
     const ready =
       !!parent &&
+      usable?.confirmed &&
+      (t.project_id === parent.project_id || parent.target_branch === usable.base_branch) &&
       t.mode === "query" &&
       !t.risk_reasons.length &&
       !t.missing.length &&
       !t.question;
     // 改接不會改變圖片來源；先檢查，再用一次更新同時存下改接結果與狀態。
     const blockers = ready ? await imageBlockersFor(c, t) : undefined;
-    const auto = blockers?.length === 0;
+    const auto = blockers?.length === 0 && t.auto_continue_version === t.version;
     const routing = parent
       ? {
           status: "clear",
@@ -479,7 +481,7 @@ export async function relinkTask(
       c,
     );
     if (auto) await saveProjectConfirmation(c, updated, "manual", actor);
-    else await approvalNotice(c, updated, true, blockers);
+    else await approvalNotice(c, updated, true, blockers?.length ? blockers : undefined);
     return { id: updated.id, status: updated.status };
   });
 }

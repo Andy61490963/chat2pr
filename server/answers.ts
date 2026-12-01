@@ -163,7 +163,6 @@ export async function applyAnswer(
       ? parseSchedule(text)
       : null;
   const ready =
-    task.auto_continue_version === task.version &&
     task.mode === "query" &&
     !missing.length &&
     !risks.length &&
@@ -172,7 +171,10 @@ export async function applyAnswer(
     (byMember || task.project_routing?.status === "clear");
   // 回答不會增加圖片；先檢查，再用一次更新同時存下回答與狀態。
   const blockers = ready ? await imageBlockersFor(c, task) : undefined;
-  const auto = blockers?.length === 0;
+  const auto = blockers?.length === 0 && task.auto_continue_version === task.version;
+  if (!auto && blockers?.length === 0 && !(await c.query(
+    "SELECT 1 FROM group_projects WHERE group_id=$1 AND project_id=$2", [task.group_id, task.project_id],
+  )).rowCount) throw new AppError(409, "專案或綁定已變更，請重新確認");
   const t = (
     await c.query<Task>(
       `UPDATE tasks SET summary=$3,missing=$4,risk_reasons=$5,question=NULL,suggestions='[]',version=version+1,
@@ -217,7 +219,7 @@ export async function applyAnswer(
       byMember ? "manual" : "evidence",
       byMember ? actor : "延續已確認的專案",
     );
-  else await approvalNotice(c, t, true, blockers);
+  else await approvalNotice(c, t, true, blockers?.length ? blockers : undefined, true);
   return t;
 }
 

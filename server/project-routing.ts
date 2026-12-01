@@ -265,6 +265,7 @@ export async function approvalNotice(
   task: Task,
   announce = true,
   blockers?: ImageBlocker[],
+  answered = false,
 ) {
   const p = task.project_id
     ? (
@@ -273,7 +274,7 @@ export async function approvalNotice(
         ])
       ).rows[0]
     : null;
-  const reason = task.project_routing?.reason ?? "請確認本次需求與目標專案";
+  const reason = (answered ? "已收到回答，等待管理者確認。\n" : "") + (task.project_routing?.reason ?? "請確認本次需求與目標專案");
   const suggestedIds =
     task.project_routing?.unboundSuggestions?.map((s) => s.projectId) ?? [];
   const suggested = suggestedIds.length
