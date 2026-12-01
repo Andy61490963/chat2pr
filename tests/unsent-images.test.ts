@@ -1502,6 +1502,24 @@ it("綁定並指定先等綁定表，同版本只會一次更改群組並保留�
   expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='bind_assign'", [task.id])).toHaveLength(1);
 });
 
+it.each(["變更環境", "刪除專案"])("專案設定的%s先等群組，才更新專案與任務", async way => {
+  if (way === "刪除專案") await db.transaction(c => markRepoMissing(c, "test/repo", "missing"));
+  const project = await db.one("SELECT * FROM projects WHERE id=$1", [projectId]);
+  const update = () => app.inject(way === "變更環境"
+    ? { method: "PUT", url: `/api/projects/${projectId}`, headers, payload: { ...project, enabled: false, base_branch: "example" } }
+    : { method: "DELETE", url: `/api/projects/${projectId}`, headers }).then(r => r.statusCode);
+  const results = await queuedAt(groupGate, group, update, update,
+    () => db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT", [projectId]));
+  expect(results).toEqual([200, way === "變更環境" ? 409 : 404]);
+  if (way === "變更環境") {
+    expect(await db.one("SELECT enabled,validated_at,base_branch FROM projects WHERE id=$1", [projectId]))
+      .toEqual({ enabled: false, validated_at: null, base_branch: "example" });
+  } else {
+    expect(await db.query("SELECT id FROM projects WHERE id=$1", [projectId])).toHaveLength(0);
+    expect(await db.query("SELECT id FROM audit WHERE kind='project_deleted'")).toHaveLength(1);
+  }
+});
+
 it("兩個群組的任務在同一筆交易停下，接回時每筆都要重新核准", async () => {
   await db.query("INSERT INTO groups(id,name,enabled) VALUES('group-b','範例乙群組',true)");
   await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)", [projectId]);
