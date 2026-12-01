@@ -290,6 +290,22 @@ ALTER TABLE embeddings DROP CONSTRAINT IF EXISTS embeddings_kind_check;
 ALTER TABLE embeddings ADD CONSTRAINT embeddings_kind_check CHECK(kind IN ('message','task','memory','knowledge','repo','outcome','image'));
 ALTER TABLE group_memories ADD COLUMN IF NOT EXISTS discord_thread_id text;
 
+CREATE TABLE IF NOT EXISTS spec_plans (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), group_id text NOT NULL REFERENCES groups(id),
+ project_id uuid REFERENCES projects(id), branch text NOT NULL, base_sha text NOT NULL,
+ config_version integer NOT NULL, binding_version integer NOT NULL, version integer NOT NULL DEFAULT 1 CHECK(version>0),
+ selection jsonb NOT NULL CHECK(selection->>'kind' IN ('tasks','list')), snapshot jsonb NOT NULL,
+ status text NOT NULL CHECK(status IN ('planning','ready','incomplete','failed','stale','discarded')),
+ detail text NOT NULL DEFAULT '', draft_steps jsonb NOT NULL DEFAULT '[]' CHECK(jsonb_typeof(draft_steps)='array' AND jsonb_array_length(draft_steps)<=20),
+ exclusions jsonb NOT NULL DEFAULT '{}', prior_risks jsonb NOT NULL DEFAULT '{}', work_id uuid UNIQUE,
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS spec_plan_claims (
+ item_id uuid PRIMARY KEY, plan_id uuid NOT NULL REFERENCES spec_plans(id) ON DELETE CASCADE
+);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS spec_plan_id uuid REFERENCES spec_plans(id);
+DELETE FROM embeddings e USING tasks t WHERE t.spec_plan_id IS NOT NULL AND e.kind IN ('task','outcome') AND e.ref_id=t.id::text;
+DELETE FROM rag_pending e USING tasks t WHERE t.spec_plan_id IS NOT NULL AND e.kind IN ('task','outcome') AND e.ref_id=t.id::text;
 CREATE OR REPLACE VIEW rag_sources AS
  SELECT 'message'::text kind, id ref_id, group_id, NULL::uuid project_id, text AS content, received_at AS source_time, discord_thread_id
  FROM messages WHERE type='text' AND NOT revoked AND text IS NOT NULL AND text<>''
@@ -301,7 +317,7 @@ CREATE OR REPLACE VIEW rag_sources AS
  WHERE NOT m.revoked AND m.received_at>message_retention_cutoff() AND m.image IS NOT NULL AND encode(sha256(m.image),'hex')=o.source_hash
  UNION ALL
  SELECT 'task', id::text, group_id, project_id, concat_ws(E'\n',title,summary,acceptance::text), updated_at,discord_thread_id
- FROM tasks t WHERE project_id IS NULL OR EXISTS (SELECT 1 FROM group_projects g WHERE g.group_id=t.group_id AND g.project_id=t.project_id)
+ FROM tasks t WHERE t.spec_plan_id IS NULL AND (project_id IS NULL OR EXISTS (SELECT 1 FROM group_projects g WHERE g.group_id=t.group_id AND g.project_id=t.project_id))
  UNION ALL
  SELECT 'memory', id::text, group_id, project_id, content, created_at,discord_thread_id FROM group_memories m
  WHERE project_id IS NULL OR EXISTS (SELECT 1 FROM group_projects g WHERE g.group_id=m.group_id AND g.project_id=m.project_id)
@@ -314,7 +330,7 @@ CREATE OR REPLACE VIEW rag_sources AS
      '審查：'||left(nullif(review_note,''),800),
      CASE WHEN status='failed' THEN '失敗原因：'||left(coalesce(last_error,'未記錄'),800) END,
      CASE status WHEN 'merged' THEN '狀態：已合併' WHEN 'ready' THEN '狀態：待合併' ELSE '狀態：需要處理，未合併' END), updated_at,discord_thread_id
- FROM tasks t WHERE status IN ('ready','merged','failed') AND project_id IS NOT NULL
+ FROM tasks t WHERE spec_plan_id IS NULL AND status IN ('ready','merged','failed') AND project_id IS NOT NULL
  AND EXISTS (SELECT 1 FROM group_projects g WHERE g.group_id=t.group_id AND g.project_id=t.project_id);
 
 CREATE OR REPLACE FUNCTION rag_source_changed() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -324,7 +340,8 @@ BEGIN
  ELSE
    rid := NEW.id::text;
    IF k='message' THEN eligible := NOT NEW.revoked AND NEW.type='text' AND coalesce(NEW.text,'')<>'';
-   ELSIF k='outcome' THEN eligible := NEW.project_id IS NOT NULL AND NEW.status IN ('ready','merged','failed');
+   ELSIF k='task' THEN eligible := NEW.spec_plan_id IS NULL;
+   ELSIF k='outcome' THEN eligible := NEW.spec_plan_id IS NULL AND NEW.project_id IS NOT NULL AND NEW.status IN ('ready','merged','failed');
    ELSIF k='knowledge' THEN eligible := NEW.status<>'closed';
    END IF;
  END IF;
@@ -815,24 +832,12 @@ CREATE TABLE IF NOT EXISTS pick_lists (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS open_pick_list_root ON pick_lists(group_id,root_id) WHERE closed_at IS NULL;
 
-CREATE TABLE IF NOT EXISTS spec_plans (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), group_id text NOT NULL REFERENCES groups(id),
- project_id uuid REFERENCES projects(id), branch text NOT NULL, base_sha text NOT NULL,
- config_version integer NOT NULL, binding_version integer NOT NULL, version integer NOT NULL DEFAULT 1 CHECK(version>0),
- selection jsonb NOT NULL CHECK(selection->>'kind' IN ('tasks','list')), snapshot jsonb NOT NULL,
- status text NOT NULL CHECK(status IN ('planning','ready','incomplete','failed','stale','discarded')),
- detail text NOT NULL DEFAULT '', draft_steps jsonb NOT NULL DEFAULT '[]' CHECK(jsonb_typeof(draft_steps)='array' AND jsonb_array_length(draft_steps)<=20),
- exclusions jsonb NOT NULL DEFAULT '{}', prior_risks jsonb NOT NULL DEFAULT '{}', work_id uuid UNIQUE,
- created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS spec_plan_claims (
- item_id uuid PRIMARY KEY, plan_id uuid NOT NULL REFERENCES spec_plans(id) ON DELETE CASCADE
-);
-ALTER TABLE tasks ADD COLUMN IF NOT EXISTS spec_plan_id uuid REFERENCES spec_plans(id)
- CHECK(spec_plan_id IS NULL OR (mode='query' AND parent_id IS NULL AND pr_number IS NULL AND issue_number IS NULL));
 -- 既有安裝也須保留規劃歷史。群組與計畫如有參照，資料庫拒絕直接刪除。
 ALTER TABLE spec_plans ALTER COLUMN project_id DROP NOT NULL;
 DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='tasks'::regclass AND conname='tasks_spec_plan_id_check') THEN
+  ALTER TABLE tasks ADD CONSTRAINT tasks_spec_plan_id_check CHECK(spec_plan_id IS NULL OR (mode='query' AND parent_id IS NULL AND pr_number IS NULL AND issue_number IS NULL));
+ END IF;
  IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='spec_plans'::regclass AND conname='spec_plans_project_id_fkey' AND confdeltype='c') THEN
   ALTER TABLE spec_plans DROP CONSTRAINT spec_plans_project_id_fkey, ADD FOREIGN KEY(project_id) REFERENCES projects(id);
  END IF;

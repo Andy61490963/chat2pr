@@ -354,7 +354,7 @@ export async function queueSnapshot(db: Database, taskId?: string, rowLimit: num
   const running = await db.query<CapacityRun & { project_id: string | null }>(
     `SELECT t.id,t.title,t.mode,t.project_id,p.name AS project,r.status AS phase,r.started_at
      FROM runs r JOIN tasks t ON t.id=r.task_id LEFT JOIN projects p ON p.id=t.project_id
-     WHERE r.completed_at IS NULL ORDER BY r.started_at`,
+     WHERE t.spec_plan_id IS NULL AND r.completed_at IS NULL ORDER BY r.started_at`,
   );
   const queued = await db.query<QueuedRow>(
     `SELECT t.id,t.title,t.mode,t.project_id,p.name AS project,t.created_at,t.retry_at,
@@ -367,7 +367,7 @@ export async function queueSnapshot(db: Database, taskId?: string, rowLimit: num
       COALESCE(g.enabled,false) AS group_enabled,g.left_at IS NOT NULL AS group_left,
       EXISTS(SELECT 1 FROM group_projects gp WHERE gp.group_id=t.group_id AND gp.project_id=t.project_id) AS bound
      FROM tasks t LEFT JOIN projects p ON p.id=t.project_id LEFT JOIN groups g ON g.id=t.group_id
-     WHERE t.status='queued' AND ($1::uuid IS NULL OR t.created_at<=(SELECT created_at FROM tasks WHERE id=$1))
+     WHERE t.spec_plan_id IS NULL AND t.status='queued' AND ($1::uuid IS NULL OR t.created_at<=(SELECT created_at FROM tasks WHERE id=$1))
      ORDER BY t.created_at,t.id LIMIT $2`,
     [taskId ?? null, rowLimit],
   );
@@ -464,7 +464,7 @@ export async function queueEstimate(
     seconds: number | null;
   }>(
     await c.query(
-      `SELECT (SELECT count(*)::int FROM tasks q WHERE q.status='queued' AND q.created_at<=(SELECT created_at FROM tasks WHERE id=$1)) AS position,
+      `SELECT (SELECT count(*)::int FROM tasks q WHERE q.spec_plan_id IS NULL AND q.status='queued' AND q.created_at<=(SELECT created_at FROM tasks WHERE id=$1)) AS position,
         (SELECT count(*)::int FROM runs WHERE completed_at IS NULL) AS running,
         (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM completed_at-started_at))
           FROM (SELECT completed_at,started_at FROM runs WHERE completed_at IS NOT NULL ORDER BY completed_at DESC LIMIT 20) d) AS seconds`,

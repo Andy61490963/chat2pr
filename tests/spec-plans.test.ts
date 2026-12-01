@@ -6,6 +6,7 @@ import { AppError } from "../server/policy.js";
 import type { TaskImage } from "../server/image-context.js";
 import { GitHub } from "../server/github.js";
 import { Execution, type Runner } from "../server/execution.js";
+import { queueSnapshot } from "../server/capacity.js";
 import { Line } from "../server/line.js";
 import { startJobs, recoverInterrupted } from "../server/jobs.js";
 import { checkStuckTasks } from "../server/stuck-tasks.js";
@@ -1229,4 +1230,16 @@ it.each(["清單","既有任務"])("%s的五份文件逐字送到規劃工作",a
   let received:unknown;
   await work(plan,input=>{received=input.sources.map(({id,text})=>({id,text}));return output(input.items)});
   expect(received).toEqual(docs);
+});
+it("規劃工作的身分不出現在成員聊天室、排隊或檢索來源",async()=>{
+  await db.query(`UPDATE settings SET value=value||'{"rag_enabled":true}'::jsonb`);
+  const plan=await start((await seed(1)).source);
+  const task=await db.one<{id:string}>("SELECT id FROM tasks WHERE spec_plan_id=$1",[plan.id]);
+  const queue=await queueSnapshot(db);
+  expect.soft(queue.queued.map(t=>t.id)).not.toContain(task.id);
+  const chat=await app.inject({url:"/api/groups/group-a/messages",headers});
+  expect(chat.statusCode).toBe(200);
+  expect.soft(chat.body).not.toContain(task.id);
+  await work(plan,()=>"規劃格式錯誤");
+  for(const table of ["rag_pending","rag_sources"]) expect.soft(await db.query(`SELECT kind FROM ${table} WHERE kind IN ('task','outcome') AND ref_id=$1`,[task.id])).toEqual([]);
 });
