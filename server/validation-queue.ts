@@ -1,13 +1,14 @@
 import type { JobWithMetadata, PgBoss, SendOptions } from "pg-boss";
 import type { Project } from "../shared/types.js";
 import type { Database, DbClient } from "./db.js";
-import { isTransientValidationFailure, type Execution } from "./execution.js";
+import { isTransientValidationFailure, transientDatabaseError, type Execution } from "./execution.js";
 import { AppError } from "./policy.js";
 
 export type ValidationJob = {
   id: string;
   version?: number;
   progress?: string;
+  original?: { repo: string; revision: number; validation: string };
   /** 上一輪因 Codex 額度受阻：這一輪先確認額度再開始。 */
   resumeQuota?: boolean;
 };
@@ -19,6 +20,9 @@ const live = "j.name='validate' AND j.state IN ('created','retry','active')";
 // 舊工作可能只在去重鍵存版本，或在等鎖重排後沒有版本。
 const version =
   "COALESCE(j.data->>'version',NULLIF(split_part(j.singleton_key,':',2),''))";
+
+// 只用於比對佇列等待期間的驗證結果，工作資料不複製計畫、補問或錯誤內容。
+const validationState = "md5(jsonb_build_array(enabled,validated_at,setup_status,setup_input,setup_plan)::text)";
 
 function queueDb(client: DbClient) {
   return {
@@ -45,8 +49,8 @@ export class ValidationQueue {
     this.db.transaction(async (c) => {
       // 鎖專案列，讓各入口的重複請求依序檢查同一份佇列。
       const project = (
-        await c.query<Pick<Project, "config_version" | "setup_input">>(
-          "SELECT config_version,setup_input FROM projects WHERE id=$1 FOR UPDATE",
+        await c.query<Pick<Project, "config_version" | "setup_input" | "repo"> & {repo_revision: number; validation: string}>(
+          `SELECT config_version,setup_input,repo,repo_revision,${validationState} AS validation FROM projects WHERE id=$1 FOR UPDATE`,
           [id],
         )
       ).rows[0];
@@ -65,7 +69,7 @@ export class ValidationQueue {
       ]);
       const job = await this.boss.send(
         "validate",
-        { id, version: project.config_version },
+        { id, version: project.config_version, original: { repo: project.repo, revision: project.repo_revision, validation: project.validation } },
         queueDb(c),
       );
       if (!job) throw new AppError(503, "環境驗證未能排程，請稍後再試");
@@ -117,6 +121,19 @@ export class ValidationQueue {
       if (typeof result.quota === "string") quotaWait = result.quota;
     } catch (error) {
       // 驗證已寫下原因，只有暫時性問題需要 pg-boss 退避重試。
+      if (transientDatabaseError(error) && Number.isInteger(job.retryCount) &&
+          job.retryCount === job.retryLimit && job.retryCount >= 0 && job.data.original) {
+        const original = job.data.original;
+        // 和同步驗證使用同一把鎖；若有較新的工作或結果，不寫這次失敗原因。
+        await this.db.query(
+          `WITH attempt AS MATERIALIZED (SELECT pg_try_advisory_xact_lock(hashtext('validate:'||$1::text)) AS locked)
+           UPDATE projects SET validation_error='驗證期間資料庫暫時無法完成操作，自動重試次數已用完。',
+             setup_status='請確認資料庫服務恢復後，重新驗證專案。'
+           FROM attempt WHERE attempt.locked AND projects.id=$1::uuid AND config_version=$2 AND repo=$3 AND repo_revision=$4
+             AND repo_missing_at IS NULL AND validation_error IS NULL AND ${validationState}=$5`,
+          [project.id, job.data.version, original.repo, original.revision, original.validation],
+        );
+      }
       if (isTransientValidationFailure(error)) throw error;
       return;
     }
@@ -133,6 +150,7 @@ export class ValidationQueue {
         {
           id: project.id,
           version: project.config_version,
+          original: job.data.original,
           progress: quotaWait ?? waitingForLock,
           ...(quotaWait ? { resumeQuota: true } : {}),
         },
