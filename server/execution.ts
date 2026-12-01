@@ -2269,16 +2269,16 @@ ${querySummary(answer)}`,
               group: `${reason}，請管理者確認後接續驗證`, detail: keyErrorLines(redact(detail), 3, 800),
             });
           }
-          if (result?.blocker !== undefined && !(
+          const verdict = reviewVerdict(result);
+          if ((result.passed === false && verdict.passed) || (result.blocker !== undefined && !(
             (result.blocker === "none" && result.passed === true) ||
-            (result.blocker === "change" && result.passed === false && !reviewVerdict(result).passed)
-          )) {
+            (result.blocker === "change" && result.passed === false && !verdict.passed)
+          ))) {
             throw new ReviewBlocked({
               category: "system", plain: "審查結果與阻擋原因不一致，未發布",
               action: "請管理者核對審查紀錄後重試", group: "請管理者確認審查結果後接續驗證", detail: "",
             });
           }
-          const verdict = reviewVerdict(result);
           reviewNotes = result.evidenceBasis === "commandPair" && verdict.passed
             ? [...new Set(["未取得逐項報告，略過項目是否相同仍待人工確認", ...verdict.notes])]
             : verdict.notes;
