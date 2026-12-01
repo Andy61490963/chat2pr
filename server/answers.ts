@@ -13,6 +13,7 @@ import { withAssumptions } from "../shared/clarification.js";
 import type { Task } from "../shared/types.js";
 import { asksForSchedule, parseSchedule } from "../shared/checks.js";
 import { assertContextText } from "./project-context.js";
+import { sourcesUnchanged } from "./task-context.js";
 
 /**
  * 補問在原地回答：在提出需求的群組發問，成員用「回覆」或在看板直接作答，
@@ -171,7 +172,7 @@ export async function applyAnswer(
     (byMember || task.project_routing?.status === "clear");
   // 回答不會增加圖片；先檢查，再用一次更新同時存下回答與狀態。
   const blockers = ready ? await imageBlockersFor(c, task) : undefined;
-  const auto = blockers?.length === 0 && task.auto_continue_version === task.version;
+  const auto = blockers?.length === 0 && task.auto_continue_version === task.version && await sourcesUnchanged(c, task);
   const t = (
     await c.query<Task>(
       `UPDATE tasks SET summary=$3,missing=$4,risk_reasons=$5,question=NULL,suggestions='[]',version=version+1,

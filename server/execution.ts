@@ -37,7 +37,7 @@ import {
   validateTaskImages,
   validateTaskSources,
 } from "./image-context.js";
-import { recordContextEvidence } from "./task-context.js";
+import { recordContextEvidence, sourcesUnchanged } from "./task-context.js";
 import { scheduleRepoIndex } from "./repo-index.js";
 import { validatedWhileMissing } from "./repo-missing.js";
 import { GitHub, BranchUnavailable } from "./github.js";
@@ -1042,6 +1042,7 @@ export class Execution {
     let pending: { run: string; next: "verify" | "repair" } | undefined;
     // 這次執行逾時並自動接續時，執行紀錄記成 auto_resumed，而不是任務接著的排隊狀態。
     let runOutcome: "auto_resumed" | undefined;
+    let taskQuestion: NeedsProjectInput | undefined;
     const settle = async () => {
       if (!pending) return;
       const { run } = pending;
@@ -1874,7 +1875,10 @@ export class Execution {
           codexSummary = "";
         }
         const questions = taskInputQuestions(codexSummary);
-        if (questions) throw new NeedsProjectInput("AI 等你回答", questions);
+        if (questions) {
+          taskQuestion = new NeedsProjectInput("AI 等你回答", questions);
+          throw taskQuestion;
+        }
         if (task.mode === "query") {
           // 查詢任務：Codex 的最後回覆就是調查報告，不收集變更、不開 PR。
           const output = JSON.parse(code.stdout);
@@ -2342,10 +2346,24 @@ ${querySummary(answer)}`,
       if (e instanceof NeedsProjectInput && runId) {
         const questions = e.questions.map((q) => safeDetail(q.question));
         await this.db.transaction(async (c) => {
+          const current = taskQuestion === e && questions.length === 1 && e.questions[0].kind === "information"
+            ? (await c.query<Task>("SELECT * FROM tasks WHERE id=$1 AND mode='query'", [taskId])).rows[0]
+            : undefined;
+          const intact = current && await sourcesUnchanged(c, current);
           // 使用當次執行的版本；取消或更換設定後不可復活舊工作。
           const pending = (
             await c.query<Task>(
-              "UPDATE tasks SET status='awaiting_approval',version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',missing=$3,question=$5,suggestions='[]',base_sha=NULL,branch=NULL,last_error=$4,updated_at=now() WHERE id=$1 AND status IN ('running','reviewing') AND version=(SELECT version FROM runs WHERE id=$2) RETURNING *",
+              `UPDATE tasks SET status='awaiting_approval',version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',
+                 auto_continue_version=CASE WHEN $6 AND mode='query' AND approved_version=version AND task_project_confirmed(id)
+                   AND risk_reasons='[]' AND pending_paths='{}' AND COALESCE(question,'null')='null'
+                   AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements_text(missing) m(item) WHERE strpos($5::jsonb->>'text',m.item)=0)
+                   AND EXISTS(SELECT 1 FROM groups WHERE id=tasks.group_id AND enabled AND left_at IS NULL)
+                   AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=tasks.id AND version=tasks.version AND outcome='auto_resumed')
+                   THEN version+1 END,
+                 missing=missing || (SELECT COALESCE(jsonb_agg(item ORDER BY pos),'[]') FROM
+                   jsonb_array_elements($3::jsonb) WITH ORDINALITY AS items(item,pos) WHERE NOT missing @> jsonb_build_array(item)),
+                 question=$5,suggestions='[]',base_sha=NULL,branch=NULL,last_error=$4,updated_at=now()
+               WHERE id=$1 AND status IN ('running','reviewing') AND version=(SELECT version FROM runs WHERE id=$2) RETURNING *`,
               [
                 taskId,
                 runId,
@@ -2359,6 +2377,7 @@ ${querySummary(answer)}`,
                       : questions.map((q, i) => `${i + 1}. ${q}`).join("\n"),
                   choices: [],
                 }),
+                !!intact,
               ],
             )
           ).rows[0];

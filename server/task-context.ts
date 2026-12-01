@@ -81,6 +81,15 @@ export async function changedSourceHashes(
   return changed;
 }
 
+export async function sourcesUnchanged(c: DbClient, task: Task) {
+  try {
+    return !(await changedSourceHashes(c, task, false)).size;
+  } catch (error) {
+    if (error instanceof AppError && error.statusCode === 409) return false;
+    throw error;
+  }
+}
+
 export async function confirmedSourceHashes(
   c: DbClient,
   task: Task,

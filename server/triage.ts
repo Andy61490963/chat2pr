@@ -1358,7 +1358,7 @@ export class Triage {
         throw new TriageFailure("invalid_output", 422, undefined, undefined, { outputProblem: "fields",
           schemaIssues: [...codes].map(code => ({ field: "decisions", code })) });
       }
-      const specificQuestion = !!d.question || (d.missing.length === 1 && d.kind === "request");
+      const specificQuestion = !!d.question;
       adjustments.set(d, clarifyDecision(d));
       if (d.question && !specificQuestion) needsHumanReview.add(d);
       if (d.sourceIds.some((id) => !allowed.has(id)))
