@@ -2689,9 +2689,18 @@ it("審查須明確通過且沒有阻擋問題", () => {
   const finding = "src/button.ts:12 按鈕仍是藍色，需改成綠色";
   expect(
     read({ ...reviewDecision([finding]), passed: true, blocker: "none" }),
-  ).toMatchObject({
-    kind: "invalid",
-    reasons: expect.arrayContaining([finding]),
+  ).toEqual({ kind: "change", findings: [finding] });
+  expect(
+    read({
+      ...reviewDecision(["沒有發現任何問題"]),
+      passed: true,
+      blocker: "none",
+      notes: ["請人工核對"],
+    }),
+  ).toEqual({
+    kind: "passed",
+    basis: "none",
+    notes: ["請人工核對", "沒有發現任何問題"],
   });
   expect(read({ ...reviewDecision(), notes: ["", 3] })).toMatchObject({
     kind: "invalid",
