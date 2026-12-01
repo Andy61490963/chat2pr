@@ -11,7 +11,6 @@ import { imageHash, saveTaskImageRefs } from "./image-context.js";
 import { AppError, redact } from "./policy.js";
 import { approvalNotice } from "./project-routing.js";
 import { recordContextEvidence } from "./task-context.js";
-import { nextReviewHolds } from "../shared/review-holds.js";
 
 export type PickItem = Pick<
   Task,
@@ -30,7 +29,6 @@ export type PickItem = Pick<
   | "assumptions"
   | "suggestions"
   | "discord_thread_id"
-  | "review_holds"
 > & {
   configVersion: number | null;
   images: { id: string; hash: string; origin: Message["contextOrigin"] }[];
@@ -374,12 +372,6 @@ export async function updatePickItem(
       ? prior.branch_selection
       : item.branch_selection,
     source_ids: [...new Set([...prior.source_ids, ...item.source_ids])],
-    review_holds: nextReviewHolds(
-      prior.review_holds,
-      1,
-      item.review_holds ?? {},
-      item.branch_selection?.basis === "explicit" ? "branch" : undefined,
-    ),
     risk_reasons: [...new Set([...prior.risk_reasons, ...item.risk_reasons])],
     images: [
       ...new Map(
@@ -457,17 +449,17 @@ async function createPickedTask(
       : [];
   });
   const missing = [...item.missing];
-  const sourceChanged =
+  if (
     item.source_ids.some((id) => !sources.some((m) => m.id === id)) ||
-    images.length !== item.images.length;
-  if (sourceChanged)
+    images.length !== item.images.length
+  )
     missing.push("有來源已無法查看或內容已變更，請查看任務的來源狀態。");
   const {
     rows: [task],
   } = await c.query<Task>(
     `INSERT INTO tasks(group_id,project_id,title,summary,acceptance,missing,risk_reasons,source_ids,
-        status,dedupe_key,project_routing,target_branch,branch_selection,question,assumptions,suggestions,discord_thread_id,review_holds)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,'awaiting_approval',$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`,
+        status,dedupe_key,project_routing,target_branch,branch_selection,question,assumptions,suggestions,discord_thread_id)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,'awaiting_approval',$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
     [
       group.id,
       current ? item.project_id : null,
@@ -495,7 +487,6 @@ async function createPickedTask(
       JSON.stringify(item.assumptions),
       JSON.stringify(item.suggestions),
       item.discord_thread_id ?? null,
-      nextReviewHolds(item.review_holds, 1, { source: sourceChanged }),
     ],
   );
   await c.query(

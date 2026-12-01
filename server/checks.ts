@@ -580,8 +580,8 @@ async function investigate(
       : `檢查對象：${check.target}`;
   const t = (
     await c.query<Task>(
-      `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,approved_version,dedupe_key,suggestions,mode,review_holds)
-       VALUES($1,$2,$3,$4,$5,'[]','[]','{}','queued',1,$6,'[]','query','{}') RETURNING *`,
+      `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,approved_version,dedupe_key,suggestions,mode)
+       VALUES($1,$2,$3,$4,$5,'[]','[]','{}','queued',1,$6,'[]','query') RETURNING *`,
       [
         check.project_id,
         check.group_id,

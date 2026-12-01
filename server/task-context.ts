@@ -93,17 +93,6 @@ export async function sourceReviewReason(c: DbClient, task: Task) {
   }
 }
 
-/** 升版前檢查合併後的全部來源，不只看這次加入的訊息。執行前同樣會拒絕撤回、到期或不存在的來源。 */
-export async function sourcesNeedReview(c: DbClient, groupId: string, ids: string[]) {
-  return !!(
-    await c.query(
-      `SELECT 1 FROM unnest($2::text[]) s(id) LEFT JOIN messages m ON m.id=s.id AND m.group_id=$1
-       WHERE m.id IS NULL OR m.needs_source_review OR m.revoked OR m.received_at<=message_retention_cutoff() LIMIT 1`,
-      [groupId, ids],
-    )
-  ).rowCount;
-}
-
 export async function sourcesUnchanged(c: DbClient, task: Task) {
   return (await sourceReviewReason(c, task)) === null;
 }

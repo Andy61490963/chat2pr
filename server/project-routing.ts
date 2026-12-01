@@ -7,7 +7,6 @@ import {
   imageBlockerReason,
   imageBlockerText,
   projectDescriptionPreselection,
-  reviewHoldReasons,
 } from "../shared/status-glossary.js";
 import type { ImageBlocker } from "../shared/types.js";
 import type {
@@ -277,7 +276,6 @@ export async function approvalNotice(
       ).rows[0]
     : null;
   const reason = (answered ? "已收到回答，等待管理者確認。\n" : "") + (task.project_routing?.reason ?? "請確認本次需求與目標專案");
-  const holds = reviewHoldReasons(task);
   const suggestedIds =
     task.project_routing?.unboundSuggestions?.map((s) => s.projectId) ?? [];
   const suggested = suggestedIds.length
@@ -293,7 +291,7 @@ export async function approvalNotice(
     [
       task.id,
       `approval:${task.id}:${task.version}`,
-      `待確認${task.mode === "query" ? "查詢" : "修改"}：${task.title}\n目標專案：${p ? `${p.name}（${p.repo}）` : "尚未指定"}\n目標分支：${task.target_branch ?? "待選擇"}\n${reason}${suggested.length ? `\n看起來是 ${suggested.join("、")}（尚未綁定這個群組）。` : ""}\n${task.branch_selection?.reason ?? "請核對目標分支"}${holds.length ? `\n需要人工確認：${holds.join("；")}` : ""}\n${blockers ? imageBlockedText(blockers) : nextStep}`,
+      `待確認${task.mode === "query" ? "查詢" : "修改"}：${task.title}\n目標專案：${p ? `${p.name}（${p.repo}）` : "尚未指定"}\n目標分支：${task.target_branch ?? "待選擇"}\n${reason}${suggested.length ? `\n看起來是 ${suggested.join("、")}（尚未綁定這個群組）。` : ""}\n${task.branch_selection?.reason ?? "請核對目標分支"}\n${blockers ? imageBlockedText(blockers) : nextStep}`,
     ],
   );
   if (announce)

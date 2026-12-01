@@ -12,7 +12,6 @@ import { imageBlockersFor } from "./image-context.js";
 import { withAssumptions } from "../shared/clarification.js";
 import type { Task } from "../shared/types.js";
 import { asksForSchedule, parseSchedule } from "../shared/checks.js";
-import { hasContinuePermit } from "../shared/review-holds.js";
 import { assertContextText } from "./project-context.js";
 import { sourcesUnchanged } from "./task-context.js";
 
@@ -173,7 +172,7 @@ export async function applyAnswer(
     (byMember || task.project_routing?.status === "clear");
   // 回答不會增加圖片；先檢查，再用一次更新同時存下回答與狀態。
   const blockers = ready ? await imageBlockersFor(c, task) : undefined;
-  let auto = blockers?.length === 0 && hasContinuePermit(task);
+  let auto = blockers?.length === 0 && task.auto_continue_version === task.version;
   if (auto && (await c.query("SELECT 1 FROM notifications WHERE task_id=$1 AND kind='input_required' LIMIT 1", [task.id])).rowCount)
     auto = await sourcesUnchanged(c, task);
   const t = (
