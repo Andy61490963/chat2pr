@@ -298,6 +298,10 @@ describe("接錯題時改正", () => {
   it("改接到另一題：沿用它的專案與分支並重新排程", async () => {
     const right = await answered("查詢 PLC 欄位", "PLC 的回答");
     const t = await wrong();
+    await db.query("UPDATE tasks SET auto_continue_version=version WHERE id=$1", [t.id]);
+    await db.query(`INSERT INTO task_project_confirmations(task_id,version,project_id,config_version,binding_version,mode,kind,actor,target_branch)
+      SELECT t.id,t.version,p.id,p.config_version,g.binding_version,t.mode,'manual','範例管理者',t.target_branch
+      FROM tasks t JOIN projects p ON p.id=t.project_id JOIN groups g ON g.id=t.group_id WHERE t.id=$1`, [right.id]);
     const r = await relink(t, right.id);
     expect(r.statusCode).toBe(200);
     expect(r.json().status).toBe("queued");
