@@ -17,6 +17,7 @@ const adoptedDocument = `EXISTS (SELECT 1 FROM task_context_evidence e WHERE e.t
   AND ${selectedText} AND e.mechanism='direct' AND e.source_id=m.id)`;
 export const nextDocumentStep = "，請結束這題，從新版文件重新提出。";
 export const nextMessageStep = "，請結束這題，從仍可查看的訊息重新提出。";
+export const editedSourceStep = "來源已編輯，請到看板重新檢視來源後確認。";
 
 // 只依政策選取固定文案；等待取件與永久失效都會擋住確認及執行。
 export function sourceReviewHint(status: Task["status"]) {
@@ -79,6 +80,21 @@ export async function changedSourceHashes(
       changed.set(source.id, { token: source.token, hash: source.hash });
   }
   return changed;
+}
+
+export async function sourceReviewReason(c: DbClient, task: Task) {
+  try {
+    return (await changedSourceHashes(c, task, false)).size
+      ? editedSourceStep
+      : null;
+  } catch (error) {
+    if (error instanceof AppError && error.statusCode === 409) return error.message;
+    throw error;
+  }
+}
+
+export async function sourcesUnchanged(c: DbClient, task: Task) {
+  return (await sourceReviewReason(c, task)) === null;
 }
 
 export async function confirmedSourceHashes(

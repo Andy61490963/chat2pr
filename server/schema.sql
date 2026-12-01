@@ -853,6 +853,8 @@ ALTER TABLE inference_probe_budget ADD COLUMN IF NOT EXISTS early_attempts integ
 CREATE INDEX IF NOT EXISTS audit_task_failure ON audit(task_id,created_at DESC,id DESC) WHERE kind='error';
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS discord_reply_location text NOT NULL DEFAULT 'thread' CHECK(discord_reply_location IN ('thread','channel'));
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS discord_thread_warning text;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS auto_continue_version integer
+  CONSTRAINT tasks_auto_continue_version_check CHECK (auto_continue_version IS NULL OR auto_continue_version <= version);
 CREATE TABLE IF NOT EXISTS discord_request_threads (
   thread_id text PRIMARY KEY, group_id text NOT NULL REFERENCES groups(id) ON DELETE CASCADE, source_id text NOT NULL UNIQUE
 );

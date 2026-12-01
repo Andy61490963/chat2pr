@@ -3,9 +3,11 @@ import type { Database, DbClient } from "./db.js";
 import { AppError, classifyRisk, queryRisk, redact } from "./policy.js";
 import { approvalNotice, saveProjectConfirmation } from "./project-routing.js";
 import { imageBlockersFor } from "./image-context.js";
+import { editedSourceStep, sourceReviewReason } from "./task-context.js";
 import { assertContextText } from "./project-context.js";
 import type { Task } from "../shared/types.js";
 import { shortFollowupTitle } from "../shared/task-title.js";
+import { imageBlockedText } from "../shared/status-glossary.js";
 
 /**
  * 對話串沒有使用者看得到的題數上限。內部只限制讀取深度，避免異常資料造成無窮迴圈；
@@ -388,7 +390,7 @@ export async function relinkTask(
       throw new AppError(409, "處理中的任務不能改接，請等它結束或先取消");
     if (parentId === t.parent_id) throw new AppError(422, "已經是接續這一題");
     let parent: Task | undefined;
-    let usable: { binding_version: number } | undefined;
+    let usable: { binding_version: number; confirmed: boolean; base_branch: string } | undefined;
     if (parentId) {
       parent = (
         await c.query<Task>("SELECT * FROM tasks WHERE id=$1 AND group_id=$2", [
@@ -402,28 +404,54 @@ export async function relinkTask(
         throw new AppError(422, "不能改接到這一題後面的追問");
       usable = (
         await c.query(
-          `SELECT g.binding_version FROM projects p JOIN group_projects gp ON gp.project_id=p.id JOIN groups g ON g.id=gp.group_id
+          `SELECT g.binding_version,task_project_confirmed($3) AS confirmed,p.base_branch FROM projects p JOIN group_projects gp ON gp.project_id=p.id JOIN groups g ON g.id=gp.group_id
            WHERE p.id=$1 AND g.id=$2 AND p.enabled AND p.validated_at IS NOT NULL AND g.left_at IS NULL`,
-          [parent.project_id, t.group_id],
+          [parent.project_id, t.group_id, parent.id],
         )
-      ).rows[0] as { binding_version: number } | undefined;
+      ).rows[0];
       if (!usable || !parent.target_branch)
         throw new AppError(409, "那一題的專案已停用或不再綁定此群組");
     }
     const ready =
       !!parent &&
+      usable?.confirmed &&
+      (t.project_id === parent.project_id || parent.target_branch === usable.base_branch) &&
       t.mode === "query" &&
       !t.risk_reasons.length &&
       !t.missing.length &&
       !t.question;
     // 改接不會改變圖片來源；先檢查，再用一次更新同時存下改接結果與狀態。
-    const blockers = ready ? await imageBlockersFor(c, t) : undefined;
-    const auto = blockers?.length === 0;
+    const blockers = await imageBlockersFor(c, t);
+    const eligible = !!ready && blockers.length === 0 && t.auto_continue_version === t.version;
+    const review = eligible && (await c.query("SELECT 1 FROM messages WHERE group_id=$1 AND id=ANY($2::text[]) AND needs_source_review LIMIT 1", [t.group_id, t.source_ids])).rowCount;
+    // 即使已有其他等待原因，失效的圖片與來源仍要給出可行的下一步。
+    const sourceReason = blockers.length ? null : await sourceReviewReason(c, { ...t, status: "awaiting_approval" });
+    const auto = eligible && !review && sourceReason === null;
+    let nextStep: string | undefined;
+    if (blockers.length) {
+      nextStep = imageBlockedText(blockers);
+    } else if (sourceReason || review) {
+      nextStep = sourceReason ?? editedSourceStep;
+    } else if (!parent) {
+      nextStep = "請到看板確認這個新話題的專案與分支。";
+    } else if (!usable?.confirmed) {
+      nextStep = "父題的專案或分支尚未確認。請到看板核對這題的專案與分支後確認。";
+    } else if (t.project_id !== parent.project_id && parent.target_branch !== usable.base_branch) {
+      nextStep = "專案不同，且父題使用其他分支。請到看板核對這題的目標分支後確認。";
+    } else if (t.mode !== "query") {
+      nextStep = "修改任務須由管理者核准。請到看板檢視修改內容後確認。";
+    } else if (t.question || t.missing.length) {
+      nextStep = t.question ? "請到看板先回答補問。" : "請到看板補齊需求缺漏後確認。";
+    } else if (t.risk_reasons.length) {
+      nextStep = "請到看板檢視這題的風險後確認。";
+    } else if (t.auto_continue_version !== t.version) {
+      nextStep = `${t.project_id ? "" : "原任務尚未指定專案。"}這個需求版本沒有自動繼續許可。請到看板檢視需求、來源與目標分支後確認。`;
+    }
     const routing = parent
       ? {
           status: "clear",
           basis: "followup",
-          reason: `改接到「${parent.title}」，沿用同一個專案與分支`,
+          reason: `改接到「${parent.title}」，依父題選擇目標專案與分支。`,
           evidence: [],
           bindingVersion: usable!.binding_version,
           followupOf: { id: parent.id, title: parent.title },
@@ -431,7 +459,7 @@ export async function relinkTask(
       : {
           status: "uncertain",
           basis: "none",
-          reason: "改成新話題，請確認這次要處理的專案",
+          reason: "已改成獨立話題，不再接續先前的任務。",
           evidence: [],
           bindingVersion: 0,
         };
@@ -479,7 +507,7 @@ export async function relinkTask(
       c,
     );
     if (auto) await saveProjectConfirmation(c, updated, "manual", actor);
-    else await approvalNotice(c, updated, true, blockers);
+    else await approvalNotice(c, updated, true, ready && blockers.length ? blockers : undefined, false, nextStep);
     return { id: updated.id, status: updated.status };
   });
 }

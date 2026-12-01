@@ -63,9 +63,9 @@ const clear = {
 /** 一個等回答的需求，並在群組發出補問（LINE 已給訊息 ID）。 */
 async function waiting(mode: "query" | "change", sentId = "bot-q-1") {
   const t = await db.one<Task>(
-    `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,missing,question,project_routing,dedupe_key)
+    `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,missing,question,project_routing,dedupe_key,auto_continue_version)
      VALUES($1,'group-a','匯出問題','匯出怪怪的','["說明匯出問題"]','awaiting_approval',$2,'["是按了沒下載，還是內容不對？"]',
-     '{"text":"是按了沒下載，還是內容不對？","choices":["沒有下載","內容不對"]}',$3,$4) RETURNING *`,
+     '{"text":"是按了沒下載，還是內容不對？","choices":["沒有下載","內容不對"]}',$3,$4,1) RETURNING *`,
     [project, mode, JSON.stringify(clear), randomUUID()],
   );
   await askInGroup(db.pool, t);
@@ -96,7 +96,39 @@ const reload = (id: string) =>
   db.one<Task>("SELECT * FROM tasks WHERE id=$1", [id]);
 
 describe("在群組發問", () => {
-  it("判讀缺一件事時，在群組發出補問與常見答案", async () => {
+  it.each([null, 0, 1])("引用回答只接受相同版本的許可（%s）", async (permit) => {
+    const task = await waiting("query");
+    await db.query("UPDATE tasks SET auto_continue_version=$2 WHERE id=$1", [task.id, permit]);
+    await reply("沒有下載", "bot-q-1");
+    const after = await reload(task.id);
+    expect(after.question).toBeNull();
+    expect(after.summary).toContain("回答：沒有下載");
+    expect(after.status).toBe(permit === task.version ? "queued" : "awaiting_approval");
+    expect(after.approved_version).toBe(permit === task.version ? after.version : null);
+    expect(after.version).toBe(task.version + 1);
+  });
+  it("資料庫拒絕未來版本的許可，並保留原任務", async () => {
+    const task = await waiting("query");
+    const before = await reload(task.id);
+    await expect(db.query("UPDATE tasks SET auto_continue_version=version+1 WHERE id=$1", [task.id]))
+      .rejects.toMatchObject({ code: "23514", constraint: "tasks_auto_continue_version_check" });
+    expect(await reload(task.id)).toEqual(before);
+  });
+  it("舊任務升級與重跑遷移不回填許可，約束只建立一次", async () => {
+    const task = await waiting("query");
+    await db.transaction(async client => {
+      await client.query("ALTER TABLE tasks DROP COLUMN auto_continue_version");
+      await db.migrate(client);
+      await db.migrate(client);
+      expect((await client.query("SELECT version,auto_continue_version FROM tasks WHERE id=$1", [task.id])).rows)
+        .toEqual([{ version: task.version, auto_continue_version: null }]);
+      expect((await client.query("SELECT conname FROM pg_constraint WHERE conrelid='tasks'::regclass AND conname='tasks_auto_continue_version_check'")).rows)
+        .toEqual([{ conname: "tasks_auto_continue_version_check" }]);
+    });
+    await reply("沒有下載", "bot-q-1");
+    expect(await reload(task.id)).toMatchObject({ status: "awaiting_approval", approved_version: null, question: null });
+  });
+  it.each([false, true])("判讀缺一件事時發出補問；分支不明確時不給許可（%s）", async (uncertain) => {
     const id = randomUUID();
     await new Line(db).ingest({
       events: [
@@ -132,6 +164,7 @@ describe("在群組發問", () => {
         {
           kind: "clarification",
           projectId: project,
+          ...(uncertain && { targetBranch: { name: projects[0].base_branch, basis: "uncertain" as const, reason: "請確認分支", evidence: [] } }),
           taskType: "query",
           title: "匯出問題",
           summary: "匯出怪怪的",
@@ -156,6 +189,8 @@ describe("在群組發問", () => {
     expect(n.text).toContain("是按了沒下載，還是下載後內容不對？");
     expect(n.text).toContain("沒有下載／內容不對");
     expect(n.text).toContain("「回覆」這則訊息");
+    const task = await db.one<Task>("SELECT * FROM tasks WHERE group_id='group-a'");
+    expect(task.auto_continue_version).toBe(uncertain ? null : task.version);
   });
 });
 
@@ -299,7 +334,7 @@ describe("在 LINE 回覆補問", () => {
         c,
         "group-a",
         answerPostbackData(updated!, 0),
-        randomUUID(),
+        "LINE",
       ),
     );
     expect(saved).toBeNull();

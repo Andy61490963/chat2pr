@@ -224,6 +224,7 @@ export interface Task {
   status: TaskStatus;
   version: number;
   approved_version: number | null;
+  auto_continue_version?: number | null;
   base_sha: string | null;
   branch: string | null;
   issue_number: number | null;

@@ -142,9 +142,9 @@ async function asking(
   choices: string[] = ["沒有下載", longChoice],
 ) {
   const t = await db.one<Task>(
-    `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,missing,question,project_routing,dedupe_key)
+    `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,missing,question,project_routing,dedupe_key,auto_continue_version)
      VALUES($1,'group-a','匯出問題','匯出怪怪的','["說明匯出問題"]','awaiting_approval',$2,'["是按了沒下載，還是內容不對？"]',
-     $3,$4,$5) RETURNING *`,
+     $3,$4,$5,1) RETURNING *`,
     [
       project,
       mode,
@@ -223,13 +223,13 @@ describe("在群組點常見答案作答", () => {
     expect(after.status).toBe("queued");
     // 以任務上的選項原文作答，不是按鈕的截短標籤。
     expect(after.summary).toContain(`回答：${longChoice}`);
-    expect(after.source_ids).toContain(`postback:${eventId}`);
+    expect(after.source_ids).toEqual(t.source_ids);
     expect(lastReply()).toEqual([answerAck]);
     const audit = await db.one<{ detail: string }>(
       "SELECT detail FROM audit WHERE task_id=$1 AND kind='question_answered'",
       [t.id],
     );
-    expect(audit!.detail).toContain("群組成員（LINE）");
+    expect(audit!.detail).toContain("群組成員（LINE）按鈕作答 回答");
 
     await postback(`answer:${t.id}:${t.version}:1`, { eventId });
     expect((await reload(t.id)).version).toBe(t.version + 1);
