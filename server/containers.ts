@@ -451,6 +451,7 @@ export class Containers {
     observe?: (event: Partial<RunEvent> & { kind: string }) => void,
     options?: {
       output?: "collect";
+      reportTestImage?: boolean;
       onRejectedWorkerEvent?: ReportWorkerRejection;
       /** SQL 審查複驗在全新匿名卷工作，候選原稿只掛載在 /candidate。 */
       reviewCopy?: boolean;
@@ -721,6 +722,7 @@ export class Containers {
       if (diagnostic.text)
         error += `${error.endsWith("\n") || !error ? "" : "\n"}${diagnostic.text}`;
       return { exitCode: result.StatusCode, stdout: output, stderr: error,
+        ...(options?.reportTestImage && { imageId }),
         ...(typeof diagnostic.oomKilled === "boolean" && { oomKilled: diagnostic.oomKilled }) };
     } catch (error) {
       failure = error;
