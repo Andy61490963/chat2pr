@@ -3,7 +3,7 @@ import type { Database, DbClient } from "./db.js";
 import { AppError, classifyRisk, queryRisk, redact } from "./policy.js";
 import { approvalNotice, saveProjectConfirmation } from "./project-routing.js";
 import { imageBlockersFor } from "./image-context.js";
-import { sourcesUnchanged } from "./task-context.js";
+import { editedSourceStep, sourceReviewReason } from "./task-context.js";
 import { assertContextText } from "./project-context.js";
 import type { Task } from "../shared/types.js";
 import { shortFollowupTitle } from "../shared/task-title.js";
@@ -422,28 +422,32 @@ export async function relinkTask(
     // 改接不會改變圖片來源；先檢查，再用一次更新同時存下改接結果與狀態。
     const blockers = ready ? await imageBlockersFor(c, t) : undefined;
     let auto = blockers?.length === 0 && t.auto_continue_version === t.version;
+    let nextStep: string | undefined;
     if (auto) {
       const review = await c.query("SELECT 1 FROM messages WHERE group_id=$1 AND id=ANY($2::text[]) AND needs_source_review LIMIT 1", [t.group_id, t.source_ids]);
-      auto = !review.rowCount && await sourcesUnchanged(c, t);
-    }
-    let reason = "改成新話題，請到看板確認這次要處理的專案與分支。";
-    if (parent) {
-      reason = `已改接到「${parent.title}」。`;
-      if (auto) reason += "沿用已確認的專案與分支，已重新排程。";
-      else {
-        if (!t.project_id) reason += "原任務尚未指定專案。";
-        else if (!usable?.confirmed) reason += "父題的專案或分支尚未確認。";
-        else if (t.project_id !== parent.project_id) reason += "專案不同，須重新核對此題的目標分支。";
-        else if (t.auto_continue_version !== t.version) reason += "這個需求版本沒有自動繼續許可。";
-        else reason += "改接不能代替這一題的需求與來源確認。";
-        reason += "請到看板檢視這一題的需求、來源與目標分支後確認。";
-      }
+      const sourceReason = await sourceReviewReason(c, { ...t, status: "awaiting_approval" });
+      auto = !review.rowCount && sourceReason === null;
+      nextStep = sourceReason ?? (review.rowCount ? editedSourceStep : undefined);
+    } else if (!parent) {
+      nextStep = "請到看板確認這個新話題的專案與分支。";
+    } else if (!usable?.confirmed) {
+      nextStep = "父題的專案或分支尚未確認。請到看板核對這題的專案與分支後確認。";
+    } else if (t.project_id !== parent.project_id && parent.target_branch !== usable.base_branch) {
+      nextStep = "專案不同，且父題使用其他分支。請到看板核對這題的目標分支後確認。";
+    } else if (t.mode !== "query") {
+      nextStep = "修改任務須由管理者核准。請到看板檢視修改內容後確認。";
+    } else if (t.question || t.missing.length) {
+      nextStep = t.question ? "請到看板先回答補問。" : "請到看板補齊需求缺漏後確認。";
+    } else if (t.risk_reasons.length) {
+      nextStep = "請到看板檢視這題的風險後確認。";
+    } else if (t.auto_continue_version !== t.version) {
+      nextStep = `${t.project_id ? "" : "原任務尚未指定專案。"}這個需求版本沒有自動繼續許可。請到看板檢視需求、來源與目標分支後確認。`;
     }
     const routing = parent
       ? {
           status: "clear",
           basis: "followup",
-          reason,
+          reason: `改接到「${parent.title}」，依父題選擇目標專案與分支。`,
           evidence: [],
           bindingVersion: usable!.binding_version,
           followupOf: { id: parent.id, title: parent.title },
@@ -451,7 +455,7 @@ export async function relinkTask(
       : {
           status: "uncertain",
           basis: "none",
-          reason,
+          reason: "已改成獨立話題，不再接續先前的任務。",
           evidence: [],
           bindingVersion: 0,
         };
@@ -499,7 +503,7 @@ export async function relinkTask(
       c,
     );
     if (auto) await saveProjectConfirmation(c, updated, "manual", actor);
-    else await approvalNotice(c, updated, true, blockers?.length ? blockers : undefined);
+    else await approvalNotice(c, updated, true, blockers?.length ? blockers : undefined, false, nextStep);
     return { id: updated.id, status: updated.status };
   });
 }

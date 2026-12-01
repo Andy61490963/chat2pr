@@ -18,10 +18,13 @@ import {
 import { Line } from "../server/line.js";
 import { cleanup, downloadPendingImages } from "../server/maintenance.js";
 import { AppError } from "../server/policy.js";
+import { NeedsProjectInput } from "../server/project-context.js";
+import { ProjectSetup } from "../server/project-setup.js";
 import { markRepoMissing, repoFound } from "../server/repo-missing.js";
 import { Triage, type Classifier } from "../server/triage.js";
 import { parseFailure, primaryFix } from "../shared/failure-text.js";
 import { imageBlockerText } from "../shared/status-glossary.js";
+import type { InputQuestion } from "../shared/project-context.js";
 import type { Action, ImageBlocker, Message, Task, TriageDecision } from "../shared/types.js";
 import { db, fixture, reset, session } from "./helpers.js";
 
@@ -173,7 +176,7 @@ async function must(id: string, action: Action, body: object = {}) {
 const amendment = { summary: "把範例表格欄寬改為 360px。", acceptance: ["欄寬為 360px"] };
 
 /** 真正的執行流程與檢查；只替換 GitHub 和工作容器。 */
-async function run(id: string, during: { [at in "findPr" | "base" | "code" | "publish"]?: () => Promise<unknown> } = {}, questions?: string[]) {
+async function run(id: string, during: { [at in "findPr" | "base" | "code" | "publish"]?: () => Promise<unknown> } = {}, questions?: (string | InputQuestion)[]) {
   const seen = { code: 0, issues: 0, published: 0, images: [] as string[], documents: [] as unknown[] };
   const github = new GitHub();
   github.base = async () => {
@@ -203,7 +206,7 @@ async function run(id: string, during: { [at in "findPr" | "base" | "code" | "pu
         seen.images = body.job!.images.map((image) => image.id).sort();
         seen.documents = JSON.parse(body.job!.prompt).documents ?? [];
         result.stdout = JSON.stringify({ final: questions
-          ? "AGENTFLOW_NEEDS_INPUT:" + JSON.stringify({ questions: questions.map(question => ({ kind: "information", question })) })
+          ? "AGENTFLOW_NEEDS_INPUT:" + JSON.stringify({ questions: questions.map(question => typeof question === "string" ? { kind: "information", question } : question) })
           : "範例表格已處理完成。" });
       }
       if (path === "phase" && body.phase === "collect")
@@ -832,15 +835,52 @@ describe("按鈕回答後的純文字任務", () => {
     expect((await post(task, "answer", { text: "六月" })).statusCode).toBe(200);
     expect(await latestTask()).toMatchObject({ missing: [], question: null, approved_version: null, status: "awaiting_approval" });
   });
-  it.each([["clarification", "請確認部門"], ["request", "缺少月份與部門"], ["request", "部門"]] as const)(
-    "%s沒有提問：不把系統照抄的「%s」當成已釐清需求", async (kind, missing) => {
+  it.each([["clarification", ["請確認部門"]], ["request", ["缺少月份與部門", "部門"]]] as const)(
+    "%s沒有提問：回答自動顯示的缺漏後仍然待確認（%s）", async (kind, missing) => {
       await send({ text: "測試專案：請查報表" });
-      await triage(fresh => [explicitQuery(fresh, { kind, missing: [missing] })]);
+      await triage(fresh => [explicitQuery(fresh, { kind, missing: [...missing] })]);
       const task = await latestTask();
-      expect(task.question?.text).toBe(missing);
+      expect(task.question?.text).toBe(missing[0]);
       expect(task.auto_continue_version).toBeNull();
       expect((await post(task, "answer", { text: "六月" })).statusCode).toBe(200);
       expect(await latestTask()).toMatchObject({ missing: [], question: null, approved_version: null, status: "awaiting_approval" });
+    });
+  it.each((["看板回答", "LINE 引用回答", "Discord 引用回答"] as const).flatMap(entry =>
+    (["分支明確", "分支未確認"] as const).map(branch => [entry, branch] as const)))(
+    "需求只列一項缺漏且沒有提問，%s後是否繼續仍取決於%s", async (entry, branch) => {
+      await start(entry.startsWith("Discord") ? "discord" : "line");
+      await db.query("UPDATE groups SET reply_mode='all' WHERE id=$1", [group]);
+      await send({ text: "測試專案：請查報表" });
+      await triage(fresh => [explicitQuery(fresh, { kind: "request", missing: ["查哪個月份？"],
+        ...(branch === "分支未確認" && { targetBranch: { name: "main", basis: "uncertain", reason: "分支待確認", evidence: [] } }) })]);
+      const task = await latestTask();
+      expect(task.question).toEqual({ text: "查哪個月份？", choices: [] });
+      await deliverQuestion(task);
+      await memberAnswer(task, entry);
+      const after = await latestTask();
+      expect(after.summary).toContain("回答：六月");
+      expect(after.status).toBe(branch === "分支明確" ? "queued" : "awaiting_approval");
+      expect(after.approved_version).toBe(branch === "分支明確" ? after.version : null);
+    });
+  it.each(["看板回答", "LINE 引用回答", "Discord 引用回答"] as const)(
+    "未寫專案的查詢經指定及核准，執行補問的%s不取代專案證據", async entry => {
+      await start(entry.startsWith("Discord") ? "discord" : "line");
+      await db.query("UPDATE groups SET reply_mode='all' WHERE id=$1", [group]);
+      await send({ text: "請查六月報表" });
+      await triage(fresh => [decision(ids(fresh), { taskType: "query" })]);
+      const task = await latestTask();
+      expect(task.project_id).toBeNull();
+      await must(task.id, "assign");
+      await must(task.id, "approve");
+      expect(await run(task.id, {}, ["要查哪個月份？"])).toMatchObject({ status: "awaiting_approval", code: 1 });
+      const pending = await latestTask();
+      expect(pending.project_routing?.status).toBe("uncertain");
+      expect(pending.auto_continue_version).toBe(pending.version);
+      await deliverQuestion(pending);
+      await memberAnswer(pending, entry);
+      const after = await latestTask();
+      expect(after).toMatchObject({ summary: expect.stringContaining("回答：六月"), question: null,
+        status: entry === "看板回答" ? "queued" : "awaiting_approval", approved_version: entry === "看板回答" ? after.version : null });
     });
   it.each(["建立", "併入"] as const)("%s時第二則來源才是已編輯的訊息，也不給許可", async operation => {
     await start("discord");
@@ -974,32 +1014,40 @@ describe("按鈕回答後的純文字任務", () => {
     await memberAnswer(pending, "看板回答");
     expect(await run(task.id)).toMatchObject({ status: "answered", code: 1 });
   });
+  function beforeInputCheck(point: "來源" | "圖片", operation: () => Promise<void>) {
+    const intercept = vi.fn(operation);
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation(work => transaction(client => {
+      let savingInput = false;
+      return work(new Proxy(client, { get(target, key) {
+        if (key !== "query") return Reflect.get(target, key);
+        return async (sql: string, params?: unknown[]) => {
+          if (sql === "SELECT * FROM tasks WHERE id=$1 AND mode='query'") {
+            savingInput = true;
+            if (point === "來源") await intercept();
+          }
+          if (savingInput && point === "圖片" && sql === "SELECT * FROM tasks WHERE id=$1") {
+            savingInput = false;
+            await intercept();
+          }
+          return target.query(sql, params);
+        };
+      } }));
+    }));
+    return intercept;
+  }
   it.each(["收回來源", "專案設定變更", "解除綁定", "其他錯誤"] as const)(
     "補問處理器讀圖片前%s，不覆寫新版本也不吞掉其他錯誤", async change => {
       await send({ text: "測試專案：請查範例報表" });
       await triage(fresh => [explicitQuery(fresh)]);
       const task = await latestTask();
-      let intercepted = 0;
       const otherError = new AppError(503, "範例圖片暫時無法讀取");
-      const transaction = db.transaction.bind(db);
-      vi.spyOn(db, "transaction").mockImplementation(work => transaction(client => {
-        let savingInput = false;
-        return work(new Proxy(client, { get(target, key) {
-          if (key !== "query") return Reflect.get(target, key);
-          return async (sql: string, params?: unknown[]) => {
-            if (sql === "SELECT * FROM tasks WHERE id=$1 AND mode='query'") savingInput = true;
-            if (savingInput && sql === "SELECT * FROM tasks WHERE id=$1") {
-              savingInput = false;
-              intercepted++;
-              if (change === "其他錯誤") throw otherError;
-              if (change === "收回來源") await webhook({ type: "unsend", unsend: { messageId: task.source_ids[0] } });
-              if (change === "專案設定變更") await db.query("UPDATE projects SET config_version=config_version+1 WHERE id=$1", [projectId]);
-              if (change === "解除綁定") await db.query("DELETE FROM group_projects WHERE group_id=$1 AND project_id=$2", [group, projectId]);
-            }
-            return target.query(sql, params);
-          };
-        } }));
-      }));
+      const intercepted = beforeInputCheck("圖片", async () => {
+        if (change === "其他錯誤") throw otherError;
+        if (change === "收回來源") await webhook({ type: "unsend", unsend: { messageId: task.source_ids[0] } });
+        if (change === "專案設定變更") await db.query("UPDATE projects SET config_version=config_version+1 WHERE id=$1", [projectId]);
+        if (change === "解除綁定") await db.query("DELETE FROM group_projects WHERE group_id=$1 AND project_id=$2", [group, projectId]);
+      });
       const execution = run(task.id, {}, ["要查哪一月？"]);
       if (change === "其他錯誤") await expect(execution).rejects.toBe(otherError);
       else {
@@ -1010,8 +1058,32 @@ describe("按鈕回答後的純文字任務", () => {
         expect(after.question).toBeNull();
         expect(await db.query("SELECT id FROM notifications WHERE task_id=$1 AND kind='input_required'", [task.id])).toEqual([]);
       }
-      expect(intercepted).toBe(1);
+      expect(intercepted).toHaveBeenCalledTimes(1);
       expect(await db.query("SELECT completed_at IS NOT NULL AS finished FROM runs WHERE task_id=$1", [task.id])).toEqual([{ finished: true }]);
+    });
+  it.each(["驗證身分", "環境設定補問", "執行中新增風險", "來源在補問前到期"] as const)(
+    "%s：保存問題時不給許可，保存答案後等待人工確認", async reason => {
+      const question = reason === "驗證身分" ? "請到範例服務完成登入" : "請提供範例環境名稱";
+      if (reason === "環境設定補問") {
+        await db.query("UPDATE projects SET setup_mode='auto' WHERE id=$1", [projectId]);
+        vi.spyOn(ProjectSetup.prototype, "resolve").mockRejectedValue(new NeedsProjectInput(question));
+      }
+      await send({ text: "測試專案：請查範例報表" });
+      await triage(fresh => [explicitQuery(fresh)]);
+      const task = await latestTask();
+      if (reason === "來源在補問前到期" || reason === "執行中新增風險") {
+        beforeInputCheck("來源", async () => {
+          if (reason === "來源在補問前到期") await db.query("UPDATE messages SET received_at=now()-interval '60 days' WHERE id=$1", [task.source_ids[0]]);
+          else await db.query(`UPDATE tasks SET risk_reasons='["範例風險"]' WHERE id=$1`, [task.id]);
+        });
+      }
+      const result = await run(task.id, {}, [{ kind: reason === "驗證身分" ? "authentication" : "information", question }]);
+      expect(result).toMatchObject({ code: reason === "環境設定補問" ? 0 : 1, status: "awaiting_approval" });
+      const pending = await latestTask();
+      expect(pending.question?.text).toBe(reason === "驗證身分" ? question + " 請在服務本身完成，不要貼上驗證碼。" : question);
+      expect(pending.auto_continue_version).toBeNull();
+      await memberAnswer(pending, "看板回答");
+      expect(await latestTask()).toMatchObject({ status: "awaiting_approval", approved_version: null, question: null, summary: expect.stringContaining("回答：六月") });
     });
   it.each(["query", "change"] as const)("%s：以 SQL 模擬未找到正常入口的執行中舊缺漏，回答後可以人工核准", async taskType => {
     await send({ text: "測試專案：整理範例報表" });
@@ -1371,6 +1443,45 @@ describe("按鈕回答後的純文字任務", () => {
     expect((await latestTask()).version).toBe(task.version);
     expect((await post(task, "relink", { parent_id: parent.id })).json()).toEqual({ id: task.id, status: "awaiting_approval" });
     expect((await latestTask()).approved_version).toBeNull();
+    const notice = await db.one<{text:string}>("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${task.id}:${task.version+1}`]);
+    if (reason === "已編輯") expect(notice.text).toContain("重新檢視來源");
+    else {
+      expect(notice.text).toContain("來源訊息已到期，請結束這題，從仍可查看的訊息重新提出");
+      expect(notice.text).not.toContain("需求、專案與分支後確認");
+    }
+  });
+  it("改接時圖片失效，只給結束舊題的下一步", async () => {
+    const parent = await answeredParent();
+    const task = await ready("query", 1);
+    await expire();
+    expect((await post(task, "relink", { parent_id: parent.id })).json().status).toBe("awaiting_approval");
+    const notice = await db.one<{text:string}>("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${task.id}:${task.version+1}`]);
+    expect(notice.text).toContain(imageBlockerText.next);
+    expect(notice.text).not.toMatch(/請到看板.*確認/);
+  });
+  it("改接排程後又因兩題補問等待，新的回答通知不會說已重新排程", async () => {
+    const parent = await answeredParent();
+    const task = await ready("query", 0);
+    expect((await post(task, "relink", { parent_id: parent.id })).json().status).toBe("queued");
+    expect(await run(task.id, {}, ["要查哪個月？", "要查哪個部門？"])).toMatchObject({ status: "awaiting_approval", code: 1 });
+    await memberAnswer(await latestTask(), "看板回答");
+    const after = await latestTask();
+    expect(after.status).toBe("awaiting_approval");
+    const notice = await db.one<{text:string}>("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${task.id}:${after.version}`]);
+    expect(notice.text).toContain("已收到回答，等待管理者確認");
+    expect(notice.text).not.toContain("已重新排程");
+  });
+  it("改接未確認父題，人工核准並完成後詳情不再說尚未確認", async () => {
+    const parent = await ready("query", 0);
+    await send({ text: "測試專案：請查六月報表" });
+    await triage(fresh => [explicitQuery(fresh)]);
+    const task = await latestTask();
+    expect((await post(task, "relink", { parent_id: parent.id })).json().status).toBe("awaiting_approval");
+    await must(task.id, "approve");
+    expect(await run(task.id)).toMatchObject({ status: "answered", code: 1 });
+    const view = await detail(task.id);
+    expect(view.projectReview).toMatchObject({ confirmed: true });
+    expect(view.task.project_routing?.reason).toBe(`改接到「${parent.title}」，依父題選擇目標專案與分支。`);
   });
   it.each(combinations)("%s：回答後按任務類型執行，修改須先編輯與人工確認（%s）", async (where, mode) => {
       await start(where);

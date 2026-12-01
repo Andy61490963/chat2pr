@@ -266,6 +266,7 @@ export async function approvalNotice(
   announce = true,
   blockers?: ImageBlocker[],
   answered = false,
+  nextStep = "請到看板檢視需求、專案與分支後確認。",
 ) {
   const p = task.project_id
     ? (
@@ -290,7 +291,7 @@ export async function approvalNotice(
     [
       task.id,
       `approval:${task.id}:${task.version}`,
-      `待確認${task.mode === "query" ? "查詢" : "修改"}：${task.title}\n目標專案：${p ? `${p.name}（${p.repo}）` : "尚未指定"}\n目標分支：${task.target_branch ?? "待選擇"}\n${reason}${suggested.length ? `\n看起來是 ${suggested.join("、")}（尚未綁定這個群組）。` : ""}\n${task.branch_selection?.reason ?? "請核對目標分支"}\n${blockers ? imageBlockedText(blockers) : "請到看板檢視需求、專案與分支後確認。"}`,
+      `待確認${task.mode === "query" ? "查詢" : "修改"}：${task.title}\n目標專案：${p ? `${p.name}（${p.repo}）` : "尚未指定"}\n目標分支：${task.target_branch ?? "待選擇"}\n${reason}${suggested.length ? `\n看起來是 ${suggested.join("、")}（尚未綁定這個群組）。` : ""}\n${task.branch_selection?.reason ?? "請核對目標分支"}\n${blockers ? imageBlockedText(blockers) : nextStep}`,
     ],
   );
   if (announce)
