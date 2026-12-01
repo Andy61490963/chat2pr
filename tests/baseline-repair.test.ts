@@ -383,6 +383,35 @@ it.each([500, 120000])("補證剩餘 %i 毫秒時，不啟動超出剩餘時間�
   } finally { clock.mockRestore(); }
 });
 
+it.each([false, true])("固定時鐘記錄安裝、基底、修改、測試及審查的剩餘時間（需要補證：%s）", async replayNeeded => {
+  let elapsed = 0, tracking = false, reviews = 0;
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => start + elapsed);
+  const trace: { phase:string; elapsed:number; left:number }[] = [];
+  const cost: Record<string, number> = {install:90000, test:210000, code:240000, review:60000, collect:10000};
+  try {
+    const run = await autoScenario(Array(4).fill(ok), {keepSetup:true, dotnet:true, additions:["docs/example.md", "tests/ExampleTests.cs"],
+      phaseStarted: (phase,left) => {
+        if (!tracking) return;
+        trace.push({phase,elapsed,left});
+        elapsed += cost[phase] ?? 0;
+      },
+      reviewObservation: () => (++reviews === 1 && replayNeeded)
+        ? {passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["需要複驗"],notes:[]}
+        : {passed:true,blocker:"none",findings:[],notes:[]},
+    });
+    await db.query("UPDATE settings SET value=jsonb_set(value,'{task_minutes}','30')");
+    tracking = true;
+    await run.execution.execute(run.task.id);
+    expect(run.counts()).toMatchObject({coded:1, published:1});
+    expect(trace.filter(step => step.phase !== "collect").map(step => step.phase)).toEqual([
+      "install","test","code","test","review", ...(replayNeeded ? ["test","review"] : []),
+    ]);
+    for (const step of trace) expect(step.left).toBe(30 * 60000 - step.elapsed);
+    expect(elapsed).toBeLessThan(30 * 60000);
+  } finally { clock.mockRestore(); }
+});
+
 it("隔離環境的審查可要求可信複驗，不把必須人工驗證的條件列為阻擋類型", async () => {
   const modulePath = "../worker/review-prompt.mjs";
   const { reviewSchema, reviewPrompt } = await import(modulePath);
