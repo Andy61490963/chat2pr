@@ -38,7 +38,7 @@ const job = {
 } as JobWithMetadata<ValidationJob>;
 
 function scenario() {
-  const active = { pending: false };
+  const active = { pending: false, revision: "17" };
   const transactionQuery = vi.fn(async (sql: string) => {
     if (sql.includes("SELECT config_version")) return { rows: [project] };
     if (sql.includes("UPDATE projects SET validated_at=now()"))
@@ -47,18 +47,20 @@ function scenario() {
       return { rowCount: active.pending ? 1 : 0 };
     return { rowCount: 1 };
   });
-  const query = vi.fn(async (_sql: string, _params?: unknown[]) => []);
+  const query = vi.fn(async (sql: string, params?: unknown[]): Promise<unknown[]> => {
+    if (sql.startsWith("SELECT * FROM projects")) return [project];
+    if (sql.startsWith("SELECT 1 FROM projects")) return [{ current: true }];
+    if (sql.includes("FROM repo_indexes")) return [{ indexed: true }];
+    if (sql.startsWith("UPDATE projects SET") && sql.endsWith("RETURNING id") && params?.at(-1) === active.revision)
+      return [{ id: project.id }];
+    return [];
+  });
   const lock = {
-    query: vi.fn(async () => ({ rows: [{ locked: true }] })),
+    query: vi.fn(async () => ({ rows: [{ locked: true, missing_since: null, revision: active.revision }] })),
     release: vi.fn(),
   };
   const db = {
-    one: vi.fn(async (sql: string) => {
-      if (sql.startsWith("SELECT * FROM projects")) return project;
-      if (sql.startsWith("SELECT 1 FROM projects")) return { current: true };
-      if (sql.includes("FROM repo_indexes")) return { indexed: true };
-      return undefined;
-    }),
+    one: async (sql: string, params?: unknown[]) => (await query(sql, params))[0],
     query,
     transaction: async (fn: (c: DbClient) => Promise<unknown>) =>
       fn({ query: transactionQuery } as unknown as DbClient),
@@ -169,6 +171,17 @@ it("暫時查不到訂閱額度時交由佇列重試", async () => {
   );
 });
 
+it("專案在驗證中變更，舊的連線錯誤直接結束且不重排工作", async () => {
+  const s = scenario();
+  s.prepare.mockImplementationOnce(async () => {
+    s.active.revision = "18";
+    throw new Error("執行器連線失敗（ETIMEDOUT）");
+  });
+  await expect(s.queue.work(job, s.execution)).resolves.toBeUndefined();
+  expect(s.prepare).toHaveBeenCalledTimes(1);
+  expect(s.send).not.toHaveBeenCalled();
+});
+
 it("同一專案重複驗證時，只在交易內排入一個工作", async () => {
   const s = scenario();
   await expect(s.queue.enqueue(project.id)).resolves.toBe(true);
@@ -181,7 +194,7 @@ it("同一專案重複驗證時，只在交易內排入一個工作", async () =
 it("等舊驗證釋放鎖時保存等待原因與剩餘重試次數", async () => {
   const s = scenario();
   s.active.pending = true;
-  s.lock.query.mockResolvedValueOnce({ rows: [{ locked: false }] });
+  s.lock.query.mockResolvedValueOnce({ rows: [{ locked: false, missing_since: null, revision: s.active.revision }] });
   const retry = { ...job, retryCount: 1 };
   await s.queue.work(retry, s.execution);
   expect(s.send).toHaveBeenCalledExactlyOnceWith(
