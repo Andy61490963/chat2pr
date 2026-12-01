@@ -3,6 +3,7 @@ import {
   expectNoWriteTransaction,
   waitForBlockedStatement,
   queuedOperations,
+  databaseErrors,
 } from "./transaction-order.js";
 import {
   afterAll,
@@ -33,7 +34,17 @@ import {
 import { buildApp } from "../server/app.js";
 import { GitHub } from "../server/github.js";
 import { syncOpenPullRequests } from "../server/pr-sync.js";
-import { markRepoMissing, repoFound, syncProjectRepos } from "../server/repo-missing.js";
+import { Budget } from "../server/budget.js";
+import type { DbClient } from "../server/db.js";
+import { Execution, type Runner } from "../server/execution.js";
+import { Line } from "../server/line.js";
+import {
+  markRepoMissing,
+  repoFound,
+  repointRepo,
+  syncProjectRepos,
+  validatedWhileMissing,
+} from "../server/repo-missing.js";
 import type { Project } from "../shared/types.js";
 
 beforeEach(reset);
@@ -1364,4 +1375,489 @@ it("群組實體順序與識別碼相反時，盤點先保護較小的群組且�
   );
   expect((await project(id)).repo_missing_at).toBeTruthy();
   expect(await bindings()).toHaveLength(0);
+});
+
+describe("改名或轉移事件等綁定表時，其他操作先完成", () => {
+  let app: Awaited<ReturnType<typeof buildApp>>;
+  let headers: Awaited<ReturnType<typeof session>>;
+  let send: ReturnType<typeof webhook>;
+  let id: string;
+  beforeEach(async () => {
+    id = await fixture();
+    app = await buildApp(db);
+    headers = await session();
+    send = webhook(app);
+    locate(null);
+  });
+  afterEach(() => app.close());
+
+  const actions = ["renamed", "transferred"] as const;
+  const groupStop = "SELECT id FROM groups WHERE id=$1 FOR UPDATE";
+  const projectStop = "SELECT id FROM projects WHERE id=$1 FOR UPDATE";
+  const known = () =>
+    db.query("UPDATE projects SET repo_id=17 WHERE id=$1", [id]);
+  const lose = (c?: DbClient) => {
+    const mark = (client: DbClient) =>
+      markRepoMissing(client, "test/repo", "access");
+    return c ? mark(c) : db.transaction(mark);
+  };
+  const move = (
+    to = "example/new",
+    action: (typeof actions)[number] = "transferred",
+    delivery = "ExampleMove329",
+  ) =>
+    send(
+      "repository",
+      {
+        action,
+        repository: { id: 17, full_name: to },
+        changes: {
+          repository: { name: { from: "repo" } },
+          owner: { from: { user: { login: "test" } } },
+        },
+      },
+      delivery,
+    );
+  const removeAccess = (...repos: { id: number; full_name: string }[]) =>
+    send(
+      "installation_repositories",
+      {
+        action: "removed",
+        repositories_removed: [{ id: 17, full_name: "test/repo" }, ...repos],
+      },
+      "ExampleRemoval329",
+    );
+  const addProject = (repo: string, c: DbClient = db.pool) =>
+    c
+      .query(
+        "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙',$1,true,now()) RETURNING id",
+        [repo],
+      )
+      .then(({ rows }) => rows[0].id as string);
+  const repoint = async () => {
+    const payload = {
+      ...(await project(id)),
+      repo: "example/other",
+      enabled: false,
+    };
+    return app.inject({
+      method: "PUT",
+      url: `/api/projects/${id}`,
+      headers,
+      payload,
+    });
+  };
+  const place = async (target = id) =>
+    db.one(
+      `SELECT repo,repo_id::int AS repo_id,enabled,validated_at IS NOT NULL AS valid,repo_missing_at IS NOT NULL AS missing,
+         (SELECT count(*)::int FROM group_projects WHERE project_id=p.id) AS bound FROM projects p WHERE id=$1`,
+      [target],
+    );
+  const original = {
+    repo: "test/repo",
+    repo_id: null,
+    enabled: true,
+    valid: true,
+    missing: false,
+    bound: 1,
+  };
+  const relocated = { ...original, repo: "example/new", repo_id: 17 };
+  const repointed = {
+    ...original,
+    repo: "example/other",
+    repo_id: 99,
+    enabled: false,
+    valid: false,
+  };
+
+  /** 真正的驗證流程，只替換 GitHub 與執行器。 */
+  async function validate() {
+    const github = new GitHub();
+    github.base = async () => "base-sha";
+    github.archive = async () => new Blob(["archive"]).stream();
+    const runner: Runner = {
+      async upload() {},
+      async call<T>() {
+        return { exitCode: 0, stdout: "", stderr: "" } as T;
+      },
+    };
+    return new Execution(
+      db,
+      github,
+      new Line(db),
+      new Budget(db),
+      runner,
+    ).validate(await project(id));
+  }
+
+  /** 從另一個連線確認事件正在等綁定表，而且還沒有鎖住任何群組或專案列。 */
+  const expectMoveWaiting = () =>
+    vi.waitFor(
+      async () =>
+        expect(
+          await db.query(
+            `SELECT ARRAY(SELECT h.relation::regclass::text FROM pg_locks h
+               WHERE h.pid=w.pid AND h.granted AND h.mode<>'AccessShareLock'
+                 AND h.relation IN ('groups'::regclass,'projects'::regclass)) AS locked
+             FROM pg_locks w JOIN pg_stat_activity a USING(pid)
+             WHERE a.datname=current_database() AND NOT w.granted
+               AND w.relation='group_projects'::regclass AND w.mode='ShareRowExclusiveLock'`,
+          ),
+        ).toEqual([{ locked: [] }]),
+      { timeout: 5000 },
+    );
+
+  /** 先到的操作停在 stop，事件再進來；兩筆都在等鎖，且事件等的是綁定表，才放行。 */
+  async function overlap(
+    first: () => PromiseLike<unknown>,
+    event: () => PromiseLike<unknown> = () => move(),
+    stop = groupStop,
+  ) {
+    let started = 0;
+    const errors = databaseErrors();
+    const results = await queuedOperations(
+      stop,
+      stop === groupStop ? "group-a" : id,
+      [first, event],
+      async () => {
+        if (++started === 2) await expectMoveWaiting();
+      },
+    );
+    expect(errors).toEqual([]);
+    expect(results[1]).toMatchObject({ statusCode: 200 });
+    return results[0];
+  }
+
+  /** 另一筆交易占住綁定表。事件查到專案並開始等候後，才在這筆交易完成異動。 */
+  async function changeWhileWaiting(change: (c: DbClient) => Promise<unknown>) {
+    const gate = await db.pool.connect();
+    let event: Promise<{ statusCode: number }> | undefined;
+    try {
+      await gate.query("BEGIN");
+      await gate.query(
+        "LOCK TABLE group_projects IN SHARE ROW EXCLUSIVE MODE",
+      );
+      event = Promise.resolve(move());
+      await expectMoveWaiting();
+      await change(gate);
+      await gate.query("COMMIT");
+    } finally {
+      await gate.query("ROLLBACK");
+      gate.release();
+      await event;
+    }
+    expect((await event)?.statusCode).toBe(200);
+  }
+  const reconnectByValidation = async (c: DbClient) =>
+    validatedWhileMissing(
+      c,
+      (
+        await c.query(
+          "UPDATE projects SET validated_at=now(),validation_error=NULL WHERE id=$1 RETURNING *",
+          [id],
+        )
+      ).rows[0] as Project,
+    );
+
+  it.each(actions)("R0：移除完成後才收到 %s，移到新位置並接回", async (action) => {
+    await known();
+    expect((await removeAccess()).statusCode).toBe(200);
+    expect(await place()).toMatchObject({ missing: true, bound: 0 });
+    expect((await move("example/new", action)).statusCode).toBe(200);
+    expect(await place()).toEqual(relocated);
+  });
+
+  it.each(actions)(
+    "R1：移除先取得表鎖、%s 在等，最後移到新位置並接回；重送與定期檢查不再改變",
+    async (action) => {
+      await known();
+      expect(
+        await overlap(removeAccess, () => move("example/new", action)),
+      ).toMatchObject({ statusCode: 200 });
+      expect(await place()).toEqual(relocated);
+      expect((await move("example/new", action)).statusCode).toBe(200);
+      expect(await place()).toEqual(relocated);
+      for (const scope of ["present", "all"] as const) {
+        await syncProjectRepos(db, at("example/new", 17), scope);
+        expect(await place()).toEqual(relocated);
+      }
+    },
+  );
+
+  it.each(actions)("R2：連續兩次 %s 同時等鎖，使用後到的名稱", async (action) => {
+    await known();
+    const last = { ...relocated, repo: "test/c" };
+    expect(
+      await overlap(
+        () => move("test/b", action, "ExampleFirst329"),
+        () => move("test/c", action),
+        projectStop,
+      ),
+    ).toMatchObject({ statusCode: 200 });
+    expect(await place()).toEqual(last);
+    for (const scope of ["present", "all"] as const) {
+      await syncProjectRepos(db, at("test/c", 17), scope);
+      expect(await place()).toEqual(last);
+    }
+  });
+
+  it.each(actions)("R3：%s 先到、移除在等，保留新位置", async (action) => {
+    await known();
+    const results = await queuedOperations(projectStop, id, [
+      () => move("example/new", action),
+      () => removeAccess(),
+    ]);
+    expect(results).toMatchObject([{ statusCode: 200 }, { statusCode: 200 }]);
+    expect(await place()).toEqual(relocated);
+  });
+
+  it("V2：沒有對應專案的轉移不等綁定表", async () => {
+    await db.query("UPDATE projects SET repo_id=18,repo='example/kept'");
+    const gate = await db.pool.connect();
+    let event: Promise<{ statusCode: number }> | undefined;
+    try {
+      await gate.query("BEGIN");
+      await gate.query("LOCK TABLE group_projects IN ROW EXCLUSIVE MODE");
+      event = Promise.resolve(move());
+      expect(
+        await Promise.race([
+          event.then((r) => r.statusCode),
+          new Promise((resolve) => setTimeout(resolve, 3000, "仍在等鎖")),
+        ]),
+      ).toBe(200);
+    } finally {
+      await gate.query("ROLLBACK");
+      gate.release();
+      await event;
+    }
+    expect(await place()).toEqual({
+      ...original,
+      repo: "example/kept",
+      repo_id: 18,
+    });
+  });
+
+  it("新位置已有其他專案：照現有規則標成遺失，不改動另一個專案", async () => {
+    await known();
+    let other = "";
+    await changeWhileWaiting(async (c) => {
+      other = await addProject("example/new", c);
+    });
+    expect(await place()).toEqual({
+      ...original,
+      repo_id: 17,
+      enabled: false,
+      valid: false,
+      missing: true,
+      bound: 0,
+    });
+    expect(await place(other)).toEqual({
+      ...original,
+      repo: "example/new",
+      bound: 0,
+    });
+  });
+
+  it("固定編號在等待時遺失後又接回：編號仍是 17，接受轉移", async () => {
+    await known();
+    await changeWhileWaiting(async (c) => {
+      await lose(c);
+      await repoFound(c, id, { id: 17, full_name: "test/repo" });
+    });
+    expect(await place()).toEqual(relocated);
+  });
+
+  it.each(["固定編號", "舊名稱"])(
+    "第一次以%s找到已遺失的專案，等待時由驗證接回：保留接回結果",
+    async (found) => {
+      if (found === "固定編號") await known();
+      await lose();
+      expect(await overlap(validate)).toEqual({ ok: true });
+      expect(await place()).toEqual(original);
+    },
+  );
+
+  it.each(["固定編號", "舊名稱"])(
+    "V1：第一次以%s找到專案，等待時管理者改用其他儲存庫：保留管理者的選擇",
+    async (found) => {
+      if (found === "固定編號") await known();
+      await lose();
+      locate({ id: 99, full_name: "example/other" });
+      expect(await overlap(repoint)).toMatchObject({ statusCode: 200 });
+      expect(await place()).toEqual(repointed);
+    },
+  );
+
+  // 目前沒有只清空編號而不改版本的操作；這裡直接改資料，確認第一次用編號找到時不會改用舊名稱。
+  it("第一次以固定編號找到專案，重查時編號是空的：不可改用舊名稱", async () => {
+    await known();
+    await changeWhileWaiting((c) =>
+      c.query("UPDATE projects SET repo_id=NULL WHERE id=$1", [id]),
+    );
+    expect(await place()).toEqual(original);
+  });
+
+  it("以舊名稱找到的專案在等待時被移除：移到新位置並接回", async () => {
+    expect(await overlap(removeAccess)).toMatchObject({ statusCode: 200 });
+    expect(await place()).toEqual(relocated);
+  });
+
+  it.each([
+    [17, relocated],
+    [99, { ...original, repo_id: 99 }],
+  ] as const)(
+    "以舊名稱找到的專案在等待時補上編號 %i，只有 17 才接受",
+    async (repoId, expected) => {
+      await overlap(() => syncProjectRepos(db, at("test/repo", repoId)));
+      expect(await place()).toEqual(expected);
+    },
+  );
+
+  it("以舊名稱找到的專案在等待時移除、驗證接回又移除：不依舊名稱移動", async () => {
+    await changeWhileWaiting(async (c) => {
+      await lose(c);
+      await reconnectByValidation(c);
+      await lose(c);
+    });
+    expect(await place()).toEqual({
+      ...original,
+      enabled: false,
+      valid: false,
+      missing: true,
+      bound: 0,
+    });
+  });
+
+  it("等待時另一個專案補上編號 17：只移動另一個專案", async () => {
+    const other = await addProject("example/second");
+    await db.query("INSERT INTO group_projects VALUES('group-a',$1)", [other]);
+    await overlap(() =>
+      syncProjectRepos(db, {
+        locateRepo: async (repo) => {
+          if (repo !== "example/second") throw new Error("暫時查不到");
+          return { id: 17, full_name: repo };
+        },
+      }),
+    );
+    expect(await place(other)).toEqual(relocated);
+    expect(await place()).toEqual(original);
+  });
+
+  it.each(["搬走", "由管理者改用其他儲存庫"])(
+    "等待時原專案%s，舊名稱改由沒有編號的新專案使用：兩個專案都不動",
+    async (change) => {
+      const manual = change !== "搬走";
+      if (manual) await lose();
+      const elsewhere = { id: 99, full_name: "example/other" };
+      let replacement = "";
+      await changeWhileWaiting(async (c) => {
+        if (manual) await repointRepo(c, await project(id), elsewhere);
+        else await repoFound(c, id, elsewhere);
+        replacement = await addProject("test/repo", c);
+      });
+      expect(await place()).toMatchObject({
+        repo: "example/other",
+        repo_id: 99,
+        missing: false,
+        bound: 1,
+      });
+      expect(await place(replacement)).toEqual({ ...original, bound: 0 });
+    },
+  );
+
+  describe.each(["操作先到", "轉移先到"])("%s", (order) => {
+    const eventFirst = order === "轉移先到";
+    /** 兩筆都確認在等鎖才放行；回傳操作的結果，失敗時回傳錯誤。 */
+    async function cross(
+      operation: () => PromiseLike<unknown>,
+      needsTable = true,
+    ) {
+      const work = () =>
+        Promise.resolve(operation()).catch((error: unknown) => error);
+      const errors = databaseErrors();
+      let started = 0;
+      const results = await queuedOperations(
+        groupStop,
+        "group-a",
+        eventFirst ? [() => move(), work] : [work, () => move()],
+        async () => {
+          if (++started === 2 && needsTable && !eventFirst)
+            await expectMoveWaiting();
+        },
+      );
+      expect(errors).toEqual([]);
+      const [event, result] = eventFirst ? results : [...results].reverse();
+      expect(event).toMatchObject({ statusCode: 200 });
+      return result;
+    }
+
+    it("批次結束與轉移都完成", async () => {
+      await known();
+      const { id: waiting } = await task(id, "awaiting_approval", "Batch329");
+      const result = await cross(
+        () =>
+          app.inject({
+            method: "POST",
+            url: "/api/tasks/batch-end",
+            headers,
+            payload: {
+              tasks: [{ id: waiting, status: "awaiting_approval", version: 1 }],
+              end_reason: "duplicate",
+              notify: false,
+            },
+          }),
+        false,
+      );
+      expect(result).toMatchObject({ statusCode: 200 });
+      expect((await statusOf(waiting)).status).toBe("rejected");
+      expect(await place()).toEqual(relocated);
+    });
+
+    it("一次移除兩個專案：轉移的專案接回，另一個標成遺失", async () => {
+      await known();
+      const other = await addProject("example/second");
+      await db.query("INSERT INTO group_projects VALUES('group-a',$1)", [
+        other,
+      ]);
+      expect(
+        await cross(() => removeAccess({ id: 18, full_name: "example/second" })),
+      ).toMatchObject({ statusCode: 200 });
+      expect(await place()).toEqual(relocated);
+      expect(await place(other)).toMatchObject({ missing: true, bound: 0 });
+    });
+
+    it("群組解除綁定與轉移都完成", async () => {
+      await known();
+      expect(
+        await cross(() =>
+          app.inject({
+            method: "PUT",
+            url: "/api/groups/group-a",
+            headers,
+            payload: { name: "測試群組", enabled: false, project_ids: [] },
+          }),
+        ),
+      ).toMatchObject({ statusCode: 200 });
+      expect(await place()).toEqual({ ...relocated, bound: 0 });
+    });
+
+    it("驗證接回：先完成的一方有效", async () => {
+      await known();
+      await lose();
+      const result = await cross(validate);
+      if (eventFirst) expect(result).toMatchObject({ statusCode: 409 });
+      else expect(result).toEqual({ ok: true });
+      expect(await place()).toEqual(eventFirst ? relocated : original);
+    });
+
+    it("管理者改用其他儲存庫：先完成的一方有效", async () => {
+      await known();
+      await lose();
+      locate({ id: 99, full_name: "example/other" });
+      expect(await cross(repoint)).toMatchObject({
+        statusCode: eventFirst ? 409 : 200,
+      });
+      expect(await place()).toEqual(eventFirst ? relocated : repointed);
+    });
+  });
 });

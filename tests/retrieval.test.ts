@@ -9,6 +9,7 @@ import {
   queuedAt,
   queuedOperations,
   waitForBlockedStatement,
+  databaseErrors,
 } from "./transaction-order.js";
 import { cleanup } from "../server/maintenance.js";
 import { Line } from "../server/line.js";
@@ -712,3 +713,58 @@ it("設定等候較大的解除專案前已鎖住較小者", async () => {
     await api.close();
   }
 });
+
+it.each([0, 1500])(
+  "X1：兩群組互換專案，先解除較大專案的一方先到，兩筆都成功（放行前等 %i 毫秒）",
+  async (pause) => {
+    const a = await fixture();
+    const b = (
+      await db.one<{ id: string }>(
+        "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('示範乙','example/swap',true,now()) RETURNING id",
+      )
+    ).id;
+    const [small, large] = [a, b].sort();
+    await db.query("DELETE FROM group_projects");
+    await db.query("INSERT INTO groups(id,name) VALUES('group-b','範例乙群組')");
+    await db.query(
+      "INSERT INTO group_projects VALUES('group-a',$1),('group-b',$2)",
+      [small, large],
+    );
+    const app = await buildApp(db),
+      headers = await session();
+    const save = (group: string, project: string) =>
+      app.inject({
+        method: "PUT",
+        url: "/api/groups/" + group,
+        headers,
+        payload: { name: "範例", enabled: false, project_ids: [project] },
+      });
+    const errors = databaseErrors();
+    let started = 0;
+    try {
+      const results = await queuedOperations(
+        "SELECT id FROM projects WHERE id=$1 FOR UPDATE",
+        large,
+        [() => save("group-b", small), () => save("group-a", large)],
+        // 等待時間只決定哪一筆先檢查死結，兩種時序都必須成功。
+        async () => {
+          if (++started === 2)
+            await new Promise((resolve) => setTimeout(resolve, pause));
+        },
+      );
+      expect(errors).toEqual([]);
+      expect(results).toMatchObject([{ statusCode: 200 }, { statusCode: 200 }]);
+      expect(
+        await db.query(
+          "SELECT group_id,project_id FROM group_projects ORDER BY group_id",
+        ),
+      ).toEqual([
+        { group_id: "group-a", project_id: large },
+        { group_id: "group-b", project_id: small },
+      ]);
+    } finally {
+      vi.restoreAllMocks();
+      await app.close();
+    }
+  },
+);

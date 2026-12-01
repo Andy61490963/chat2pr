@@ -1,4 +1,6 @@
-import { queuedAt, queuedOperations, groupGate, withTransactionOrder } from "./transaction-order.js";
+import {
+  databaseErrors, queuedAt, queuedOperations, groupGate, waitForBlockedStatement, withTransactionOrder,
+} from "./transaction-order.js";
 import { createHash, createHmac } from "node:crypto";
 import sharp from "sharp";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +18,7 @@ import { answerAck, answerHeldAck, staleAnswerAck } from "../server/group-replie
 import {
   getTaskImages, imageLimits, ImagesBlocked, validateTaskImages, type ImageObservationDraft,
 } from "../server/image-context.js";
+import { runTriageJob } from "../server/jobs.js";
 import { Line } from "../server/line.js";
 import { cleanup, downloadPendingImages } from "../server/maintenance.js";
 import { AppError } from "../server/policy.js";
@@ -2258,5 +2261,95 @@ describe("因圖片停止自動排程時的待確認通知", () => {
     expect(await notice(task.id)).toMatch(new RegExp(`\\n${usual}$`));
     expect(await notice(task.id)).not.toContain("圖片");
     expect((await received()).map((n) => n.text)).toEqual([expect.stringMatching(/等管理者確認後開始處理。$/)]);
+  });
+});
+
+describe("判讀鎖定多個專案，另一個群組同時解除綁定", () => {
+  const small = "00000000-0000-4000-8000-00000000000a";
+  const large = "ffffffff-ffff-4fff-bfff-fffffffffff0";
+  /** 依指定順序新增專案列與兩個群組的綁定列。 */
+  async function twoProjects(rows: readonly string[], bindings: readonly string[]) {
+    await db.query("INSERT INTO groups(id,name,enabled) VALUES('group-b','範例乙群組',false)");
+    for (const id of rows)
+      await db.query(
+        "INSERT INTO projects(id,name,repo,enabled,validated_at) VALUES($1,$2,$3,true,now())",
+        id === small ? [id, "範例甲", "example/a"] : [id, "範例乙", "example/b"]);
+    for (const name of ["group-a", "group-b"])
+      for (const id of bindings) await db.query("INSERT INTO group_projects VALUES($1,$2)", [name, id]);
+  }
+
+  it.each([
+    { label: "T1", rows: [large, small], bindings: [large, small], stop: small },
+    { label: "T2", rows: [large, small], bindings: [small, large], stop: small },
+    { label: "T3", rows: [small, large], bindings: [large, small], stop: large },
+    { label: "T4", rows: [small, large], bindings: [small, large], stop: large },
+  ])("$label：設定與判讀都完成，建立一個任務", async ({ rows, bindings, stop }) => {
+    await twoProjects(rows, bindings);
+    await send({ text: "請整理範例資料" });
+    const errors = databaseErrors();
+    const [saved] = await queuedOperations("SELECT id FROM projects WHERE id=$1 FOR UPDATE", stop, [
+      () => app.inject({ method: "PUT", url: "/api/groups/group-b", headers,
+        payload: { name: "範例乙群組", project_ids: [], enabled: false } }),
+      () => triage((fresh) => [decision(ids(fresh), { taskType: "query" })]),
+    ]);
+    expect(errors).toEqual([]);
+    expect(saved).toMatchObject({ statusCode: 200 });
+    expect(await db.query("SELECT 1 FROM group_projects WHERE group_id='group-b'")).toEqual([]);
+    expect(await db.query("SELECT id FROM tasks")).toHaveLength(1);
+    expect(await db.query("SELECT processed FROM messages")).toEqual([{ processed: true }]);
+  });
+
+  it.each([1, 3])("判讀遇到 %i 次死結：訊息保留，之後重試只建立一個任務", async (failures) => {
+    await twoProjects([small, large], [small, large]);
+    await send({ text: "請整理範例資料" });
+    const github = new GitHub();
+    github.context = async () => ({ sha: "base", paths: [], files: {}, truncated: false,
+      branches: { names: ["main"], defaultBranch: "main", truncated: false }, branchError: null });
+    const service = new Triage(db, { classify: async ({ messages }) =>
+      [decision(ids(messages.filter((m) => !m.contextOnly)), { taskType: "query" })],
+    }, github, line, new Budget(db));
+    const run = () => runTriageJob(db, service, group);
+    const due = () => db.query(
+      "UPDATE groups SET first_pending_at=now()-interval '10 minutes',last_pending_at=now()-interval '2 minutes',triage_retry_at=NULL WHERE id=$1",
+      [group]);
+    const state = async () => ({
+      ...await db.one<{ triage_failures: number }>("SELECT triage_failures FROM groups WHERE id=$1", [group]),
+      tasks: (await db.query("SELECT id FROM tasks")).length,
+      processed: (await db.query("SELECT id FROM messages WHERE processed")).length,
+    });
+    /** 判讀已鎖住較小的專案並在等較大的；停點反向取得較小的專案，先開始等的判讀會被資料庫中止。 */
+    const deadlock = async () => {
+      const gate = await db.pool.connect();
+      try {
+        await gate.query("BEGIN");
+        const { rows: [{ pid }] } = await gate.query(
+          "SELECT pg_backend_pid() AS pid FROM projects WHERE id=$1 FOR UPDATE", [large]);
+        const failed = run().then(() => undefined, (error: unknown) => error);
+        await waitForBlockedStatement(pid, /FROM projects WHERE id=ANY/);
+        await gate.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE", [small]);
+        return await failed;
+      } finally {
+        await gate.query("ROLLBACK");
+        gate.release();
+      }
+    };
+    for (let n = 1; n <= failures; n++) {
+      await due();
+      expect(await deadlock()).toMatchObject({ code: "40P01" });
+      expect(await state()).toEqual({ triage_failures: n, tasks: 0, processed: 0 });
+      // 退避期間的排程不會重複判讀。
+      await run();
+      expect(await state()).toEqual({ triage_failures: n, tasks: 0, processed: 0 });
+    }
+    if (failures === 3) {
+      await due();
+      await run();
+      expect(await state()).toEqual({ triage_failures: 3, tasks: 0, processed: 0 });
+      expect(await db.query("SELECT 1 FROM notifications WHERE kind='triage'")).toHaveLength(1);
+      expect((await app.inject({ method: "POST", url: `/api/groups/${group}/retry`, headers })).statusCode).toBe(200);
+    }
+    await due();
+    await run();
+    expect(await state()).toEqual({ triage_failures: 0, tasks: 1, processed: 1 });
   });
 });

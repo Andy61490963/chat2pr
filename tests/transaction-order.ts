@@ -144,3 +144,19 @@ export async function queuedOperations(
 
 export const groupGate =
   "SELECT pg_backend_pid() AS pid FROM groups WHERE id=$1 FOR UPDATE";
+
+/** 記錄交易丟出的資料庫錯誤代碼，HTTP 回應換成一般錯誤時也看得到死結。 */
+export function databaseErrors() {
+  const codes: string[] = [];
+  const transaction = db.transaction.bind(db);
+  vi.spyOn(db, "transaction").mockImplementation(async (work) => {
+    try {
+      return await transaction(work);
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code) codes.push(code);
+      throw error;
+    }
+  });
+  return codes;
+}
