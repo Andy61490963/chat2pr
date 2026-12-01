@@ -1646,3 +1646,33 @@ it('來源正文編輯提交時即停止舊規劃並釋放占用，清單直接�
   });
   expect((await app.inject({url:'/api/state',headers})).json().specPlans[0].status).toBe('stale');
 });
+it('撤回與兩項共用的來源後清除各處引文，更新清單並重新規劃仍提示舊風險',async()=>{
+  const list=await seed(3);
+  const items=list.items.map((item,i)=>i===0 ? {...item,source_ids:list.items[1].source_ids,evidence:list.items[1].evidence} : item);
+  await db.query('UPDATE pick_lists SET items=$1 WHERE id=$2',[JSON.stringify(items),list.id]);
+  const p=await start(list.source);
+  await work(p,({items:input})=>{
+    const {steps}=JSON.parse(output(input));
+    const merged={...steps[0],summary:'虛構引文青石',itemIds:[steps[0].itemIds[0],steps[1].itemIds[0]],covers:[...steps[0].covers,...steps[1].covers],risks:['虛構引文紫砂']};
+    return JSON.stringify({steps:[merged,{...steps[1],reason:'虛構引文赤銅'}]});
+  });
+  const draft=await get(p.id);
+  const saved=await action(draft,{action:'edit',order:[{key:'s0',batch:1}],removed:{s1:'虛構引文白銀'},excluded:{[items[2].id]:'虛構引文碧玉'}});
+  expect(saved.statusCode,saved.body).toBe(200);
+  expect(JSON.stringify(await db.one('SELECT * FROM spec_plans WHERE id=$1',[p.id]))).toMatch(/虛構引文白銀/);
+  await db.query("UPDATE messages SET revoked=true WHERE id='extra'");
+  for (const table of ['spec_plans','tasks','task_versions','runs','run_events','audit','notifications','rag_references','rag_pending','embeddings']) {
+    expect(await db.query(`SELECT 1 FROM ${table} AS entry WHERE to_jsonb(entry)::text LIKE '%虛構引文%'`),table).toEqual([]);
+  }
+  const stale=await get(p.id);
+  expect(stale.status).toBe('stale');
+  const freshItems=items.map((item,i)=>i<2?{...item,source_ids:['spec'],evidence:[item.evidence[0]]}:item);
+  await db.query('UPDATE pick_lists SET version=version+1,items=$1 WHERE id=$2',[JSON.stringify(freshItems),list.id]);
+  const retry=await action(stale,{action:'retry',source:{...list.source,version:2},target});
+  expect(retry.statusCode,retry.body).toBe(200);
+  await work(retry.json(),({items:input})=>output(input));
+  const next=await get(p.id);
+  expect(next.steps).toHaveLength(3);
+  expect(next.detail).toContain('先前規劃曾標示風險，原文已隨來源清除，請人工重新確認');
+  expect(JSON.stringify(next)).not.toContain('虛構引文');
+});
