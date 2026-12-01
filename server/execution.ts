@@ -2174,7 +2174,7 @@ ${querySummary(answer)}`,
         let findings: string[] = [];
         reviewNotes = [];
         if (test.exitCode === 0) {
-          const review = await phase("review", {
+          const reviewInput = {
             ...(project.test_command.trim() && setup?.plan.verification !== "build"
               ? {
                   command: testCommand,
@@ -2211,16 +2211,43 @@ ${querySummary(answer)}`,
               changeManifest: changes.manifest,
               collectExclude,
             },
-          });
-          if (review.exitCode !== 0)
-            throw new Error(
-              `獨立審查失敗：${redact(review.stderr).slice(-4000)}`,
-            );
-          const result = JSON.parse(JSON.parse(review.stdout).final);
-          await stable();
+          };
+          const reviewCandidate = async (replay?: { exitCode: number; imageId: string }) => {
+            const review = await phase("review", replay ? {
+              ...reviewInput, job: { ...reviewInput.job, testObservation: { ...reviewInput.job.testObservation, replay } },
+            } : reviewInput);
+            if (review.exitCode !== 0)
+              throw new Error(`獨立審查失敗：${redact(review.stderr).slice(-4000)}`);
+            await stable();
+            return JSON.parse(JSON.parse(review.stdout).final);
+          };
+          let result = await reviewCandidate();
+          if (result?.passed === false && result.blocker === "evidence" && result.evidenceRequest === "candidateReplay" &&
+              project.test_command.trim() && test.imageId && /^sha256:[0-9a-f]{64}$/.test(test.imageId)) {
+            const key = createHash("sha256").update(JSON.stringify([task.version, task.base_sha, candidateKey(files)])).digest("hex");
+            const claimed = await this.db.transaction(async client => {
+              const owner = await client.query("SELECT id FROM tasks WHERE id=$1 AND version=$2 AND approved_version=version AND status='reviewing' FOR UPDATE", [task.id, task.version]);
+              if (!owner.rowCount) return false;
+              const prior = await client.query("SELECT 1 FROM audit WHERE task_id=$1 AND kind='candidate_replay' AND detail=$2", [task.id, key]);
+              if (prior.rowCount) return false;
+              await this.db.audit(task.id, "candidate_replay", key, client);
+              return true;
+            });
+            if (claimed) {
+              await stable();
+              const replay = await phase("test", { command: testCommand, image: test.imageId });
+              await stable();
+              assertTestEnvironment(replay);
+              if (replay.exitCode !== 0 || replay.imageId !== test.imageId) {
+                throw new ReviewBlocked({ category: "system", plain: "同一候選的補證結果不一致，未發布", action: "請確認測試是否不穩定，以及兩次執行的映像是否相同", group: "測試複驗結果不一致，請管理者核對", detail: `複驗退出碼：${replay.exitCode}` });
+              }
+              assertTestsFound(setup?.plan, replay.stdout + replay.stderr);
+              result = await reviewCandidate({ exitCode: replay.exitCode, imageId: replay.imageId });
+            }
+          }
           if (result?.blocker === "evidence" || result?.blocker === "environment") {
             const reason = result.blocker === "evidence" ? "缺少可信測試證據" : "目前環境無法驗證必要條件";
-            const next = result.blocker === "evidence" ? "請管理者核對基底與候選的測試紀錄後重試" : "請管理者確認必要的測試環境後重試";
+            const next = result.blocker === "evidence" ? "請依缺少的項目核對測試設定或提供可由系統取得的報告；原樣重跑不能補足這份證據" : "請管理者確認必要的測試環境後重試";
             const detail = reviewVerdict(result).findings.join("；");
             throw new ReviewBlocked({
               category: result.blocker === "evidence" ? "system" : "environment",
