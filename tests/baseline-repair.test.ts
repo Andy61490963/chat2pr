@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
+import { reviewDecision } from "./review-fixture.js";
 import { db, reset, fixture, confirmTask } from "./helpers.js";
 import {
   Execution,
@@ -176,7 +177,7 @@ async function autoScenario(
           ...ok,
           stdout: JSON.stringify({
             final: JSON.stringify(
-              opts.reviewObservation?.(body.job?.testObservation) ?? opts.review ?? { passed: true, findings: [] },
+              opts.reviewObservation?.(body.job?.testObservation) ?? opts.review ?? reviewDecision(),
             ),
           }),
         } as T;

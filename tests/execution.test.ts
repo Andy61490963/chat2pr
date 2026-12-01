@@ -1,5 +1,6 @@
 import { beforeEach, afterAll, it, expect, vi } from "vitest";
 import { reviewVerdict } from "../server/pr-body.js";
+import { reviewDecision } from "./review-fixture.js";
 import { phaseEndEvents } from "../server/test-failures.js";
 import { transientFailure, claimAutoResume } from "../server/execution.js";
 import { codexSdkCrash } from "./failure-samples.js";
@@ -114,9 +115,7 @@ async function scenario() {
           const passed = ++reviewCalls > failReviews;
           result.stdout = JSON.stringify({
             final: JSON.stringify(
-              passed
-                ? { passed: true, findings: [] }
-                : { passed: false, findings: ["範例按鈕在深色主題仍是灰色"] },
+              reviewDecision(passed ? [] : ["範例按鈕在深色主題仍是灰色"]),
             ),
           });
         }
