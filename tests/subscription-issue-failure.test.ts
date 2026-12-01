@@ -95,7 +95,7 @@ const runner = new HttpRunner(() => fixture.key, async (address, options) => {
   return { status: response.statusCode, body: response.body };
 });
 function work(phase: string, job = { mode: "subscription" }) {
-  return { runId: randomUUID(), image: "test-worker", phase, job, timeoutMs: 10000 };
+  return { runId: randomUUID(), image: "test-worker", phase, job: {...job,...(phase === "review" ? {review:true,reviewProtocol:"review-checks-v1"} : {})}, timeoutMs: 10000 };
 }
 
 it("可信執行器的測試介面接受映像識別碼，回傳實際測試身分", async () => {
@@ -393,7 +393,7 @@ it.each(["code", "review"])("%s 只把主機代理的失敗類別交給健康檢
       });
       expect(response.statusCode).toBeGreaterThanOrEqual(400);
     }
-    return { exitCode, stdout: JSON.stringify({ inferenceCompleted: true, upstreamFailure: { kind: "auth" } }), stderr: "" };
+    return { exitCode, stdout: JSON.stringify({ ...(phase === "review" ? {reviewProtocol:"review-checks-v1"} : {}), inferenceCompleted: true, upstreamFailure: { kind: "auth" } }), stderr: "" };
   });
   fixture.upstream.mockImplementation(async () => new Response(null, { status: 502 }));
   const run = () => diagnostics.phase(true, phase, runner.call<PhaseResult>("phase", work(phase)), current, recover, evidence);
@@ -416,7 +416,7 @@ it.each(["code", "review"])("%s 只把主機代理的失敗類別交給健康檢
 it.each(["code", "review"])("%s 只有本階段代理真的傳回完成的推論才回報恢復", async (phase) => {
   fixture.credentials.mockResolvedValue(identity);
   const recoveredWork = vi.fn(async () => {});
-  const result = { exitCode: 0, stdout: "推論成功", stderr: "" };
+  const result = { exitCode: 0, stdout: phase === "review" ? JSON.stringify({reviewProtocol:"review-checks-v1",final:"推論成功"}) : "推論成功", stderr: "" };
   const diagnostics = new RunInferenceDiagnostics();
   const body = work(phase);
   const run = () => diagnostics.phase(true, phase, runner.call<PhaseResult>("phase", body), current, recoveredWork);

@@ -108,6 +108,7 @@ const output = triage && job.diagnoseTriage === true ? await observeTriageTurn(t
     process.stderr.write(`AGENTFLOW_EVENT ${JSON.stringify(event)}\n`);
 });
 if (output.timedOut === true) process.exitCode = 124;
+if (job.review) output.reviewProtocol = job.reviewProtocol;
 if (job.query === true && !triage && !job.review) {
   const { images, warnings } = await collectReportImages();
   output.reportImages = images;

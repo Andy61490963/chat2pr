@@ -127,6 +127,8 @@ const toolHint = (output: string) =>
 /** 專案 validation_error 裡，白話說明與原始輸出摘要之間的分隔行。 */
 export const validationOutputMark = "\n\n--- 原始輸出摘要 ---\n";
 
+const reviewProtocol = "review-checks-v1";
+
 class ReviewBlocked extends AppError {
   constructor(readonly explanation: FailureExplanation, readonly phase = "review") {
     super(422, `${explanation.plain}。${explanation.action}。${explanation.detail}`);
@@ -425,10 +427,26 @@ export class HttpRunner implements Runner {
       if (e instanceof AppError) throw e;
       throw connectionFailure(e, "執行器");
     });
-    return this.response(r) as T;
+    const result = this.response(r);
+    if (path === "phase" && (body as {phase?: string} | null)?.phase === "review" && result?.exitCode === 0) {
+      let protocol: unknown;
+      try {
+        protocol = JSON.parse(result.stdout ?? "").reviewProtocol;
+      } catch {
+        // 沒有完整的工作程式回執時，不能交給發布流程解讀。
+      }
+      if (protocol !== reviewProtocol)
+        throw new ReviewBlocked({
+          category: "system", plain: reviewRetryPlain,
+          action: "請部署管理者核對服務、執行器與工作映像的版本，更新一致後重試",
+          group: "工作程式版本未確認，請管理者核對部署",
+          detail: "服務與工作映像的審查協定版本不相容，未採用這份判決",
+        });
+    }
+    return result as T;
   }
   private response(r: { status: number; body: string }) {
-    let data: { error?: string; upstreamFailure?: unknown; runnerFailure?: unknown; connectionCode?: unknown };
+    let data: { error?: string; upstreamFailure?: unknown; runnerFailure?: unknown; connectionCode?: unknown; exitCode?:number; stdout?:string };
     try {
       data = JSON.parse(r.body);
     } catch {
@@ -2196,7 +2214,7 @@ ${querySummary(answer)}`,
             job: {
               ...job,
               review: true,
-              reviewProtocol: "review-checks-v1",
+              reviewProtocol,
               testReport: report,
               testObservation: {
                 runId, projectId: project.id, configVersion: project.config_version,
