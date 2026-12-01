@@ -39,7 +39,7 @@ async function autoScenario(
   tests: PhaseResult[],
   opts: {
     path?: string;
-    review?: { passed: boolean; findings: string[] };
+    review?: { passed: boolean; findings: string[]; reason?: string };
   } = {},
 ) {
   const projectId = await fixture();
@@ -174,6 +174,17 @@ async function autoScenario(
       db.one<Task>("SELECT * FROM tasks WHERE id=$1", [id]),
   };
 }
+
+it("審查指出缺少可信基底證據時，不發布也不花掉程式修復次數", async () => {
+  const result = { exitCode: 0, stdout: "Passed!  - Failed: 0, Passed: 3, Skipped: 0, Total: 3", stderr: "" };
+  const run = await autoScenario([result, result, result, result], {
+    review: { passed: false, reason: "insufficient_evidence", findings: ["缺少可信基底結果，不需修改專案檔案"] },
+  });
+  await run.execution.execute(run.task.id);
+  expect(run.counts().testCalls).toBeGreaterThanOrEqual(3);
+  expect(run.counts().published).toBe(0);
+  expect(run.counts().coded).toBe(1);
+});
 
 it("基底驗證失敗：看板與群組列出失敗的測試名稱與錯誤訊息，不再只有統計數字", async () => {
   // 第一次是專案驗證（通過），第二次是派工的基底驗證（失敗）。
