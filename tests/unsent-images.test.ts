@@ -1487,17 +1487,22 @@ describe("群組停用或解除綁定，不會蓋過或變成圖片問題", () =
     await refused(task.id, "approve", unsentReason);
   });
 
-  it("重新開啟已解除綁定專案的任務：沿用原本的綁定檢查，不說是圖片問題", async () => {
+  it("重新開啟已解除綁定專案的任務：看板保存回答並等待重新確認，不能核准", async () => {
     const task = await waitingQuery("可用");
     await must(task.id, "reject", { end_reason: "unclear" });
     await db.query("DELETE FROM group_projects WHERE project_id=$1", [projectId]);
     await must(task.id, "reopen");
-    await db.query(`UPDATE tasks SET project_routing=project_routing||'{"status":"clear"}' WHERE id=$1`, [task.id]);
     const view = await detail(task.id);
     expect(view.task.project_id).toBe(projectId);
     expect(view.imageBlockers ?? []).toEqual([]);
     const answer = await post(view.task, "answer", { text: "六月" });
-    expect([answer.statusCode, answer.json().error]).toEqual([409, "專案或綁定已變更，請重新確認"]);
+    expect(answer.statusCode).toBe(200);
+    const after = (await detail(task.id)).task;
+    expect(after).toMatchObject({ version: view.task.version + 1, status: "awaiting_approval", approved_version: null, question: null, summary: expect.stringContaining("回答：六月") });
+    expect(await db.query("SELECT id FROM runs WHERE task_id=$1", [task.id])).toEqual([]);
+    expect(await db.query("SELECT version FROM task_project_confirmations WHERE task_id=$1 AND version=$2", [task.id, after.version])).toEqual([]);
+    expect(await db.query("SELECT detail FROM audit WHERE task_id=$1 AND kind='question_answered'", [task.id])).toEqual([{ detail: expect.stringContaining("六月，等待確認") }]);
+    expect(await db.query("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${task.id}:${after.version}`])).toEqual([{ text: expect.stringContaining("已收到回答，等待管理者確認") }]);
     const approve = await act(task.id, "approve");
     expect([approve.statusCode, approve.json().error]).toEqual([409, "目標專案或綁定已變更，請重新檢視"]);
   });
