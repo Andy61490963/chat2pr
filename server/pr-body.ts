@@ -172,6 +172,11 @@ function excludedSection(e: ExcludedSummary) {
   ];
 }
 
+// 只認完整的「沒有問題」結論；結論後面必須是標點、換行或結尾，
+// 「沒有錯誤處理」「No issues handling」這類開頭相同的缺陷不算。
+const noDefect =
+  /^(?:經檢查)?(?:未|沒有|無)(?:發現|找到)?(?:任何)?(?:會?阻[擋礙](?:發布)?的?)?(?:缺陷|問題|錯誤)(?=$|[\n。．.，,；;！!（(])|^no (?:blocking )?(?:issues|defects|findings)(?:$|[.,;!]| (?:were )?(?:found|detected|identified)\b)/i;
+
 export type ReviewVerdict =
   | { kind: "passed"; basis: "none" | "commandPair" | "selectionReviewed"; notes: string[] }
   | { kind: "change"; findings: string[] }
@@ -179,8 +184,9 @@ export type ReviewVerdict =
   | { kind: "invalid"; reasons: string[] };
 
 /**
- * 解讀工作程式輸出的審查判決。只看判決欄位，不從文字猜測結論；
- * 欄位互相矛盾時視為無效並保留審查寫下的內容，不改判成通過或要求修改。
+ * 解讀工作程式輸出的審查判決。兩個欄位都通過才可能發布；
+ * 明確缺證以外，只要列出問題就全部交給修復，欄位矛盾也一樣。
+ * 兩個欄位都通過，而且 findings 全是「沒有問題」的結論時才算通過，原文留給人確認。
  */
 export function reviewVerdict(stdout: string, acceptance: string[]): ReviewVerdict {
   let decision: unknown;
@@ -203,17 +209,21 @@ export function reviewVerdict(stdout: string, acceptance: string[]): ReviewVerdi
     kind: "invalid",
     reasons: [reason, ...findings, ...notes],
   });
-  if (passed !== (blocker === "none")) return invalid("審查結果與阻擋原因不一致");
-  if (blocker === "change")
-    return findings.length
-      ? { kind: "change", findings }
-      : invalid("審查要求修改，卻沒有列出要修正的項目");
-  if (blocker === "none") {
-    if (findings.length) return invalid("審查判定通過，卻仍列出阻擋問題");
+  if (blocker !== "evidence") {
+    const clear =
+      passed && blocker === "none" && findings.every((f) => noDefect.test(f));
+    if (findings.length && !clear) return { kind: "change", findings };
+    if (!clear)
+      return invalid(
+        passed || blocker === "none"
+          ? "審查結果與阻擋原因不一致"
+          : "審查要求修改，卻沒有列出要修正的項目",
+      );
     if (basis === "individualCases")
       return invalid("逐項報告的審查判決無效：系統未取得逐項報告");
-    return { kind: "passed", basis, notes };
+    return { kind: "passed", basis, notes: [...notes, ...findings] };
   }
+  if (passed) return invalid("審查結果與阻擋原因不一致");
   if (basis !== "individualCases")
     return { kind: "evidence", reasons: [...findings, ...notes], individualCases: false };
   const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
