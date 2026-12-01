@@ -774,6 +774,49 @@ async function answeredParent() {
 
 describe("按鈕回答後的純文字任務", () => {
   const entries = ["LINE 按鈕", "LINE 引用回答", "Discord 按鈕", "Discord 引用回答", "看板回答"] as const;
+  const question = { text: "要查哪一月？", choices: ["六月"] };
+  async function deliverQuestion(task: Task) {
+    await db.query("UPDATE notifications SET sent_at=now(),sent_message_id=$2 WHERE task_id=$1 AND kind='group_question'", [task.id, discordId(questionMessage)]);
+  }
+  it.each((["編輯後重新判讀", "先前併入的來源需要確認", "修改併成查詢"] as const).flatMap(reason =>
+    (["無補問", "Discord 按鈕", "Discord 引用回答", "看板回答"] as const).map(entry => [reason, entry] as const)))(
+    "%s：%s 不取代人工確認", async (reason, entry) => {
+      await start("discord");
+      await db.query("UPDATE groups SET reply_mode='all' WHERE id=$1", [group]);
+      await send({ text: "測試專案：請查報表設定" });
+      const ask = entry === "無補問" ? {} : { question };
+      if (reason !== "修改併成查詢") {
+        let source = "";
+        await triage(fresh => { source = fresh[0].id; return [decision(ids(fresh), { kind: "ignore" })]; });
+        await ingestDiscord(db, { type: "update", channel, botId, id: source.replace(/^discord:/, ""),
+          text: "測試專案：請查表格設定", editedAt: new Date().toISOString() });
+        expect(await db.one("SELECT needs_source_review FROM messages WHERE id=$1", [source])).toEqual({ needs_source_review: true });
+        await triage(fresh => [explicitQuery(fresh, reason === "編輯後重新判讀" ? ask : {})]);
+      } else await triage(fresh => [explicitQuery(fresh, { taskType: "change" })]);
+      if (reason !== "編輯後重新判讀") {
+        const original = await latestTask();
+        await send({ text: "測試專案：補充查詢報表設定" });
+        await triage(fresh => [explicitQuery(fresh, { relatedTaskId: original.id, ...ask })]);
+        expect((await latestTask()).id).toBe(original.id);
+      }
+      const task = await latestTask();
+      expect(task.auto_continue_version).toBeNull();
+      if (reason === "先前併入的來源需要確認" && entry === "無補問") return;
+      expect(task.status).toBe("awaiting_approval");
+      if (entry !== "無補問") {
+        await deliverQuestion(task);
+        await memberAnswer(task, entry);
+        const after = await latestTask();
+        expect(after.question).toBeNull();
+        expect(after.summary).toContain("回答：六月");
+      }
+      expect(await run(task.id)).toMatchObject({ status: "awaiting_approval", code: 0 });
+      expect((await latestTask()).approved_version).toBeNull();
+      expect(await db.query("SELECT kind FROM task_project_confirmations WHERE task_id=$1", [task.id])).toEqual([]);
+      expect(await db.query("SELECT id FROM runs WHERE task_id=$1", [task.id])).toEqual([]);
+      await must(task.id, "approve");
+      expect(await run(task.id)).toMatchObject({ status: "answered", code: 1 });
+    });
   it.each(entries.flatMap(entry => (["明確", "不明確", "缺分支"] as const).map(branch => [entry, branch] as const)))(
     "%s：群組判讀的分支%s時，回答不能取代管理者確認", async (entry, branch) => {
       await start(entry.startsWith("Discord") ? "discord" : "line");
@@ -785,7 +828,7 @@ describe("按鈕回答後的純文字任務", () => {
       })]);
       const task = await latestTask();
       expect(task.status).toBe("awaiting_approval");
-      await db.query("UPDATE notifications SET sent_at=now(),sent_message_id=$2 WHERE task_id=$1 AND kind='group_question'", [task.id, discordId(questionMessage)]);
+      await deliverQuestion(task);
       await memberAnswer(task, entry);
       const after = await latestTask();
       expect(after.summary).toContain("回答：六月");
