@@ -941,6 +941,39 @@ describe("按鈕回答後的純文字任務", () => {
     await memberAnswer(pending, "看板回答");
     expect(await approvals(task.id)).toEqual(held);
   });
+  it.each(["line", "discord"] as const)("%s：舊按鈕不能回答執行中的新問題，可引用新問題繼續", async where => {
+    await start(where);
+    await db.query("UPDATE groups SET reply_mode='all' WHERE id=$1", [group]);
+    await send({ text: "測試專案：請查報表" });
+    await triage(fresh => [explicitQuery(fresh, { question })]);
+    const original = await latestTask();
+    const button = where === "line" ? "LINE 按鈕" : "Discord 按鈕";
+    await memberAnswer(original, button);
+    expect(await run(original.id, {}, ["要比較哪個部門？"])).toMatchObject({ status: "awaiting_approval", code: 1 });
+    const pending = await latestTask();
+    expect(pending.question).toEqual({ text: "要比較哪個部門？", choices: [] });
+    await memberAnswer(original, button);
+    expect((await latestTask()).version).toBe(pending.version);
+    await deliverQuestion(pending);
+    await memberAnswer(pending, where === "line" ? "LINE 引用回答" : "Discord 引用回答");
+    expect(await run(original.id)).toMatchObject({ status: "answered", code: 1 });
+  });
+  it("人工確認編輯過的來源後，執行中只缺一個答案，不重複要求核准來源", async () => {
+    await start("discord");
+    await send({ text: "測試專案：請查報表" });
+    let source = "";
+    await triage(fresh => { source = fresh[0].id; return [decision([source], { kind: "ignore" })]; });
+    await ingestDiscord(db, { type: "update", channel, botId, id: source.replace(/^discord:/, ""), text: "測試專案：請查表格設定", editedAt: new Date().toISOString() });
+    await triage(fresh => [explicitQuery(fresh)]);
+    const task = await latestTask();
+    expect(task).toMatchObject({ status: "awaiting_approval", auto_continue_version: null });
+    await must(task.id, "approve");
+    expect(await run(task.id, {}, ["要查哪個月份？"])).toMatchObject({ status: "awaiting_approval", code: 1 });
+    const pending = await latestTask();
+    expect(pending.auto_continue_version).toBe(pending.version);
+    await memberAnswer(pending, "看板回答");
+    expect(await run(task.id)).toMatchObject({ status: "answered", code: 1 });
+  });
   it.each(["專案確認", "圖片內容"] as const)("執行已提出問題、儲存前%s才失效，不能用派工時的資料", async reason => {
     await send({ text: "測試專案：請查報表設定", images: reason === "圖片內容" ? 1 : 0 });
     await triage(fresh => [explicitQuery(fresh)]);
