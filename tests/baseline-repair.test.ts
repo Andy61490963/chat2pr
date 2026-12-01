@@ -45,6 +45,8 @@ async function autoScenario(
     modelText?: string;
     excludedProof?: { path: string; content: string };
     acceptance?: string;
+    changedOnReview?: number;
+    resumable?: boolean;
     phaseStarted?: (phase: string, timeoutMs: number) => void;
     reviewObservation?: (observation: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string; evidenceRequest?: string };
     review?: { passed: boolean; findings: string[]; notes?: string[]; blocker?: string; evidenceBasis?: string };
@@ -89,12 +91,14 @@ async function autoScenario(
   });
   const queue = [...tests];
   const observations: unknown[] = [];
+  let workspaceChanged = false;
   let coded = 0,
     testCalls = 0,
     prompt = "",
     feedback = "";
   const runner: Runner = {
-    async upload() {},
+    async upload() { workspaceChanged = false; },
+    ...(opts.resumable ? { async applyCandidate() { workspaceChanged = true; } } : {}),
     account: async () => ({
       allowed: true,
       checkedAt: new Date().toISOString(),
@@ -129,6 +133,7 @@ async function autoScenario(
       }
       if (body.phase === "code") {
         coded++;
+        workspaceChanged = true;
         prompt = body.job?.prompt ?? "";
         feedback = body.job?.feedback ?? "";
         if (opts.modelText) return { ...ok, stdout: JSON.stringify({final: opts.modelText}) } as T;
@@ -138,8 +143,8 @@ async function autoScenario(
           ...ok,
           stdout: JSON.stringify({
             ...(opts.excludedProof ? { comparison: opts.excludedProof } : {}),
-            ...(coded && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: null, after: { bytes: 1, mode: "100644", hash: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" } })) } : {}),
-            files: coded && opts.additions ? opts.additions.map(path => ({ path, content: "YQ==", mode: "100644" })) : coded
+            ...(workspaceChanged && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: null, after: { bytes: 1, mode: "100644", hash: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" } })) } : {}),
+            files: workspaceChanged && opts.additions ? opts.additions.map(path => ({ path, content: observations.length === opts.changedOnReview ? "Yg==" : "YQ==", mode: "100644" })) : workspaceChanged
               ? [
                   {
                     path: opts.path ?? "src/stock.ts",
@@ -188,6 +193,7 @@ async function autoScenario(
     setSha: (next: string) => (sha = next),
     counts: () => ({ coded, testCalls, published, prompt, feedback }),
     observations,
+    restart: () => new Execution(db, github, new Line(db), new Budget(db), runner),
     reload: (id = task.id) =>
       db.one<Task>("SELECT * FROM tasks WHERE id=$1", [id]),
   };
@@ -279,6 +285,31 @@ it.each([true, false])("審查只要求重跑候選時，最多補證一次、�
   expect(run.observations[1]).toMatchObject({ ...(run.observations[0] as object), replay: { exitCode: 0 } });
   expect(run.counts()).toMatchObject({ coded: 1, published: sufficient ? 1 : 0, testCalls: 4 });
   if (!sufficient) expect((await run.reload()).last_error).not.toContain("後重試");
+});
+
+it("補證後重新審查期間候選內容改變，不能發布或接續這個候選", async () => {
+  const run = await autoScenario([ok, ok, ok, ok], { additions: ["docs/example.md"], changedOnReview: 2,
+    reviewObservation: observation => (observation as { replay?: unknown }).replay
+      ? { passed:true, blocker:"none", findings:[], notes:[] }
+      : { passed:false, blocker:"evidence", evidenceRequest:"candidateReplay", findings:["需複驗"], notes:[] },
+  });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({ coded: 1, published: 0, testCalls: 4 });
+  expect((await run.reload()).last_error).toContain("改變了候選檔案");
+  expect(await db.one("SELECT result->'candidate'->>'settled' AS settled FROM runs WHERE task_id=$1", [run.task.id])).toEqual({settled:"true"});
+});
+
+it("已領取的候選補證在重新派工與兩個執行器競爭時仍只執行一次", async () => {
+  const run = await autoScenario(Array(8).fill(ok), { resumable:true, additions:["docs/example.md"],
+    reviewObservation: () => ({ passed:false, blocker:"evidence", evidenceRequest:"candidateReplay", findings:["需複驗"], notes:[] }),
+  });
+  await run.execution.execute(run.task.id);
+  expect(run.observations).toHaveLength(2);
+  await db.query("UPDATE tasks SET status='queued' WHERE id=$1 AND status='failed'", [run.task.id]);
+  await Promise.all([run.restart().execute(run.task.id), run.restart().execute(run.task.id)]);
+  expect(run.observations).toHaveLength(3);
+  expect(run.counts()).toMatchObject({coded:1, published:0, testCalls:6});
+  expect(await db.query("SELECT kind FROM audit WHERE task_id=$1 AND kind='candidate_replay'", [run.task.id])).toEqual([{kind:"candidate_replay"}]);
 });
 
 it("審查指出缺少可信基底證據時，不發布也不花掉程式修復次數", async () => {
