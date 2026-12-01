@@ -1248,6 +1248,27 @@ it("驗證期間管理者停用專案，成功結果保留較新的停用選擇"
   expect(after.enabled).toBe(false);
   expect(after.validated_at).not.toBeNull();
 });
+it("驗證結果遇到搬家時保留新原因，另行通知管理者重新驗證", async () => {
+  const s = await scenario();
+  const original = await db.one<Project>("SELECT * FROM projects");
+  s.github.archive = async () => {
+    await db.query("UPDATE projects SET repo='example/moved',validation_error='請核對新位置'");
+    throw new Error("範例測試未通過");
+  };
+  await expect(s.execution.validate(original)).rejects.toMatchObject({ statusCode: 409 });
+  expect(await db.one("SELECT validation_error FROM projects")).toEqual({ validation_error: "請核對新位置" });
+  expect(await db.query("SELECT text FROM notifications WHERE kind='validation_superseded'")).toMatchObject([{ text: expect.stringContaining("重新驗證") }]);
+});
+it.each(["40P01","08006"])("驗證遇到暫時資料庫錯誤 %s 時不作廢專案，保留原錯誤供佇列重試", async code => {
+  const s = await scenario();
+  const p = await db.one<Project>("SELECT * FROM projects");
+  const failure = Object.assign(new Error("虛構的資料庫交易失敗"), { code });
+  s.github.archive = async () => { throw failure; };
+  await expect(s.execution.validate(p)).rejects.toBe(failure);
+  expect(isTransientValidationFailure(failure)).toBe(true);
+  expect(await db.one("SELECT enabled,validated_at,validation_error FROM projects"))
+    .toEqual({ enabled: p.enabled, validated_at: p.validated_at, validation_error: p.validation_error });
+});
 it("驗證成功可啟用專案，但全域暫停仍會阻擋派工", async () => {
   const s = await scenario();
   await db.query("UPDATE projects SET enabled=false,validated_at=NULL");
