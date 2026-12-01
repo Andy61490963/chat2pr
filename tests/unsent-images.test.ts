@@ -1236,13 +1236,14 @@ const messageStop = (id: string) => db.query(
   `INSERT INTO runs(id,task_id,version,model,deadline,workspace,completed_at,result)
    VALUES(gen_random_uuid(),$1,0,'test',now(),'test',now(),'{"candidate":{}}')`, [id]);
 
-/** 讓兩個工作在同一個群組排隊，核對實際阻塞鏈才放行。探查列鎖不等待持有者。 */
+/** 兩筆交易都抵達停點後才放行。探查失敗時保留當下各連線的鎖，仍讓另一筆進入。 */
 async function queuedAt(
   sql: string, key: string | null, first: () => PromiseLike<unknown>, second: () => PromiseLike<unknown>,
   probe?: () => Promise<unknown>,
 ) {
   const gate = await db.pool.connect();
   const pending: Promise<unknown>[] = [];
+  const conflicts: unknown[] = [];
   try {
     await gate.query("BEGIN");
     const { rows: [owner] } = await gate.query("SELECT pg_backend_pid() AS pid");
@@ -1250,21 +1251,32 @@ async function queuedAt(
     for (const work of [first, second]) {
       pending.push(Promise.resolve(work()));
       void pending.at(-1)!.catch(() => {});
-      await vi.waitFor(async () => {
-        const blocked = await db.query(`
+      const locks = await vi.waitFor(async () => {
+        const rows = await db.query<{ pid: number; waiting: string[] }>(`
           WITH RECURSIVE waiting(pid) AS (
             VALUES ($1::int) UNION SELECT a.pid FROM pg_stat_activity a
             JOIN waiting w ON w.pid=ANY(pg_blocking_pids(a.pid)) WHERE a.datname=current_database()
-          ) SELECT DISTINCT l.pid FROM pg_locks l JOIN waiting w USING(pid) WHERE NOT l.granted`, [owner.pid]);
-        expect(blocked).toHaveLength(pending.length);
+          ) SELECT w.pid,pg_blocking_pids(w.pid) AS blockers,
+              array_agg(concat_ws(' ',l.locktype,l.relation::regclass,l.mode,l.transactionid) ORDER BY l.locktype,l.relation,l.mode)
+                FILTER (WHERE l.granted) AS held,
+              coalesce(array_agg(concat_ws(' ',l.locktype,l.relation::regclass,l.mode,l.transactionid))
+                FILTER (WHERE NOT l.granted),'{}') AS waiting
+            FROM waiting w JOIN pg_locks l USING(pid) GROUP BY w.pid ORDER BY w.pid`, [owner.pid]);
+        expect(rows.filter(row => row.waiting.length)).toHaveLength(pending.length);
+        return rows;
       }, { timeout: 5000 });
-      await probe?.();
+      try {
+        await probe?.();
+      } catch (error) {
+        conflicts.push({ operation: pending.length, error: String(error), locks });
+      }
     }
   } finally {
     await gate.query("ROLLBACK");
     gate.release();
     await Promise.allSettled(pending);
   }
+  expect(conflicts).toEqual([]);
   return Promise.all(pending);
 }
 
