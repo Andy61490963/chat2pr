@@ -435,7 +435,7 @@ export async function startJobs(
       if (s.paused) {
         // 暫停期間有排隊的工作就告訴群組一聲；同一群組每 6 小時最多一則。
         for (const t of await db.query<{ id: string }>(
-          "SELECT DISTINCT ON (group_id) id FROM tasks WHERE status='queued' ORDER BY group_id,created_at",
+          "SELECT DISTINCT ON (group_id) id FROM tasks WHERE spec_plan_id IS NULL AND status='queued' ORDER BY group_id,created_at",
         ))
           await tellGroupWaiting(db, t.id, "paused");
         return;
@@ -445,10 +445,10 @@ export async function startJobs(
           await subscriptionGate.ensure();
         } catch (error) {
           if (!(error instanceof SubscriptionBlocked)) throw error;
-          const held = await db.query<{ id: string; group_id: string }>(
+          const held = await db.query<{ id: string; group_id: string; spec_plan_id: string | null }>(
             `UPDATE tasks SET status='budget_wait',last_error=$1,updated_at=now() WHERE status='queued'
              AND EXISTS(SELECT 1 FROM settings WHERE id=1 AND revision=$2 AND value->>'ai_mode'<>'api' AND NOT (value->>'paused')::boolean)
-             RETURNING id,group_id`,
+             RETURNING id,group_id,spec_plan_id`,
             [error.message, snapshot.revision],
           );
           await db.query(
@@ -459,7 +459,7 @@ export async function startJobs(
           );
           const told = new Set<string>();
           for (const t of held)
-            if (!told.has(t.group_id)) {
+            if (!t.spec_plan_id && !told.has(t.group_id)) {
               told.add(t.group_id);
               await tellGroupWaiting(db, t.id, quotaWaitReason(error.kind));
             }
@@ -497,7 +497,7 @@ export async function startJobs(
            EXISTS (SELECT 1 FROM pgboss.job j WHERE j.name='execute' AND j.singleton_key=t.id::text
              AND (j.state<'active' OR (j.state='active' AND j.started_on>=t.updated_at
                AND j.started_on>now()-interval '10 seconds'))) AS pending,
-           CASE WHEN $2 AND t.updated_at<now()-interval '1 minute' AND t.approved_version=t.version
+           CASE WHEN t.spec_plan_id IS NULL AND $2 AND t.updated_at<now()-interval '1 minute' AND t.approved_version=t.version
              AND g.left_at IS NULL AND g.reply_mode IN ('results','all') AND task_project_confirmed(t.id)
              AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.dedupe_key=${waitNotificationKey})
              THEN COALESCE(t.discord_thread_id,t.group_id) END AS notify
