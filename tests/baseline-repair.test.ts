@@ -127,7 +127,7 @@ async function autoScenario(
         return {
           ...ok,
           stdout: JSON.stringify({
-            ...(coded && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: null, after: { bytes: 1, mode: "100644", sha256: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" } })) } : {}),
+            ...(coded && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: null, after: { bytes: 1, mode: "100644", hash: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" } })) } : {}),
             files: coded && opts.additions ? opts.additions.map(path => ({ path, content: "YQ==", mode: "100644" })) : coded
               ? [
                   {
@@ -195,7 +195,8 @@ it("只新增說明與一項測試，兩次完整命令成功而有三十四項�
   });
   await run.execution.execute(run.task.id);
   expect(run.counts()).toMatchObject({ coded: 1, published: 1, testCalls: 3 });
-  expect((await run.reload()).review_note).toContain("略過的三十四項是否相同仍待人工確認");
+  const task = await db.one<{ review_note: string }>("SELECT review_note FROM tasks WHERE id=$1", [run.task.id]);
+  expect(task.review_note).toContain("略過的三十四項是否相同仍待人工確認");
 });
 
 it("審查指出缺少可信基底證據時，不發布也不花掉程式修復次數", async () => {
