@@ -163,6 +163,7 @@ export async function applyAnswer(
       ? parseSchedule(text)
       : null;
   const ready =
+    task.auto_continue_version === task.version &&
     task.mode === "query" &&
     !missing.length &&
     !risks.length &&

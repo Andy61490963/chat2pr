@@ -142,9 +142,9 @@ async function asking(
   choices: string[] = ["沒有下載", longChoice],
 ) {
   const t = await db.one<Task>(
-    `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,missing,question,project_routing,dedupe_key)
+    `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,missing,question,project_routing,dedupe_key,auto_continue_version)
      VALUES($1,'group-a','匯出問題','匯出怪怪的','["說明匯出問題"]','awaiting_approval',$2,'["是按了沒下載，還是內容不對？"]',
-     $3,$4,$5) RETURNING *`,
+     $3,$4,$5,1) RETURNING *`,
     [
       project,
       mode,

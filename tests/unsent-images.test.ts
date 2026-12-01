@@ -726,7 +726,7 @@ async function waitingQuery(image: "沒有送出" | "可用", images = 1, mode: 
     await must(id, "assign");
   }
   const [task] = await db.query<Task>(
-    `UPDATE tasks SET missing='[]',question='{"text":"要查哪一月？","choices":["六月"]}',
+    `UPDATE tasks SET auto_continue_version=version,missing='[]',question='{"text":"要查哪一月？","choices":["六月"]}',
      project_routing=jsonb_build_object('status','clear','basis','explicit','reason','','evidence','[]'::jsonb,
        'bindingVersion',(SELECT binding_version FROM groups WHERE id=group_id)) WHERE id=$1 RETURNING *`, [id]);
   await db.query("DELETE FROM notifications WHERE task_id=$1 AND kind='group_question'", [id]);
