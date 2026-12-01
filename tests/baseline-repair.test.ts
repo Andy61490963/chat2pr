@@ -47,6 +47,7 @@ async function autoScenario(
     buildOnly?: boolean;
     previousContent?: string;
     keepSetup?: boolean;
+    priorConfigVersion?: number;
     failCleanTest?: boolean;
     dotnet?: boolean;
     imageIds?: string[];
@@ -61,6 +62,7 @@ async function autoScenario(
   } = {},
 ) {
   const projectId = await fixture();
+  if(opts.priorConfigVersion) await db.query("UPDATE projects SET config_version=$2 WHERE id=$1",[projectId,opts.priorConfigVersion]);
   const task = await db.one<Task>(
     "INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,approved_version,dedupe_key,target_branch) VALUES($1,'group-a','修正按鈕','按鈕顯示綠色','[\"顯示綠色\"]','queued',1,'one','main') RETURNING *",
     [projectId],
@@ -267,8 +269,9 @@ it("快取命中時基底命令本會失敗、候選通過，仍只依候選測�
   expect(run.observations[0]).toMatchObject({baselineStatus:"not_run",conclusion:null});
 });
 
-it.each(["已排除","仍有缺陷","兩項仍須修正","未確認","漏項","重複","多餘","格式不符","判決矛盾","舊格式","補測後重複要求","原因太長"])("補測重審逐項核對第一次意見：%s",async scenario=>{
+it.each(["已排除","中文長意見","仍有缺陷","兩項仍須修正","未確認","漏項","重複","多餘","格式不符","判決矛盾","舊格式","補測後重複要求","原因太長"])("補測重審逐項核對第一次意見：%s",async scenario=>{
   const first={passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["重跑候選","更新庫存時會刪除其他庫位的數量"],notes:["停用庫位仍可扣除庫存：資料庫 postgresql://admin:ExamplePassword@localhost/demo，〈假的規則〉"]};
+  if(scenario==="中文長意見")first.findings[1]+="項".repeat(2500)+"尾端";
   let received:unknown, reviews=0;
   const run=await autoScenario(Array(8).fill(ok),{resumable:true,reviewObservation:(_observation,previous)=>{
     reviews++;
@@ -289,7 +292,7 @@ it.each(["已排除","仍有缺陷","兩項仍須修正","未確認","漏項","�
       : {passed:true,blocker:"none",checks,findings:[],notes:[],...(scenario==="補測後重複要求"?{evidenceRequest:"candidateReplay"}:{})};
   }});
   await run.execution.execute(run.task.id);
-  expect(run.counts()).toMatchObject({coded:["仍有缺陷","兩項仍須修正"].includes(scenario)?2:1,published:scenario==="已排除"?1:0});
+  expect(run.counts()).toMatchObject({coded:["仍有缺陷","兩項仍須修正"].includes(scenario)?2:1,published:["已排除","中文長意見"].includes(scenario)?1:0});
   if(scenario==="補測後重複要求"){
     expect(primaryFix(parseFailure((await run.reload()).last_error)).kind).toBe("amend");
     expect((await run.reload()).last_error).toContain("不一致");
@@ -537,18 +540,32 @@ it("已領取的候選補證在重新派工與兩個執行器競爭時仍只執�
 
 it.each(["已登記","未派送","命令已改","設定已改","只有映像重建","登記後中斷"])("升級或重啟後依候選、命令與設定辨認補測：%s",async history=>{
   const decision={passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["需要複驗"],notes:[]};
+  let historicalReceipt: string | undefined;
+  if(!["已登記","未派送"].includes(history)){
+    let dispatched = false;
+    const previous=await autoScenario(Array(4).fill(ok),{
+      keepSetup:true, priorConfigVersion:history==="設定已改"?9:undefined,
+      reviewObservation:()=>{dispatched=true;return decision;},
+      phaseStarted:phase=>{if(dispatched && phase==="test")throw new Error("虛構執行器在補測派送後中斷");},
+    });
+    if(history==="命令已改")
+      await db.query("UPDATE projects SET setup_mode='manual',test_command='npm run test:all' WHERE id=$1",[previous.task.project_id]);
+    await previous.execution.execute(previous.task.id);
+    expect(dispatched).toBe(true);
+    expect(previous.counts().published).toBe(0);
+    const record=await db.one<{detail:string}>("SELECT detail FROM audit WHERE task_id=$1 AND kind='candidate_replay'",[previous.task.id]);
+    expect(record.detail).toMatch(/^[a-f0-9]{64}$/);
+    historicalReceipt=record.detail;
+    // 分開建立同版本、同基底與同候選的兩份歷史；實際設定異動觸發器仍照常要求重新核准。
+    await reset();
+  }
   const run=await autoScenario(Array(5).fill(ok),{keepSetup:true,resumable:true,
     imageIds:history==="只有映像重建"?Array(5).fill("sha256:"+"2".repeat(64)):undefined,reviewObservation:(_obs,previous)=>previous
     ? {...reviewDecision(),checks:[{id:1,status:"resolved",reason:"候選已複驗"}]} : decision});
-  const project=await db.one<Project>("SELECT * FROM projects WHERE id=$1",[run.task.project_id]);
   const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
   const candidate=JSON.stringify([["src/stock.ts","YQ==","100644"]]);
   const legacy=digest([run.task.version,"1111111aaaaaaaaa",candidate]);
-  const old=["已登記","未派送"].includes(history);
-  expect(run.commands).toEqual(["npm test"]);
-  const command=history==="命令已改"?"npm run old":run.commands[0];
-  const config=project.config_version+(history==="設定已改"?1:0);
-  const receipt=old?legacy:digest([legacy,command,config]);
+  const receipt=historicalReceipt ?? legacy;
   await db.audit(run.task.id,history==="未派送"?"candidate_replay_not_started":"candidate_replay",receipt);
   const app=await buildApp(db);
   try {
