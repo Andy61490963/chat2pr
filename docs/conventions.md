@@ -42,6 +42,8 @@ UI 改動先讀 [`src/AGENTS.md`](../src/AGENTS.md)，以便重用已有元件�
 
 ## 3. 一定要一起改的地方
 
+群組判讀失敗時，從能確認原因的邊界填入 `shared/triage-diagnostic.ts` 的固定類別和批次數量。`groups.triage_recent` 與 `triage_last_stop` 只供管理者讀取；調整群組回應欄位時要一起核對 `/api/state` 的成員投影。原因是群組清單同時提供給一般成員，服務最近一次讀數也可能來自其他群組。訊息、檔名、提示、模型輸出與例外文字都不能拿來回填原因。
+
 訂閱轉送層的 502 只代表轉送失敗；請看該階段執行事件裡訂閱代理記錄的固定類別與上游 HTTP 狀態碼（若有），不要從轉送層的 502 推測上游也回了 502。
 
 工作容器寫到 stderr 的 `AGENTFLOW_EVENT` 是不可信輸入。`server/containers.ts` 只接受 `worker/observe.mjs` 使用的七種事件及各自的欄位：`thread`、`usage`、`error`、`command_start`、`command_end`、`message`、`files`。用量缺欄時仍保存 `usage` 事件。指令結束碼可以是 32 位元有號整數、`null` 或缺欄；文字明細可以是空字串。對話識別碼接受 1 至 128 個英數字、句點、底線或連字號。額外欄位、保留種類或格式錯誤均整筆拒收。執行器在同一次執行只保存第一筆拒收的階段、白名單種類與固定原因；未知種類統一顯示「未知」，後續拒收只更新累計數。新增工作端事件時，要用 SDK 事件經 `observeTurn` 序列化後驗證容器入口與保存格式。`phase_end` 由執行器或伺服器記錄，明細仍可能是容器的 stderr。
@@ -57,6 +59,10 @@ UI 改動先讀 [`src/AGENTS.md`](../src/AGENTS.md)，以便重用已有元件�
 修改任務結束稽核的種類或文字格式時，同步更新 `server/task-end.ts` 的解析與 `tests/task-end.test.ts` 的樣本。若調整結束稽核的種類，也要同步更新 `server/schema.sql` 的 `audit_task_terminal` 索引條件。列表與詳情都依目前狀態找出造成結案的稽核。後續新訊息的 `duplicate` 判讀與來源撤回只留在時間軸，因重複而拒絕或取消的任務則以結案時寫入的 `end_reason` 為準。
 
 修改收集結果（`worker/trusted-changes.mjs` 的 `files`：path、base64 內容、mode）或 `runs.result` 的寫法時，同步核對 `server/execution.ts` 的接續點 `candidate`（`resumableCandidate`、`candidateKey`）與 `server/containers.ts` 的 `applyCandidate`，並跑 `tests/execution.test.ts` 的接續案例與 `tests/containers.test.ts` 的寫回案例。中斷後的下一次執行靠這份紀錄把修改寫回新副本、從測試與獨立審查接續（#241）；`runs.result` 存成 jsonb 後欄位順序會變，比對候選內容要逐欄比，不能直接比 JSON 字串。發布時 `runs.result` 會換成 PR 結果，查接續點時要把有 `prUrl`／`answer` 的執行也算成「最近一次」，否則會撿回更早、已被取代的候選。新增會判定候選不能用的檢查（驗證、複驗、機密、寫回）時，丟錯前先呼叫 `settle()`，再做暫停檢查或切換階段；否則剛好暫停或逾時，下一次重試會再接續同一份註定失敗的修改，重複消耗每日次數與審查額度。派工的基底也由這份接續點決定（#261）：有可接續的候選就用它的 `baseSha`，否則用目標分支（追加修改則是 PR）目前的 head；不要另加旗標或在別處沿用舊的 `tasks.base_sha`，否則修好目標分支後重試會一直卡在舊基底的驗證失敗。
+
+圖片能否交給 AI，只由 `server/image-context.ts` 的 `inspect` 判斷，核准前、自動排程、任務詳情與執行檢查共用（#318）。`blockers` 只看圖片本身，群組與綁定是否有效另外看 `ready`。兩者混在一起時，停用群組曾讓正常任務無法核准，也蓋過圖片到期等真正原因；`ready` 只用在派工前（無效就留在佇列）與執行期間（無效就停止）。新增會核准任務的人工操作時，要在持有任務列鎖的交易內呼叫 `requireUsableImages`。不會新增圖片的自動排程，先用 `imageBlockersFor` 檢查，再用一次更新同時寫入內容與狀態。只有判讀要先存任務、寫好圖片引用，再以 `queueIfImagesUsable` 排程。通過後才寫核准紀錄與專案確認。原因：補圖與改接曾跳過執行前檢查，核准或自動排程後才以系統錯誤失敗；判讀若先檢查再寫引用，會誤擋新圖。
+
+圖片檢查只讀取資料，不要加鎖。每次寫入 `messages`，觸發器都會更新唯一的 `chat_revision` 列，並占住它直到交易提交。圖片下載與到期清理會先鎖訊息列，再等 `chat_revision`。收訊已寫入訊息後若再鎖圖片，就會互相等待；LINE 會回 500，Discord 的回答會遺失。看板回答與改接也不要先鎖群組，因為 `markRepoMissing` 會依專案、任務、群組的順序取得鎖。同一交易第二次更新任務列時，PostgreSQL 會重新檢查外鍵並對群組加 `FOR KEY SHARE`，即使群組沒有改變；回答與改接因此只能更新任務一次，否則會和已鎖群組、正在等任務的撤回互相等待。判讀已持有群組鎖，可以更新多次。改動這些交易時，執行 `tests/unsent-images.test.ts` 的「鎖順序」與「撤回與編輯」案例（#318）。圖片失效以 `ImagesBlocked` 型別辨識，不比對訊息；文案集中在 `shared/status-glossary.ts`，不要建議補圖到原任務、修改或重試，這些做法都不會移除原本的來源。還沒建立執行紀錄就因圖片失敗時，失敗通知的鍵使用 `<任務>:<該次失敗的稽核編號>`。同一版本可能恢復後再次失敗；只用版本會漏掉後來的通知，用目前時間或隨機值則可能重送同一次失敗。
 
 單次執行逾時、修改已保留時自動接續一次（#256）的計數以 `audit` 的 `auto_resume` 為準（detail 含「需求版本 N，」），由 `server/execution.ts` 的 `claimAutoResume` 在鎖住任務列的同一交易內計數、放回排隊、寫稽核與排入群組進度 `group_resumed`。改 `auto_resume` 的稽核文字時要保留「需求版本 N，」，否則計數歸零，同一版本會接續兩次。接續前由 `resumeShortfall` 核對今日執行次數（訂閱模式）或今日預算（API 模式，不算這次執行自己的預留）；不夠就不接續，照 #246 的說明失敗，並在建議與群組訊息寫出額度原因。原因：重新排隊後才在派工時被額度擋下，任務會停在「等待額度」到隔天，管理者以為已經在接續；先判斷才能如實說明。新增群組通知種類 `group_resumed` 時已同步 `retrievable` 與 `staleNotification`，只在這個需求版本的接續還沒結束時可取回（鍵 `group:resumed:<任務>:<版本>`）。群組失敗說明 `group_failed` 的鍵是 `group:failed:<執行>`，每次失敗各一則，同任務有較新的一則時舊的過期。原因：鍵若只含任務，重試或接續後再失敗會撞鍵不寫入，群組最後一則停在「系統會自動接續」。舊版鍵 `group:failed:<任務>` 的列不遷移，與新鍵並存時一樣依建立時間只送最新的。被接續的那次執行 `runs.outcome` 記成 `auto_resumed`，執行紀錄與鈴鐺共用 `notificationLabels.autoResumed`。
 

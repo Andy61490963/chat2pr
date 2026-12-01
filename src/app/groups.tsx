@@ -17,6 +17,8 @@ import {
   groupStatus,
   isUnnamedLineGroup,
 } from "../../shared/status-glossary.js";
+import { legacyTriageStep, noTriageDiagnostic, triageNextStep, triageReason, triageStages,
+  type SourceCounts, type TriageDiagnostic } from "../../shared/triage-diagnostic.js";
 import { mostlyRejected } from "../../shared/group-stats.js";
 import { groupReplyStatus } from "../../shared/group-reply-status.js";
 import { useEffect, useState } from "react";
@@ -492,6 +494,30 @@ function GroupList({
   );
 }
 
+function sourceCounts(counts: SourceCounts) {
+  return `文字 ${counts.text}、圖片 ${counts.image}、文件 ${counts.document}` +
+    (counts.other ? `、其他 ${counts.other}` : "");
+}
+
+function BatchDetails({ d }: { d: TriageDiagnostic }) {
+  return (
+    <div className="space-y-1 text-sm wrap-anywhere">
+      <p>{date(d.at)}，{triageStages[d.stage]}，耗時 {(d.elapsedMs / 1000).toLocaleString("zh-TW")} 秒</p>
+      <p>{triageReason(d)}</p>
+      <p>待判讀來源：{sourceCounts(d.sources)}</p>
+      <p>已取得 {d.sourceImagesWithBytes} 張來源圖檔，共 {d.sourceImageBytes.toLocaleString("zh-TW")} 位元組。</p>
+      <p>本批備妥 {d.suppliedImages} 張圖片，共 {d.imageBytes.toLocaleString("zh-TW")} 位元組，取得 {d.documentTexts} 份文件正文。</p>
+      {(d.omittedByCount > 0 || d.omittedByBytes > 0) && (
+        <p>{d.retrievalOmittedByCount !== undefined && "來源圖片"}受張數上限省略 {d.omittedByCount} 張，受容量上限省略 {d.omittedByBytes} 張。</p>
+      )}
+      {(!!d.retrievalOmittedByCount || !!d.retrievalOmittedByBytes) && <p>檢索圖片受張數上限省略 {d.retrievalOmittedByCount ?? 0} 張，受容量上限省略 {d.retrievalOmittedByBytes ?? 0} 張。</p>}
+      {!!d.retrievalOmittedBeforeLoad && <p>檢索階段另有 {d.retrievalOmittedBeforeLoad} 張候選圖片未載入。</p>}
+      {d.missing && !d.observations && <p>漏判來源：{sourceCounts(d.missing)}</p>}
+      <p>批次編號 <code>{d.batchId}</code></p>
+    </div>
+  );
+}
+
 function GroupCard({
   group: g,
   state,
@@ -509,6 +535,10 @@ function GroupCard({
   openSettings: () => void;
   bindingProjectId?: string;
 }) {
+  const recent = g.triage_recent ?? [];
+  const stopped = g.triage_failures >= 3;
+  const current = g.triage_failures > 0 ? recent[0] : undefined;
+  const lastStop = g.triage_last_stop;
   const savedName = isUnnamedLineGroup(g) ? "" : g.name;
   const initialIds = () =>
     bindingProjectId && !g.project_ids.includes(bindingProjectId)
@@ -564,6 +594,30 @@ function GroupCard({
     );
   return (
     <div className="flex flex-col gap-5">
+      {(g.triage_failures > 0 || lastStop || recent.length > 0) && (
+        <section aria-label="群組判讀紀錄" className="space-y-2">
+          {g.triage_failures > 0 && (
+            <InlineNotice tone={stopped ? "danger" : "warn"} className="space-y-1 text-sm">
+              <h3 className="font-semibold">{stopped ? groupLabels.stopped : groupLabels.error}（連續失敗 {g.triage_failures} 次）</h3>
+              <p>{current ? triageReason(current) : noTriageDiagnostic}</p>
+              {g.triage_pending != null && <p>仍有 {g.triage_pending} 則訊息等待。</p>}
+              <p>{current ? triageNextStep(current) : legacyTriageStep}</p>
+              {stopped && <Button size="sm" variant="outline" className="min-h-11" disabled={busy}
+                onClick={() => void run(() => request(`/api/groups/${g.id}/retry`, "POST"), "已重新排入辨識")}>
+                重新辨識
+              </Button>}
+            </InlineNotice>
+          )}
+          {lastStop && <details>
+            <summary className="min-h-11 cursor-pointer py-3 text-sm font-medium">上次停止判讀</summary>
+            <BatchDetails d={lastStop} />
+          </details>}
+          {recent.length > 0 && <details>
+            <summary className="min-h-11 cursor-pointer py-3 text-sm font-medium">最近失敗紀錄</summary>
+            <ul className="divide-y">{recent.map(d => <li className="py-2" key={d.batchId}><BatchDetails d={d} /></li>)}</ul>
+          </details>}
+        </section>
+      )}
       {g.left_at && (
         <InlineNotice as="p" tone="danger" className="text-xs">
           機器人已在 {date(g.left_at)}{" "}
@@ -749,26 +803,6 @@ function GroupCard({
           </details>
         )}
       </div>
-      {g.triage_error && (
-        <InlineNotice tone="danger" className="flex flex-wrap items-center gap-2">
-          <AlertCircle className="size-4" />
-          {g.triage_error}（已失敗 {g.triage_failures} 次）
-          <Button
-            size="sm"
-            variant="outline"
-            className="ml-auto"
-            disabled={busy}
-            onClick={() =>
-              void run(
-                () => request(`/api/groups/${g.id}/retry`, "POST"),
-                "已重新辨識",
-              )
-            }
-          >
-            重新辨識
-          </Button>
-        </InlineNotice>
-      )}
       <div className="flex flex-col gap-2">
         <h3
           id="group-projects-heading"

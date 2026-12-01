@@ -154,6 +154,10 @@ export interface Group {
   last_pending_at: string | null;
 }
 export interface DashboardGroup extends Group {
+  /** 群組管理診斷僅提供給管理者。 */
+  triage_recent?: import("./triage-diagnostic.js").TriageDiagnostic[];
+  triage_last_stop?: import("./triage-diagnostic.js").TriageDiagnostic | null;
+  triage_pending?: number;
   created_at: string;
   /** LINE 取得的群組人數，未知時以推播估值計算。 */
   member_count?: number | null;
@@ -185,6 +189,11 @@ export interface TaskEndSummary {
   station: "queue" | "work" | "verify" | "pr" | null;
 }
 
+/** 需求的圖片不能交給 AI 的原因；由目前資料即時算出，不另存狀態。 */
+export type ImageBlocker = { count: number; sourceIds: string[] } & (
+  | { kind: "unbound" | "limit" }
+  | { kind: "invalid"; reasons: string[] }
+);
 export interface Task {
   discord_thread_id?: string | null;
   /** 看板讀取任務時提供；進行中的任務為 null。 */

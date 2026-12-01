@@ -6,7 +6,9 @@ import {
   type WorkerEventRejectionReason,
 } from "../shared/worker-event.js";
 import { Database } from "./db.js";
-import { redact } from "./policy.js";
+import type { TriageEvidence } from "../shared/triage-diagnostic.js";
+import type { UpstreamFailure } from "../shared/upstream-failure.js";
+import { AppError, redact } from "./policy.js";
 
 /** 執行紀錄與動態用：先遮蔽帳密（與其他出口同一套規則），再去掉 http 網址的查詢參數與 ANSI 控制碼。 */
 export function safeDetail(value: string) {
@@ -187,6 +189,20 @@ export class ObservationBuffer {
   }
 }
 
+export type RunnerFailure = "container" | "worker_image_invalid" | "worker_image_missing";
+export class RunnerResponseError extends AppError {
+  constructor(status: number, message: string, readonly upstreamFailure?: UpstreamFailure, readonly runnerFailure?: RunnerFailure,
+    readonly connectionCode?: TriageEvidence["connectionCode"]) {
+    super(status, message);
+  }
+}
+
+export class RunnerConnectionError extends Error {
+  constructor(readonly code: string, operation: string) {
+    super(`${operation}連線失敗（${code}）；請檢查執行器、網路及逾時紀錄`);
+  }
+}
+
 export function connectionFailure(e: unknown, operation: string): Error {
   const error = e as { cause?: { code?: unknown }; name?: unknown };
   const code =
@@ -196,7 +212,5 @@ export function connectionFailure(e: unknown, operation: string): Error {
       : error?.name === "TimeoutError"
         ? "TIMEOUT"
         : "FETCH_FAILED";
-  return new Error(
-    `${operation}連線失敗（${code}）；請檢查執行器、網路及逾時紀錄`,
-  );
+  return new RunnerConnectionError(code, operation);
 }

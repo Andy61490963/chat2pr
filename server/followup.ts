@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Database, DbClient } from "./db.js";
 import { AppError, classifyRisk, queryRisk, redact } from "./policy.js";
 import { approvalNotice, saveProjectConfirmation } from "./project-routing.js";
+import { imageBlockersFor } from "./image-context.js";
 import { assertContextText } from "./project-context.js";
 import type { Task } from "../shared/types.js";
 import { shortFollowupTitle } from "../shared/task-title.js";
@@ -409,12 +410,15 @@ export async function relinkTask(
       if (!usable || !parent.target_branch)
         throw new AppError(409, "那一題的專案已停用或不再綁定此群組");
     }
-    const auto =
+    const ready =
       !!parent &&
       t.mode === "query" &&
       !t.risk_reasons.length &&
       !t.missing.length &&
       !t.question;
+    // 改接不會改變圖片來源；先檢查，再用一次更新同時存下改接結果與狀態。
+    const blockers = ready ? await imageBlockersFor(c, t) : undefined;
+    const auto = blockers?.length === 0;
     const routing = parent
       ? {
           status: "clear",
@@ -475,7 +479,7 @@ export async function relinkTask(
       c,
     );
     if (auto) await saveProjectConfirmation(c, updated, "manual", actor);
-    else await approvalNotice(c, updated);
+    else await approvalNotice(c, updated, true, blockers);
     return { id: updated.id, status: updated.status };
   });
 }

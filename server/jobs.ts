@@ -31,7 +31,10 @@ import { recordHealth } from "./health.js";
 import { checkStuckTasks } from "./stuck-tasks.js";
 import { syncOpenPullRequests } from "./pr-sync.js";
 import { syncProjectRepos } from "./repo-missing.js";
-import { redact } from "./policy.js";
+import { TriageFailure } from "./triage-diagnostic.js";
+import { exhaustedSubscriptionQuota, reservedQuotaHold, runnerUnreachableQuota, unknownSubscriptionQuota } from "../shared/subscription-quota.js";
+import { triageReason, triageNextStep } from "../shared/triage-diagnostic.js";
+import { AppError, redact } from "./policy.js";
 import { SubscriptionGate, SubscriptionBlocked } from "./subscription-gate.js";
 import { dailyDockerCleanup } from "./docker-cleanup.js";
 import {
@@ -134,6 +137,29 @@ async function recoverRun(
     "執行曾中斷，請檢視並重試；系統會先核對遠端結果。",
   );
 }
+export async function runTriageJob(db: Database, triage: Triage, groupId: string) {
+  const save = (ok: boolean, detail: string, reading: "success" | "control" | "failure") => db.query(
+    `INSERT INTO service_health(name,ok,detail,probe_info) VALUES('triage',$1,$2,$3)
+     ON CONFLICT(name) DO UPDATE SET ok=excluded.ok,detail=excluded.detail,probe_info=excluded.probe_info,checked_at=now()`,
+    [ok, detail, { triageReading: reading }]);
+  try {
+    if (await triage.process(groupId, true)) await save(true, "最近一次判讀成功", "success");
+  } catch (error) {
+    const failure = error instanceof TriageFailure ? error : undefined;
+    const quota = !failure && error instanceof Error && "statusCode" in error && error.statusCode === 429;
+    const conflict = !failure && error instanceof AppError && error.statusCode === 409;
+    const code = failure?.code ?? "unknown";
+    const detail = error instanceof SubscriptionBlocked ? {
+      reserve: reservedQuotaHold, exhausted: exhaustedSubscriptionQuota, unknown: unknownSubscriptionQuota, runner_unreachable: runnerUnreachableQuota,
+    }[error.kind] :
+      quota ? "判讀額度暫停（429），訊息已保留。" :
+      conflict ? "判讀條件已變更（409），訊息已保留。" :
+      `${triageReason({ code, ...failure?.evidence })}。${triageNextStep({ code, ...failure?.evidence })}`;
+    await save(false, detail, quota || conflict ? "control" : "failure").catch(() => console.warn("群組判讀健康讀數無法寫入"));
+    if (!quota) throw error;
+  }
+}
+
 export async function startJobs(
   db: Database,
   adapters: { github?: GitHub; runner?: Runner; model?: Embedder; discord?: DiscordChatPlatform | (() => DiscordChatPlatform | undefined) } = {},
@@ -208,25 +234,7 @@ export async function startJobs(
   await work<{ groupId: string }>(
     "triage",
     async (jobs) => {
-      for (const j of jobs)
-        try {
-          await triage.process(j.data.groupId, true);
-          // 成功也要記錄，否則設定頁永遠「未檢查」，失敗過一次後也一直停在「需處理」。
-          await db.query(
-            "INSERT INTO service_health(name,ok,detail) VALUES('triage',true,'最近一次判讀成功') ON CONFLICT(name) DO UPDATE SET ok=true,detail=EXCLUDED.detail,checked_at=now()",
-          );
-        } catch (e) {
-          await db.query(
-            "INSERT INTO service_health(name,ok,detail) VALUES('triage',false,$1) ON CONFLICT(name) DO UPDATE SET ok=false,detail=$1,checked_at=now()",
-            [redact(String(e))],
-          );
-          if (
-            e instanceof SubscriptionBlocked ||
-            (e instanceof Error && "statusCode" in e && e.statusCode === 429)
-          )
-            return;
-          throw e;
-        }
+      for (const j of jobs) await runTriageJob(db, triage, j.data.groupId);
     },
     { localConcurrency: 1, pollingIntervalSeconds: 1 },
   );

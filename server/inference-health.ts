@@ -4,6 +4,8 @@ import {
   upstreamFailureText,
 } from "../shared/upstream-failure.js";
 import { runnerUnreachableQuota, subscriptionGateName, unknownSubscriptionQuota, type QuotaHoldKind } from "../shared/subscription-quota.js";
+import { pendingTriageCount } from "./triage-window.js";
+import { noTriageDiagnostic, triageReason, triageNextStep, type TriageDiagnostic } from "../shared/triage-diagnostic.js";
 import { checkHostResources, parseResources } from "./capacity.js";
 import type { Database } from "./db.js";
 import type { Runner } from "./execution.js";
@@ -13,7 +15,7 @@ import { lineServiceOutageMinutes } from "../shared/line-private.js";
 const inference = "codex_inference";
 const interval = 6 * 3600_000;
 type Prerequisite = { ok: boolean; detail: string; checked_at: Date };
-type Reading = Prerequisite & { name: string; probe_info?: { kind?: QuotaHoldKind } | null; quota?: Prerequisite | null; inferenceStatus?: 'healthy' | 'failed' | 'unknown' };
+type Reading = Prerequisite & { name: string; probe_info?: { kind?: QuotaHoldKind; triageReading?: "success" | "control" | "failure" } | null; quota?: Prerequisite | null; inferenceStatus?: 'healthy' | 'failed' | 'unknown' };
 const deferred = 'codex_probe_deferred';
 const confirmation = lineServiceOutageMinutes * 60000;
 const recoveryInterval = 2 * 3600000;
@@ -56,15 +58,32 @@ export function visibleHealth(rows: Reading[], now = Date.now(), skipped = '') {
   return visible;
 }
 
-export async function systemHealth(db: Database) {
-  const [rows, settings] = await Promise.all([
+export async function systemHealth(db: Database, admin = false) {
+  const [rows, settings, stopped] = await Promise.all([
     db.query<Reading>(`SELECT h.* FROM service_health h WHERE (name NOT IN ('codex_inference','codex_probe_deferred') OR
       (probe_info->>'model') IS NOT DISTINCT FROM (SELECT value->>'codex_model' FROM settings WHERE id=1))
       AND NOT (name='codex_probe_deferred' AND EXISTS (SELECT 1 FROM service_health reading
         WHERE reading.name='codex_inference' AND reading.reading_ok IS NOT NULL AND reading.checked_at>h.checked_at
         AND (reading.probe_info->>'model') IS NOT DISTINCT FROM (h.probe_info->>'model'))) ORDER BY name`),
     db.settings(),
+    db.query<{ diagnostic: TriageDiagnostic | null; pending: number }>(
+      `SELECT triage_last_stop AS diagnostic,${pendingTriageCount} AS pending
+       FROM groups g WHERE g.enabled AND g.triage_failures>=3 ORDER BY g.id`),
   ]);
+  const row = rows.find(reading => reading.name === "triage");
+  if (row && !row.ok && row.probe_info?.triageReading !== "control" &&
+      !(admin && row.probe_info?.triageReading === "failure"))
+    row.detail = admin ? noTriageDiagnostic : "需求判讀需要管理者處理。";
+  if (stopped.length) {
+    const reasons = admin ? stopped.map(({ diagnostic: d }) => d ? `${triageReason(d)}。${triageNextStep(d)}` : noTriageDiagnostic) : [];
+    const groups = stopped.length;
+    const pending = stopped.reduce((sum, s) => sum + s.pending, 0);
+    const sentences = [row && !row.ok ? row.detail : "", `${groups} 個群組停止判讀，共 ${pending} 則訊息等待。`, ...reasons]
+      .flatMap(detail => detail.split("。")).map(sentence => sentence.trim()).filter(Boolean);
+    const detail = [...new Set(sentences)].join("。") + "。";
+    if (row) Object.assign(row, { ok: false, detail });
+    else rows.push({ name: "triage", ok: false, detail, checked_at: new Date() });
+  }
   if (settings.ai_mode === 'api') return rows.filter(row => row.name !== inference && row.name !== deferred);
   return visibleHealth(rows, Date.now(), settings.paused ? '派工暫停中，未送出推論。' : '');
 }

@@ -2,7 +2,7 @@ import type { Page } from "@playwright/test";
 import type { listChecks } from "../server/checks";
 import type { Member } from "../server/members";
 import type { Account, Detail, State } from "../src/app/shared";
-import type { DashboardGroup, Project, Task } from "../shared/types";
+import type { DashboardGroup, ImageBlocker, Project, Task } from "../shared/types";
 import { endedStatuses } from "../shared/types";
 import {
   hostUnavailablePrefix,
@@ -160,6 +160,9 @@ export const group: DashboardGroup = {
   binding_version: bindingVersion,
   triage_failures: 0,
   triage_error: null,
+  triage_pending: 0,
+  triage_recent: [],
+  triage_last_stop: null,
   first_pending_at: null,
   last_pending_at: null,
   created_at: timestamp,
@@ -487,10 +490,15 @@ export const closedPrTask: Task = {
   end_summary: { kind: "closed", actor: null, at: endedAt, reason: null, station: "pr" },
 };
 
+export const unsentImageBlockers: ImageBlocker[] = [
+  { kind: "unbound", count: 1, sourceIds: ["demo-unsent-image"] },
+];
+
 export const detail: Detail = {
   task,
   contextEvidence: [],
   images: [],
+  imageBlockers: [],
   sources: [],
   history: [],
   references: [],

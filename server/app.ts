@@ -46,6 +46,7 @@ import { registerConnectionSecrets } from "./secrets-api.js";
 import { registerMembers } from "./members.js";
 import { registerCapacity } from "./capacity-api.js";
 import { checkIntegrations } from "./integrations.js";
+import { pendingTriageCount } from "./triage-window.js";
 import { systemHealth } from "./inference-health.js";
 import { registerChat } from "./chat.js";
 import { registerProjectContext } from "./project-context.js";
@@ -587,7 +588,7 @@ export async function buildApp(
         "SELECT p.*,r.phase AS index_phase,r.chunks AS index_chunks,r.error AS index_error FROM projects p LEFT JOIN repo_indexes r ON r.project_id=p.id ORDER BY p.created_at",
       ),
       db.query<DashboardGroup>(
-        `SELECT g.*,
+        `SELECT g.*, ${pendingTriageCount} AS triage_pending,
            (g.platform='line' AND g.id IN (SELECT n.group_id FROM notifications n
              WHERE n.group_id IS NOT NULL AND n.sent_at IS NULL AND n.attempts<3 AND n.line_reply_policy IS NULL)) AS has_pending_line_push,
            COALESCE((SELECT array_agg(gp.project_id ORDER BY gp.created_at) FROM group_projects gp WHERE gp.group_id=g.id),'{}') AS project_ids,
@@ -619,7 +620,7 @@ export async function buildApp(
         [limits.tasks, unfinishedStatuses, UNFINISHED_LIMIT],
       ),
       budget.summary(),
-      systemHealth(db),
+      systemHealth(db, admin),
       // 無任務的管理稽核可能含私訊內容；分頁資料與上方總數必須使用相同條件。
       db.query(
         "SELECT a.*,t.title AS task_title,t.mode AS task_mode FROM audit a LEFT JOIN tasks t ON t.id=a.task_id WHERE $2::boolean OR (a.task_id IS NOT NULL AND t.spec_plan_id IS NULL) ORDER BY a.id DESC LIMIT $1",
@@ -696,7 +697,7 @@ export async function buildApp(
           ? { ...project, validation_progress: validation.progress }
           : project;
       }),
-      groups,
+      groups: admin ? groups : groups.map(({ triage_recent, triage_last_stop, triage_pending, ...group }) => group),
       tasks: tasks.map(withTaskEnd),
       pickLists: pendingLists,
       specPlans,
@@ -1567,11 +1568,13 @@ export async function buildApp(
   });
   app.post("/api/groups/:id/retry", async (req) => {
     await requireAdmin(db, req);
-    await db.query(
-      "UPDATE groups SET triage_failures=0,triage_error=NULL,triage_retry_at=NULL,first_pending_at=(SELECT min(received_at) FROM messages WHERE group_id=$1 AND NOT processed AND NOT revoked),last_pending_at=(SELECT max(received_at) FROM messages WHERE group_id=$1 AND NOT processed AND NOT revoked) WHERE id=$1",
-      [(req.params as { id: string }).id],
-    );
-    await db.audit(null, "triage_retry", "管理者重新啟動群組需求辨識");
+    await db.transaction(async c => {
+      await c.query(
+        "UPDATE groups SET triage_failures=0,triage_error=NULL,triage_retry_at=NULL,first_pending_at=(SELECT min(received_at) FROM messages WHERE group_id=$1 AND NOT processed AND NOT revoked),last_pending_at=(SELECT max(received_at) FROM messages WHERE group_id=$1 AND NOT processed AND NOT revoked) WHERE id=$1",
+        [(req.params as { id: string }).id],
+      );
+      await db.audit(null, "triage_retry", "管理者重新啟動群組需求辨識", c);
+    });
     return { ok: true };
   });
   app.put("/api/settings", async (req) => {
@@ -1825,7 +1828,7 @@ export async function buildApp(
   app.post("/api/integrations/check", async (req) => {
     await requireAdmin(db, req);
     await checkIntegrations(db, github, embedder);
-    return systemHealth(db);
+    return systemHealth(db, true);
   });
   if (existsSync(resolve("dist/web"))) {
     await app.register(serveStatic, { root: resolve("dist/web") });

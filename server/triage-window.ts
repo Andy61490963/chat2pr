@@ -4,6 +4,7 @@ import type { Message } from "../shared/types.js";
 const pendingMessages = `FROM messages m WHERE m.group_id=g.id AND NOT m.processed AND NOT m.revoked
  AND m.received_at>message_retention_cutoff() AND m.trigger_mode<>'chat'
  AND (g.trigger_mode='auto' OR m.trigger_mode='command')`;
+export const pendingTriageCount = `(SELECT count(*)::int ${pendingMessages})`;
 const discussion = `m.triage_defer IS NOT DISTINCT FROM 'undecided_discussion'`;
 const expired = `m.received_at<=now()-interval '15 minutes'`;
 
