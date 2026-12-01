@@ -161,6 +161,8 @@ export type Detail = {
       uncertainties: string[];
     } | null;
   }[];
+  /** 圖片不能交給 AI 的原因；舊版伺服器沒有這個欄位。 */
+  imageBlockers?: import("../../shared/types").ImageBlocker[];
   sources: SourceMessage[];
   history: Audit[];
   references: {

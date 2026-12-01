@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Database, DbClient } from "./db.js";
 import { AppError } from "./policy.js";
-import type { Message, Task } from "../shared/types.js";
+import type { ImageBlocker, Message, Task } from "../shared/types.js";
+import { imageBlockedText } from "../shared/status-glossary.js";
 import { modelImageContent } from "./image-content.js";
 
 export const ImageObservation = z
@@ -98,22 +99,29 @@ export async function saveTaskImageRefs(
   }
 }
 
+/** 群組或專案綁定恢復後就能再用，不需要重送圖片。 */
+const groupReady = `(EXISTS(SELECT 1 FROM groups g WHERE g.id=t.group_id AND g.enabled)
+      AND (t.project_id IS NULL OR EXISTS(SELECT 1 FROM group_projects gp WHERE gp.group_id=t.group_id AND gp.project_id=t.project_id)))`;
+
 async function refs(
-  db: Database,
+  c: DbClient,
   taskId: string,
   version: number,
   bytes: boolean,
 ) {
-  const task = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [taskId]);
+  const task = (
+    await c.query<Task>("SELECT * FROM tasks WHERE id=$1", [taskId])
+  ).rows[0];
   if (!task || task.version !== version)
     throw new AppError(409, "圖片需求版本已更新");
-  const rows = await db.query<{
+  const { rows } = await c.query<{
     id: string;
     mime: string;
     sha256: string;
     origin: "direct" | "rag";
     observationId: string | null;
     valid: boolean;
+    groupReady: boolean;
     reason: string;
     image?: Buffer;
     size: number;
@@ -121,13 +129,12 @@ async function refs(
   }>(
     `SELECT r.message_id AS id,r.mime,r.source_hash AS sha256,r.origin,r.observation_id AS "observationId",
     (${bytes ? "m.image" : "NULL::bytea"}) AS image,coalesce(octet_length(m.image),0) AS size,
-    (t.version=$2 AND EXISTS(SELECT 1 FROM groups g WHERE g.id=t.group_id AND g.enabled)
-      AND (t.project_id IS NULL OR EXISTS(SELECT 1 FROM group_projects gp WHERE gp.group_id=t.group_id AND gp.project_id=t.project_id))
+    ${groupReady} AS "groupReady",
+    (t.version=$2 AND ${groupReady}
       AND m.id IS NOT NULL AND m.group_id=t.group_id AND m.id=ANY(t.source_ids) AND NOT m.revoked AND m.received_at>message_retention_cutoff()
       AND m.image IS NOT NULL AND m.image_mime=r.mime AND encode(sha256(m.image),'hex')=r.source_hash) AS valid,
     CASE WHEN t.version<>$2 THEN '圖片需求版本已更新'
-      WHEN NOT EXISTS(SELECT 1 FROM groups g WHERE g.id=t.group_id AND g.enabled)
-      OR (t.project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM group_projects gp WHERE gp.group_id=t.group_id AND gp.project_id=t.project_id)) THEN '群組或專案綁定已停用'
+      WHEN NOT ${groupReady} THEN '群組或專案綁定已停用'
       WHEN m.id IS NULL OR m.group_id<>t.group_id OR NOT(m.id=ANY(t.source_ids)) THEN '來源不屬於此需求'
       WHEN m.revoked THEN '圖片已撤回' WHEN m.received_at<=message_retention_cutoff() THEN '圖片已到期'
       WHEN m.image IS NULL THEN '圖片尚未取得' WHEN encode(sha256(m.image),'hex')<>r.source_hash OR m.image_mime<>r.mime THEN '圖片內容已變更' ELSE '' END AS reason,
@@ -141,16 +148,108 @@ async function refs(
   return { task, rows };
 }
 
+/** 圖片不能交給 AI。呼叫端依型別處理，不比對訊息文字。 */
+export class ImagesBlocked extends AppError {
+  constructor(public blockers: ImageBlocker[]) {
+    super(409, imageBlockedText(blockers));
+  }
+}
+
+/** 核准、自動排程、看板與執行共用這一份判斷；只從目前資料計算，不另存狀態。 */
+async function inspect(
+  c: DbClient,
+  taskId: string,
+  version: number,
+  bytes: boolean,
+) {
+  const { task, rows } = await refs(c, taskId, version, bytes);
+  const { rows: unbound } = await c.query<{ id: string }>(
+    `SELECT m.id FROM messages m WHERE m.id=ANY($1) AND m.group_id=$2 AND m.type='image'
+    AND NOT EXISTS(SELECT 1 FROM task_image_refs r WHERE r.task_id=$3 AND r.task_version=$4 AND r.message_id=m.id) ORDER BY m.id`,
+    [task.source_ids, task.group_id, taskId, version],
+  );
+  const invalid = rows.filter((r) => !r.valid);
+  const found = (images: { id: string }[]) => ({
+    count: images.length,
+    sourceIds: images.map(({ id }) => id),
+  });
+  const blockers: ImageBlocker[] = [];
+  if (unbound.length) blockers.push({ kind: "unbound", ...found(unbound) });
+  if (invalid.length)
+    blockers.push({
+      kind: "invalid",
+      ...found(invalid),
+      reasons: [...new Set(invalid.map((r) => r.reason))],
+      groupUnavailable: !invalid[0].groupReady,
+    });
+  if (
+    rows.length > imageLimits.count ||
+    rows.reduce((n, r) => n + r.size, 0) > imageLimits.bytes
+  )
+    blockers.push({ kind: "limit", ...found(rows) });
+  return { rows, blockers };
+}
+
+type ImageTask = Pick<Task, "id" | "version" | "group_id" | "source_ids">;
+
+/**
+ * 狀態交易內用：先鎖住圖片來源再檢查，撤回、編輯與清理不能插在檢查和狀態變更之間。
+ * 呼叫端要先鎖群組再鎖任務，和收訊撤回的順序一致，才不會互相等待。
+ */
+async function inspectLocked(c: DbClient, task: ImageTask) {
+  await c.query(
+    "SELECT id FROM messages WHERE id=ANY($1) AND group_id=$2 AND type='image' ORDER BY id FOR SHARE",
+    [task.source_ids, task.group_id],
+  );
+  return (await inspect(c, task.id, task.version, false)).blockers;
+}
+
+/** 核准、採用方案與重試前呼叫；有問題就整筆交易退回。 */
+export async function requireUsableImages(c: DbClient, task: ImageTask) {
+  const blockers = await inspectLocked(c, task);
+  if (blockers.length) throw new ImagesBlocked(blockers);
+}
+
+/**
+ * 需求與圖片引用都存成待確認後才呼叫。圖片可用就核准目前版本並排程，回傳更新後的任務；
+ * 否則維持待確認並回傳 undefined。風險、缺漏與專案是否明確由呼叫端先判斷，這裡不取代它們。
+ */
+export async function queueIfImagesUsable(c: DbClient, task: ImageTask) {
+  if ((await inspectLocked(c, task)).length) return undefined;
+  const queued = (
+    await c.query<Task>(
+      "UPDATE tasks SET status='queued',approved_version=version WHERE id=$1 AND version=$2 AND status='awaiting_approval' RETURNING *",
+      [task.id, task.version],
+    )
+  ).rows[0];
+  if (!queued) throw new AppError(409, "需求已經更新，請重新整理後再試");
+  return queued;
+}
+
+/** 任務詳情一次取得圖片參考與擋下原因，不重複計算雜湊。 */
+export async function taskImageReview(
+  db: Database,
+  taskId: string,
+  version: number,
+) {
+  const { rows, blockers } = await inspect(db.pool, taskId, version, false);
+  return {
+    images: rows.map(
+      ({ image: _image, size: _size, groupReady: _ready, ...row }) => ({
+        ...row,
+        observation: row.valid ? row.observation : null,
+      }),
+    ),
+    blockers,
+  };
+}
+
 export async function taskImageEvidence(
   db: Database,
   taskId: string,
   version: number,
 ) {
-  const { rows } = await refs(db, taskId, version, false);
-  return rows.map(({ image: _image, size: _size, ...row }) => ({
-    ...row,
-    observation: row.valid ? row.observation : null,
-  }));
+  return (await taskImageReview(db, taskId, version)).images;
 }
 
 async function validRefs(
@@ -159,24 +258,8 @@ async function validRefs(
   version: number,
   bytes: boolean,
 ) {
-  const { task, rows } = await refs(db, taskId, version, bytes);
-  const unbound = await db.one(
-    `SELECT 1 FROM messages m WHERE m.id=ANY($1) AND m.group_id=$2 AND m.type='image'
-    AND NOT EXISTS(SELECT 1 FROM task_image_refs r WHERE r.task_id=$3 AND r.task_version=$4 AND r.message_id=m.id) LIMIT 1`,
-    [task.source_ids, task.group_id, taskId, version],
-  );
-  if (unbound)
-    throw new AppError(409, "圖片來源尚未固定到需求版本，請重新辨識");
-  if (rows.some((r) => !r.valid))
-    throw new AppError(
-      409,
-      rows.find((r) => !r.valid)!.reason + "，請重新確認需求",
-    );
-  if (
-    rows.length > imageLimits.count ||
-    rows.reduce((n, r) => n + r.size, 0) > imageLimits.bytes
-  )
-    throw new AppError(409, "圖片超過單次處理上限，請拆分需求");
+  const { rows, blockers } = await inspect(db.pool, taskId, version, bytes);
+  if (blockers.length) throw new ImagesBlocked(blockers);
   return rows;
 }
 export async function validateTaskImages(

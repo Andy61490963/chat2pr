@@ -4,6 +4,7 @@ import {
   classifyFailure,
   failureNotice,
   groupFailureText,
+  imageFailure,
 } from "../server/failure.js";
 import {
   failureBrief,
@@ -64,6 +65,23 @@ describe("parseFailure 拆解 failureNotice 的實際輸出", () => {
         if (where) expect(parsed!.headline).toContain("（測試階段）");
       }
     });
+
+  it("request：圖片問題說明下一步，不建議重試，也不前往設定頁", () => {
+    const f = imageFailure([{ kind: "unbound", count: 2, sourceIds: [] }]);
+    const parsed = parseFailure(failureNotice(f, 0, "測試"));
+    expect(parsed).toMatchObject({
+      category: "request", plain: "有 2 張圖片沒有交給 AI", action: f.action, detail: "",
+    });
+    expect(primaryFix(parsed)).toEqual({ kind: "detail" });
+    expect(groupFailureText(f)).toMatch(/^這則需求目前不能處理：有 2 張圖片沒有交給 AI。請等管理者結束這題/);
+  });
+
+  it("request：只有群組停用時，前往群組頁恢復設定", () => {
+    const f = imageFailure([
+      { kind: "invalid", count: 1, sourceIds: [], reasons: ["群組或專案綁定已停用"], groupUnavailable: true },
+    ]);
+    expect(primaryFix(parseFailure(failureNotice(f)))).toEqual({ kind: "page", page: "groups" });
+  });
 
   it("多行錯誤重點整段保留，建議不會被錯誤重點吞掉", () => {
     const f = classifyFailure(

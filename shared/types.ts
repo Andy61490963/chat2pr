@@ -189,6 +189,11 @@ export interface TaskEndSummary {
   station: "queue" | "work" | "verify" | "pr" | null;
 }
 
+/** 需求的圖片不能交給 AI 的原因；由目前資料即時算出，不另存狀態。 */
+export type ImageBlocker = { count: number; sourceIds: string[] } & (
+  | { kind: "unbound" | "limit" }
+  | { kind: "invalid"; reasons: string[]; groupUnavailable: boolean }
+);
 export interface Task {
   discord_thread_id?: string | null;
   /** 看板讀取任務時提供；進行中的任務為 null。 */

@@ -19,7 +19,7 @@ import {
   type ReviewItem,
   type ReviewSort,
 } from "../../shared/review-queue.js";
-import { inboxStatusLabels } from "../../shared/status-glossary.js";
+import { imageBlockedText, inboxStatusLabels } from "../../shared/status-glossary.js";
 import { PickListForm } from "./pick-list";
 import {
   matchesApproval, quickApproval, ReviewQueue, type QuickApproval, type SelectionMode,
@@ -310,6 +310,10 @@ export function ReviewWorkbench({
       if (!latest.current.admin || !sameActor || loadTaskDetail !== latest.current.loadTaskDetail) {
         setActorChanged(true);
         reviewInstead("登入身分已變更，尚未核准。請重新確認目前的身分與案件。", fresh);
+        return;
+      }
+      if (fresh.imageBlockers?.length) {
+        reviewInstead(`尚未核准。${imageBlockedText(fresh.imageBlockers)}`, fresh);
         return;
       }
       const snapshot = latest.current.state;

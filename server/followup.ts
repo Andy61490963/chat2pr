@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Database, DbClient } from "./db.js";
 import { AppError, classifyRisk, queryRisk, redact } from "./policy.js";
 import { approvalNotice, saveProjectConfirmation } from "./project-routing.js";
+import { queueIfImagesUsable } from "./image-context.js";
 import { assertContextText } from "./project-context.js";
 import type { Task } from "../shared/types.js";
 import { shortFollowupTitle } from "../shared/task-title.js";
@@ -367,6 +368,11 @@ export async function relinkTask(
   actor: string,
 ) {
   return db.transaction(async (c) => {
+    // 和收訊撤回一樣先鎖群組，再鎖任務與圖片來源。
+    await c.query(
+      "SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 FOR SHARE OF g",
+      [taskId],
+    );
     const t = (
       await c.query<Task>("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", [
         taskId,
@@ -409,7 +415,7 @@ export async function relinkTask(
       if (!usable || !parent.target_branch)
         throw new AppError(409, "那一題的專案已停用或不再綁定此群組");
     }
-    const auto =
+    const ready =
       !!parent &&
       t.mode === "query" &&
       !t.risk_reasons.length &&
@@ -438,12 +444,12 @@ export async function relinkTask(
           sourceIds: [],
         }
       : t.branch_selection;
-    const updated = (
+    const saved = (
       await c.query<Task>(
         `UPDATE tasks SET parent_id=$2,project_id=COALESCE($3,project_id),target_branch=COALESCE($4,target_branch),
            project_routing=$5,branch_selection=$6,version=version+1,
-           approved_version=CASE WHEN $7 THEN version+1 ELSE NULL END,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,
-           status=CASE WHEN $7 THEN 'queued' ELSE 'awaiting_approval' END,last_error=NULL,updated_at=now()
+           approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,
+           status='awaiting_approval',last_error=NULL,updated_at=now()
          WHERE id=$1 RETURNING *`,
         [
           t.id,
@@ -452,10 +458,13 @@ export async function relinkTask(
           parent?.target_branch ?? null,
           JSON.stringify(routing),
           JSON.stringify(selection),
-          auto,
         ],
       )
     ).rows[0];
+    // 改接結果先存成待確認；圖片可用才自動重新排程。
+    const queued = ready ? await queueIfImagesUsable(c, saved) : undefined;
+    const auto = !!queued;
+    const updated = queued ?? saved;
     await c.query(
       "INSERT INTO task_versions(task_id,version,summary,acceptance,approved_by) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
       [

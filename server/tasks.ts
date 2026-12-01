@@ -12,7 +12,7 @@ import {
   type ProjectRouting,
 } from "../shared/project-routing.js";
 import { referencedSources } from "./retrieval.js";
-import { taskImageEvidence } from "./image-context.js";
+import { requireUsableImages, taskImageReview } from "./image-context.js";
 import { readReportImages } from "./query-report.js";
 import { confirmedSourceHashes, sourceReviewHint, pendingSourceReview, readTaskContextEvidence } from "./task-context.js";
 import { memberNames } from "./line-members.js";
@@ -24,7 +24,7 @@ import {
 import { Database, type DbClient } from "./db.js";
 import { GitHub } from "./github.js";
 import { TargetBranch } from "./task-branch.js";
-import { AppError, assertTransition, containsCredential } from "./policy.js";
+import { AppError, assertTransition, canEndTask, containsCredential } from "./policy.js";
 import { assertContextText } from "./project-context.js";
 import { notifyGroup } from "./group-replies.js";
 import { taskQueue } from "./capacity.js";
@@ -339,6 +339,9 @@ export class Tasks {
         ).rowCount
       )
         throw new AppError(409, "先前執行尚未完成清理，請稍後再確認");
+      // 圖片不能用時，補缺漏或指定專案都無法解決；先說明圖片原因，避免白改一次。
+      if (["approve", "adopt", "retry"].includes(action))
+        await requireUsableImages(c, t);
       if (action === "approve") {
         if (!t.project_id)
           throw new AppError(409, "請先指定要修改的專案，再核准");
@@ -681,7 +684,7 @@ export class Tasks {
     );
     if (!row) throw new AppError(404, "找不到任務");
     const task = withTaskEnd(row);
-    const [rawSources, history, runs, fullTitle] = await Promise.all([
+    const [rawSources, history, runs, fullTitle, imageReview] = await Promise.all([
       this.db.query<
         SourceMessage & { user_id: string | null; quoted_id: string | null }
       >(
@@ -724,6 +727,7 @@ export class Tasks {
         [id, task.pr_url, task.version],
       ),
       this.fullTitle(task),
+      taskImageReview(this.db, id, task.version),
     ]);
     // 來源訊息顯示是誰說的；LINE 使用者 ID 只在伺服器端查名稱，不回傳給瀏覽器。
     const names = await memberNames(
@@ -747,7 +751,9 @@ export class Tasks {
       sources,
       history,
       runs,
-      images: await taskImageEvidence(this.db, id, task.version),
+      images: imageReview.images,
+      // 已結束的任務不會再交給 AI，不必提示圖片到期。
+      imageBlockers: canEndTask(task.status) ? imageReview.blockers : [],
       reportImages: await readReportImages(this.db, id),
       contextEvidence: await readTaskContextEvidence(this.db, id),
       references: await referencedSources(this.db, id, task.group_id),

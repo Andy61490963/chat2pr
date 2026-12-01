@@ -8,6 +8,7 @@ import {
 } from "./policy.js";
 import { notifyGroup, type QuickReply } from "./group-replies.js";
 import { approvalNotice, saveProjectConfirmation } from "./project-routing.js";
+import { queueIfImagesUsable } from "./image-context.js";
 import { withAssumptions } from "../shared/clarification.js";
 import type { Task } from "../shared/types.js";
 import { asksForSchedule, parseSchedule } from "../shared/checks.js";
@@ -170,20 +171,20 @@ export async function applyAnswer(
     task.mode === "query" && !task.check_draft && asksForSchedule(question.text)
       ? parseSchedule(text)
       : null;
-  const auto =
+  const ready =
     task.mode === "query" &&
     !missing.length &&
     !risks.length &&
     !!task.project_id &&
     !!task.target_branch &&
     (byMember || task.project_routing?.status === "clear");
-  const t = (
+  const saved = (
     await c.query<Task>(
       `UPDATE tasks SET summary=$3,missing=$4,risk_reasons=$5,question=NULL,suggestions='[]',version=version+1,
-         approved_version=CASE WHEN $6 THEN version+1 ELSE NULL END,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,
-         status=CASE WHEN $6 THEN 'queued' ELSE 'awaiting_approval' END,last_error=NULL,updated_at=now(),
-         source_ids=CASE WHEN $7::text IS NULL THEN source_ids ELSE array_append(source_ids,$7) END,
-         check_draft=COALESCE($8::jsonb,check_draft)
+         approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,
+         status='awaiting_approval',last_error=NULL,updated_at=now(),
+         source_ids=CASE WHEN $6::text IS NULL THEN source_ids ELSE array_append(source_ids,$6) END,
+         check_draft=COALESCE($7::jsonb,check_draft)
        WHERE id=$1 AND version=$2 AND status='awaiting_approval' RETURNING *`,
       [
         task.id,
@@ -191,13 +192,16 @@ export async function applyAnswer(
         summary,
         JSON.stringify(missing),
         JSON.stringify(risks),
-        auto,
         sourceId ?? null,
         schedule ? JSON.stringify(schedule) : null,
       ],
     )
   ).rows[0];
-  if (!t) throw new AppError(409, "需求已經更新，請重新整理後再回答");
+  if (!saved) throw new AppError(409, "需求已經更新，請重新整理後再回答");
+  // 回答先存成待確認；圖片可用才自動繼續。
+  const queued = ready ? await queueIfImagesUsable(c, saved) : undefined;
+  const auto = !!queued;
+  const t = queued ?? saved;
   await c.query(
     "INSERT INTO task_versions(task_id,version,summary,acceptance,approved_by) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
     [
@@ -234,6 +238,11 @@ export async function answerFromDashboard(
   actor: string,
 ) {
   return db.transaction(async (c) => {
+    // 和收訊撤回一樣先鎖群組，再鎖任務與圖片來源。
+    await c.query(
+      "SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 FOR SHARE OF g",
+      [taskId],
+    );
     const t = (
       await c.query<Task>("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", [
         taskId,

@@ -36,11 +36,14 @@ export function BudgetRetry({
   state,
   busy,
   act,
+  blockedBy,
 }: {
   task: Task;
   state: State;
   busy: boolean;
   act: Act;
+  /** 不能再試的原因所在元素。 */
+  blockedBy?: string;
 }) {
   if (t.status !== "budget_wait" || state.settings.ai_mode !== "api")
     return null;
@@ -49,7 +52,11 @@ export function BudgetRetry({
       variant="outline"
       size="sm"
       disabled={busy}
+      aria-disabled={!!blockedBy || undefined}
+      aria-describedby={blockedBy}
+      className="aria-disabled:opacity-50"
       onClick={() =>
+        !blockedBy &&
         void act(t, "retry", {}, "已重新排程；額度仍不足時會回到等待額度")
       }
     >
