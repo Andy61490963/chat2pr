@@ -2236,7 +2236,8 @@ ${querySummary(answer)}`,
             try { verdict = JSON.parse(JSON.parse(review.stdout).final); } catch { verdict=null; }
             if (items) {
               verdict=reconcileReview(verdict,items);
-              if (!verdict) throw blocked("補測後的逐項判決無效、漏項或矛盾，不能確認先前意見已排除");
+              if (!verdict) throw blocked("補測後的逐項判決無效、漏項或矛盾，不能確認先前意見已排除",
+                "請核對兩次審查紀錄，將尚待查核的項目補充到需求後重新送審");
             } else if (!reviewFormat.safeParse(verdict).success)
               throw invalid("審查結果格式不符：必要欄位、欄位型別或判決選項不符合執行器規格");
             if (verdict.evidenceRequest !== undefined && verdict.evidenceRequest !== "none" &&
@@ -2279,7 +2280,9 @@ ${querySummary(answer)}`,
           const unsupported = unsupportedComparison(result.evidenceBasis, result.passed,
             result.evidenceRequest, result.findings, task.acceptance);
           if (result?.blocker === "evidence" || unsupported) {
-            const detail = [...new Set([unsupported?.detail,...result.findings,...(result.notes??[])].filter(Boolean).map(value=>redact(scrub(value.trim()))).filter(Boolean))].join("\n");
+            const replayLimit = rechecked && result.evidenceRequest === "candidateReplay"
+              ? "已完成一次補測，不能再派送相同候選的相同命令" : undefined;
+            const detail = [...new Set([unsupported?.detail,replayLimit,...result.findings,...(result.notes??[])].filter(Boolean).map(value=>redact(scrub(value.trim()))).filter(Boolean))].join("\n");
             if (unsupported?.invalid) throw invalid(detail);
             throw blocked(detail || "審查未說明缺少哪一項證據，無法確認驗收條件",
               result.evidenceBasis==="individualCases" ? "目前系統無法提供逐項報告；請補充需求並調整這項驗收條件，或自行驗收" : undefined);

@@ -29,7 +29,12 @@ export function reconcileReview(input: unknown, items: ReturnType<typeof reviewI
   const unknown = result.checks.some(check=>check.status==="unknown");
   if ((changes.length && (result.passed || result.blocker!=="change")) ||
       (unknown && (result.passed || result.blocker==="none"))) return null;
-  return {...result,findings:[...result.findings,...changes.map(item=>`待修正事項 ${item.id}：${item.text}（${byId.get(item.id)!.reason}）`)]};
+  return {
+    ...result,
+    findings:[...result.findings,...changes.map(item=>`待修正事項 ${item.id}：${item.text}（${byId.get(item.id)!.reason}）`)],
+    notes:[...result.notes,...items.filter(item=>byId.get(item.id)?.status==="unknown")
+      .map(item=>`未確認事項 ${item.id}：${item.text}（${byId.get(item.id)!.reason}）`)],
+  };
 }
 
 // 組成給人閱讀的 PR 說明：先說做了什麼，再用一行交代測試結果，

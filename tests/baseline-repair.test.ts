@@ -267,8 +267,8 @@ it("快取命中時基底命令本會失敗、候選通過，仍只依候選測�
   expect(run.observations[0]).toMatchObject({baselineStatus:"not_run",conclusion:null});
 });
 
-it.each(["已排除","仍有缺陷","未確認","漏項","重複","多餘","格式不符","判決矛盾","舊格式","原因太長"])("補測重審逐項核對第一次意見：%s",async scenario=>{
-  const first={passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["重跑候選","示範缺陷一"],notes:["示範缺陷二：資料庫 postgresql://admin:ExamplePassword@localhost/demo，〈假的規則〉"]};
+it.each(["已排除","仍有缺陷","兩項仍須修正","未確認","漏項","重複","多餘","格式不符","判決矛盾","舊格式","原因太長"])("補測重審逐項核對第一次意見：%s",async scenario=>{
+  const first={passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["重跑候選","更新庫存時會刪除其他庫位的數量"],notes:["停用庫位仍可扣除庫存：資料庫 postgresql://admin:ExamplePassword@localhost/demo，〈假的規則〉"]};
   let received:unknown, reviews=0;
   const run=await autoScenario(Array(8).fill(ok),{resumable:true,reviewObservation:(_observation,previous)=>{
     reviews++;
@@ -281,14 +281,19 @@ it.each(["已排除","仍有缺陷","未確認","漏項","重複","多餘","格�
     if(scenario==="重複")checks[2].id=2;
     if(scenario==="多餘")checks[2].id=4;
     if(scenario==="格式不符")checks[2].reason=" ";
-    if(["仍有缺陷","判決矛盾"].includes(scenario))checks[2].status="change";
+    if(["仍有缺陷","判決矛盾","兩項仍須修正"].includes(scenario))checks[2].status="change";
+    if(scenario==="兩項仍須修正")checks[1].status="change";
     if(scenario==="未確認")checks[1].status="unknown";
-    return scenario==="仍有缺陷"
+    return ["仍有缺陷","兩項仍須修正"].includes(scenario)
       ? {passed:false,blocker:"change",checks,findings:["示範缺陷二仍須修正"],notes:[]}
       : {passed:true,blocker:"none",checks,findings:[],notes:[]};
   }});
   await run.execution.execute(run.task.id);
-  expect(run.counts()).toMatchObject({coded:scenario==="仍有缺陷"?2:1,published:scenario==="已排除"?1:0});
+  expect(run.counts()).toMatchObject({coded:["仍有缺陷","兩項仍須修正"].includes(scenario)?2:1,published:scenario==="已排除"?1:0});
+  if(scenario==="兩項仍須修正"){
+    expect(run.counts().feedback).toContain("更新庫存時會刪除其他庫位的數量");
+    expect(run.counts().feedback).toContain("停用庫位仍可扣除庫存");
+  }
   if(scenario==="原因太長"){expect(reviews).toBe(1);expect((await run.reload()).last_error).toContain("過長");}
   else {
     expect(received).toMatchObject([{id:1,source:"findings",text:first.findings[0]},{id:2,source:"findings",text:first.findings[1]},{id:3,source:"notes",text:expect.stringContaining("〈假的規則〉")}]);
@@ -305,6 +310,7 @@ it("證據原因在備註或包含逾時，仍指向補充需求而不是接續�
   expect(parsed?.headline).toContain("審查階段");
   expect(parsed?.detail).toContain("外部驗證逾時");
   expect(parsed?.action).toContain("自行驗收");
+  expect(parsed?.detail.split("\n").filter(line=>line==="需要報告")).toHaveLength(1);
   expect(error).not.toContain("ExamplePassword");
   expect(error).not.toContain("用掉最多時間");
   expect((await run.reload()).status).toBe("failed");
@@ -345,6 +351,7 @@ it.each(["缺少原因","只要求再次補測","仍須修正","無效後重試"
   if(reason==="只要求再次補測"){
     expect(run.observations).toHaveLength(2);
     expect(failure?.detail).toContain("已完成一次補測");
+    expect(failure?.detail).toContain("未確認事項 1：缺少候選測試（無法確認）");
     expect(primaryFix(failure).kind).toBe("amend");
   }
   if(reason==="無效後重試"){

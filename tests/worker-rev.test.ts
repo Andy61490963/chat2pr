@@ -73,6 +73,29 @@ it.each([true,false])("部署期間服務以工作程式回覆核對審查協定
   else{await expect(deployment).rejects.toThrow("審查協定版本不相容");expect(record).not.toHaveBeenCalled();}
 });
 
+it.each([false,true])("工作入口由系統寫入協定回執並依是否補測選擇格式：%s",replayed=>{
+  const bootstrap = `
+    import {registerHooks,syncBuiltinESMExports} from "node:module";
+    import fs from "node:fs/promises";
+    fs.mkdir=async()=>{};syncBuiltinESMExports();
+    const modules={
+      "@openai/codex-sdk":"export class Codex {startThread(){return {}}}",
+      "./trusted-changes.mjs":"export async function prepareReviewEvidence(){return {complete:true,manifestPath:'/tmp/manifest'}}",
+      "./observe.mjs":"export const observeTriageTurn=null; export async function observeTurn(_,prompt,opts){return {final:JSON.stringify(opts.outputSchema.required)}}",
+    };
+    registerHooks({resolve(name,context,next){return Object.hasOwn(modules,name)
+      ? {url:"data:text/javascript,"+encodeURIComponent(modules[name]),shortCircuit:true}:next(name,context)}});
+    await import("./worker/run.mjs");
+  `;
+  const job={review:true,reviewProtocol:"review-checks-v1",token:"ExampleRunner",proxyUrl:"http://example.invalid",
+    timeoutMs:2000,prompt:"確認示範庫位",...(replayed?{priorReview:[]}:{} )};
+  const result=spawnSync(process.execPath,["--input-type=module","-e",bootstrap],{input:JSON.stringify(job)+"\n",encoding:"utf8",timeout:5000});
+  expect(result.status,result.stderr).toBe(0);
+  const envelope=JSON.parse(result.stdout);
+  expect(envelope.reviewProtocol).toBe(job.reviewProtocol);
+  expect(JSON.parse(envelope.final).includes("checks")).toBe(replayed);
+});
+
 it("第一次與補測後審查依不同格式回覆，所有規則都在專案內容之前",async()=>{
   const path="../worker/review-prompt.mjs";
   const {reviewPrompt,reviewSchema,replaySchema}=await import(path);
