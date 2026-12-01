@@ -39,7 +39,7 @@ async function autoScenario(
   tests: PhaseResult[],
   opts: {
     path?: string;
-    review?: { passed: boolean; findings: string[]; reason?: string };
+    review?: { passed: boolean; findings: string[]; notes?: string[] };
   } = {},
 ) {
   const projectId = await fixture();
@@ -178,7 +178,7 @@ async function autoScenario(
 it("審查指出缺少可信基底證據時，不發布也不花掉程式修復次數", async () => {
   const result = { exitCode: 0, stdout: "Passed!  - Failed: 0, Passed: 3, Skipped: 0, Total: 3", stderr: "" };
   const run = await autoScenario([result, result, result, result], {
-    review: { passed: false, reason: "insufficient_evidence", findings: ["缺少可信基底結果，不需修改專案檔案"] },
+    review: { passed: false, findings: ["缺少可信基底結果，不需修改專案檔案"], notes: [] },
   });
   await run.execution.execute(run.task.id);
   expect(run.counts().testCalls).toBeGreaterThanOrEqual(3);
