@@ -52,7 +52,7 @@ async function autoScenario(
     resumable?: boolean;
     phaseStarted?: (phase: string, timeoutMs: number) => void;
     reviewObservation?: (observation: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string; evidenceRequest?: string };
-    review?: { passed?: boolean; findings: string[]; notes?: string[]; blocker?: string; evidenceBasis?: string };
+    review?: { passed?: boolean; findings: string[]; notes?: string[]; blocker?: string; evidenceBasis?: string; evidenceRequest?: string };
   } = {},
 ) {
   const projectId = await fixture();
@@ -412,6 +412,26 @@ it.each([false, true])("固定時鐘記錄安裝、基底、修改、測試及�
   } finally { clock.mockRestore(); }
 });
 
+it("原候選已超時才由新執行器接續，不重設補證期限或再修改程式", async () => {
+  let restarted = false;
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => start + (restarted ? 31 * 60000 : 0));
+  try {
+    const run = await autoScenario(Array(8).fill(ok), {resumable:true, additions:["docs/example.md"],
+      reviewObservation: () => ({passed:false,blocker:"evidence",evidenceRequest:restarted ? "candidateReplay" : "unavailable",findings:["缺少同一候選的複驗"],notes:[]}),
+    });
+    await db.query("UPDATE settings SET value=jsonb_set(value,'{task_minutes}','30')");
+    await run.execution.execute(run.task.id);
+    expect(run.counts()).toMatchObject({coded:1, testCalls:3, published:0});
+    restarted = true;
+    await db.query("UPDATE tasks SET status='queued' WHERE id=$1 AND status='failed'", [run.task.id]);
+    await run.restart().execute(run.task.id);
+    expect(run.counts()).toMatchObject({coded:1, testCalls:5, published:0});
+    expect(run.observations).toHaveLength(2);
+    expect((await run.reload()).last_error).toContain("原候選的補證時間已用完");
+  } finally { clock.mockRestore(); }
+});
+
 it("隔離環境的審查可要求可信複驗，不把必須人工驗證的條件列為阻擋類型", async () => {
   const modulePath = "../worker/review-prompt.mjs";
   const { reviewSchema, reviewPrompt } = await import(modulePath);
@@ -439,6 +459,13 @@ it.each([
   await run.execution.execute(run.task.id);
   expect(run.counts()).toMatchObject({ published: 0, coded: 1 });
   expect((await run.reload()).last_error).toContain(reason);
+});
+
+it.each(["candidateReplay", "unavailable", "未定義的請求"])("審查同時說通過又要求 %s，不發布也不修改候選", async request => {
+  const run = await autoScenario([ok, ok, ok], {review:{passed:true,blocker:"none",findings:[],evidenceBasis:"none",evidenceRequest:request}});
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({coded:1,published:0,testCalls:3});
+  expect((await run.reload()).last_error).toContain("補證要求與審查判決不一致");
 });
 
 it("審查未提供通過或退回判決時，即使問題清單空白仍保留候選且不發布", async () => {
