@@ -1088,6 +1088,19 @@ it.each([false, true])("敏感候選升版後，鈴鐺與私訊保留待核准�
   expect((await prepareDigest(db, "action"))?.itemIds ?? []).not.toContain(notice.id);
 });
 
+it("升級前已留在看板的舊鍵仍有待核准鈴鐺，不竄改投遞歷史", async () => {
+  const run = await scenario();
+  run.change({sensitive:true});
+  await run.execution.execute(run.task.id);
+  const task = await db.one<Task>("SELECT * FROM tasks WHERE id=$1",[run.task.id]);
+  const stored = await db.one<{id:string;sent_at:Date}>("UPDATE notifications SET dedupe_key=$2,sent_at=now(),last_error='已留在看板鈴鐺' WHERE task_id=$1 AND kind='risk' RETURNING id,sent_at",[task.id,`risk:${task.id}:${run.task.version}`]);
+  expect(await dashboardAlerts(db,true)).toContainEqual(expect.objectContaining({id:stored.id,disposition:"inbox"}));
+  expect((await prepareDigest(db,"action"))?.itemIds ?? []).not.toContain(stored.id);
+  expect(await db.one("SELECT sent_at,last_error FROM notifications WHERE id=$1",[stored.id])).toEqual({sent_at:stored.sent_at,last_error:"已留在看板鈴鐺"});
+  await dashboardAction(task.id,"reject",task.version);
+  expect(await dashboardAlerts(db,true)).toContainEqual(expect.objectContaining({id:stored.id,disposition:"resolved"}));
+});
+
 it.each(["LINE", "Discord"])("%s 送敏感候選提醒失敗，管理者拒絕後不再補送", async platform => {
   const run = await scenario();
   run.change({ sensitive: true });
