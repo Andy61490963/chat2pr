@@ -1,0 +1,75 @@
+
+describe("RV5", () => {
+  type P = Task & { auto_continue_version: number | null };
+  const T = async (id: string) => (await db.query<P>("SELECT * FROM tasks WHERE id=$1", [id]))[0];
+  const cases: Record<string, { tags: string[]; status?: string }> = {};
+  const add = (name: string, tags: string[], status?: string) => { cases[name] = { tags, status }; };
+  for (const t of ["ok", "change", "newTopic", "noProject", "question", "missing", "risk", "noSources", "expired", "revoked", "absent", "imageExpired", "docPending", "needsReview", "hashChanged", "parentUnconfirmed", "noPermit"]) add(t, [t]);
+  for (const s of ["queued", "failed", "budget_wait", "answered"]) for (const t of ["ok", "change", "expired", "imageExpired", "newTopic"]) add(`${s}:${t}`, [t], s);
+  for (const t of [["parentUnconfirmed", "question"], ["parentUnconfirmed", "missing"], ["change", "question"], ["change", "missing"], ["newTopic", "question"], ["otherBranch", "question"],
+    ["hashChanged", "question"], ["needsReview", "question"], ["needsReview", "parentUnconfirmed"], ["docPending", "question"], ["otherBranch", "imageExpired"], ["otherBranch", "expired"], ["newTopic", "expired"], ["newTopic", "imageExpired"], ["risk", "question"], ["noProject", "question"]]) add(t.join("+"), t);
+  it.each(Object.keys(cases))("M %s", async (name) => {
+    const { tags, status } = cases[name]; const has = (x: string) => tags.includes(x);
+    const parent = await answeredParent();
+    if (has("otherBranch")) {
+      await db.query("UPDATE tasks SET target_branch='develop' WHERE id=$1", [parent.id]);
+      await db.query("UPDATE task_project_confirmations SET target_branch='develop' WHERE task_id=$1", [parent.id]);
+    }
+    let t = await ready(has("change") ? "change" : "query", has("imageExpired") ? 1 : 0);
+    if (has("otherBranch")) {
+      const [o] = await db.query<{ id: string }>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('示範專案','sample/example',true,now()) RETURNING id");
+      await db.query("ALTER TABLE group_projects DISABLE TRIGGER project_confirmation_binding");
+      try { await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)", [group, o.id]); } finally { await db.query("ALTER TABLE group_projects ENABLE TRIGGER project_confirmation_binding"); }
+      await must(t.id, "assign", { project_id: o.id });
+    }
+    await db.query("UPDATE tasks SET auto_continue_version=CASE WHEN $2 THEN NULL ELSE version END WHERE id=$1", [t.id, has("noPermit")]);
+    if (has("newTopic")) await db.query("UPDATE tasks SET parent_id=$2 WHERE id=$1", [t.id, parent.id]);
+    if (has("noProject")) await db.query("UPDATE tasks SET project_id=NULL WHERE id=$1", [t.id]);
+    if (has("question")) await db.query(`UPDATE tasks SET question='{"text":"哪一月？","choices":[]}',missing='["哪一月？"]' WHERE id=$1`, [t.id]);
+    if (has("missing")) await db.query(`UPDATE tasks SET missing='["缺少部門"]' WHERE id=$1`, [t.id]);
+    if (has("risk")) await db.query(`UPDATE tasks SET risk_reasons='["範例風險"]' WHERE id=$1`, [t.id]);
+    if (has("parentUnconfirmed")) await db.query("DELETE FROM task_project_confirmations WHERE task_id=$1", [parent.id]);
+    if (has("noSources")) await db.query("UPDATE tasks SET source_ids='{}' WHERE id=$1", [t.id]);
+    if (has("expired")) await db.query("UPDATE messages SET received_at=now()-interval '60 days' WHERE id=ANY($1)", [(await T(t.id)).source_ids]);
+    if (has("revoked")) await db.query("UPDATE messages SET revoked=true,text=NULL WHERE id=ANY($1)", [(await T(t.id)).source_ids]);
+    if (has("absent")) await db.query("UPDATE tasks SET source_ids=source_ids||'sample-missing'::text WHERE id=$1", [t.id]);
+    if (has("imageExpired")) await expire();
+    if (has("needsReview")) await db.query("UPDATE messages SET needs_source_review=true WHERE id=ANY($1)", [(await T(t.id)).source_ids]);
+    if (has("docPending")) {
+      await db.query("INSERT INTO messages(id,group_id,type,document_name,processed) VALUES('sample-doc',$1,'document','範例.txt',true)", [group]);
+      await db.query("UPDATE tasks SET source_ids=source_ids||'sample-doc'::text WHERE id=$1", [t.id]);
+    }
+    if (has("hashChanged")) await db.query(`INSERT INTO task_context_evidence(task_id,version,phase,mechanism,source_kind,source_id,source_hash)
+      SELECT id,version,'triage-selected','rag','message',source_ids[1],repeat('a',64) FROM tasks WHERE id=$1`, [t.id]);
+    if (status) await db.query("UPDATE tasks SET status=$2,approved_version=CASE WHEN $2='awaiting_approval' THEN NULL ELSE version END WHERE id=$1", [t.id, status]);
+    t = await T(t.id);
+    const sql: string[] = []; const orig = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation(((fn: any) => orig((c: any) => fn(new Proxy(c, { get(target, key) {
+      if (key !== "query") { const v = Reflect.get(target, key); return typeof v === "function" ? v.bind(target) : v; }
+      return (s: any, p?: any) => { if (typeof s === "string") sql.push(s); return target.query(s, p); };
+    } })))) as never);
+    const res = await post(t, "relink", { parent_id: has("newTopic") ? null : parent.id });
+    vi.restoreAllMocks();
+    const a = await T(t.id);
+    const n = (await db.query<{ text: string }>("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${t.id}:${a.version}`]))[0]?.text.split("\n") ?? [];
+    let follow: unknown = null;
+    if (a.status === "awaiting_approval") {
+      const ap = await act(t.id, "approve"); follow = [ap.statusCode, ap.statusCode === 200 ? null : ap.json().error?.slice(0, 60)];
+      if (ap.statusCode === 200) { const r = await run(t.id); follow = [200, r.status, r.code, r.error?.match(/錯誤重點：(.*)/)?.[1]?.slice(0, 60) ?? null]; }
+    }
+    console.log("@@M " + JSON.stringify({ name, code: res.statusCode, err: res.statusCode === 200 ? undefined : res.body.slice(0, 90), status: a.status, dv: a.version - t.version, approved: a.approved_version, permit: a.auto_continue_version,
+      taskUpdates: sql.filter((s) => /UPDATE tasks SET/.test(s)).length, locks: sql.filter((s) => /FOR (NO KEY )?(UPDATE|SHARE|KEY SHARE)|LOCK TABLE/.test(s)).length, reason: a.project_routing?.reason, tail: n.slice(4), follow }));
+  });
+  it("H hashChanged via amend with review then approve", async () => {
+    const parent = await answeredParent();
+    const t = await ready("query", 0);
+    await db.query("UPDATE tasks SET auto_continue_version=version WHERE id=$1", [t.id]);
+    await db.query(`INSERT INTO task_context_evidence(task_id,version,phase,mechanism,source_kind,source_id,source_hash)
+      SELECT id,version,'triage-selected','rag','message',source_ids[1],repeat('a',64) FROM tasks WHERE id=$1`, [t.id]);
+    const res = await post(await T(t.id), "relink", { parent_id: parent.id });
+    const d = await detail(t.id); const src = (d.sources as any[]).filter((s) => s.reviewToken).map((s) => ({ id: s.id, token: s.reviewToken }));
+    const am = await act(t.id, "amend", { ...amendment, sourceReview: src });
+    const ap = await act(t.id, "approve"); const r = ap.statusCode === 200 ? await run(t.id) : null;
+    console.log("@@H " + JSON.stringify({ relink: res.json().status, reviewable: src.length, amend: am.statusCode, approve: ap.statusCode, run: r && [r.status, r.code] }));
+  });
+});
