@@ -28,7 +28,7 @@ async function reply(page: Page, task: Detail["task"], change: Partial<Detail>) 
 
 /** 畫面上只有「結束任務」是實心主按鈕。 */
 async function expectEndIsOnlyPrimary(scope: Locator) {
-  const primary = scope.locator("[data-slot=button][data-variant=default]");
+  const primary = scope.locator("button[data-variant=default]");
   await expect(primary).toHaveText(["結束任務"]);
 }
 
