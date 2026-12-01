@@ -919,6 +919,10 @@ export class Execution {
       await recordBaselinePass(this.db, project.id, project.base_branch, sha);
     } catch (e) {
       // 遺失後又接回時，遺失時間會恢復為空。舊驗證的錯誤或補問不可覆寫新設定。
+      const saveFailure = async (sql: string, params: unknown[]) => {
+        const saved = await this.db.one(sql + " RETURNING id", params);
+        if (!saved) throw new AppError(409, "環境設定已變更，請重新驗證");
+      };
       if (
         e instanceof SubscriptionBlocked &&
         (waitForQuota || e.message.startsWith(reservedQuotaHold))
@@ -926,7 +930,7 @@ export class Execution {
         const quotaWait = e.message.startsWith(reservedQuotaHold)
           ? e.message
           : `${e.message}，確認你有可用額度後會自動繼續驗證。`;
-        await this.db.query(
+        await saveFailure(
           "UPDATE projects SET setup_status=$2,validation_error=NULL WHERE id=$1 AND config_version=$3 AND repo=$4 AND xmin::text=$5",
           [project.id, `${projectQuotaWaitPrefix}${quotaWait}`, project.config_version, project.repo, projectRevision],
         );
@@ -949,7 +953,7 @@ export class Execution {
         project.validated_at &&
         (isTransientValidationFailure(e) || subscriptionLimited(message))
       ) {
-        await this.db.query(
+        await saveFailure(
           "UPDATE projects SET setup_status=$2,validation_error=$3 WHERE id=$1 AND config_version=$4 AND validated_at IS NOT NULL AND repo=$5 AND xmin::text=$6",
           [
             project.id,
@@ -961,7 +965,7 @@ export class Execution {
         );
         throw e;
       }
-      await this.db.query(
+      await saveFailure(
         "UPDATE projects SET validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='驗證未完成',validation_error=$2 WHERE id=$1 AND config_version=$3 AND repo=$4 AND xmin::text=$5",
         [project.id, shown, project.config_version, project.repo, projectRevision],
       );

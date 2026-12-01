@@ -105,7 +105,7 @@ export async function requestProjectInput(
       "UPDATE projects SET setup_input=$3,validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='等待你補充資訊',validation_error=NULL WHERE id=$1 AND config_version=$2 AND setup_input IS NULL AND repo=$4 AND xmin::text=$5 RETURNING id",
       [project.id, project.config_version, JSON.stringify(request), project.repo, projectRevision],
     );
-    if (!changed.rowCount) return;
+    if (!changed.rowCount) throw new AppError(409, "環境設定已變更，請重新驗證");
     await c.query(
       "INSERT INTO notifications(kind,dedupe_key,text) VALUES('project_input',$1,$2) ON CONFLICT DO NOTHING",
       [
