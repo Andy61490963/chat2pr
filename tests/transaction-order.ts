@@ -42,6 +42,16 @@ export async function expectNoWriteTransaction() {
   expect(held).toEqual([]);
 }
 
+/** 確認測試的單一停點已有等待者，只讀取測試資料庫的鎖與語句。 */
+export async function waitForBlockedStatement(owner: number, expected: RegExp) {
+  return vi.waitFor(async () => {
+    const waiting = await db.query<{ query: string }>(`SELECT a.query FROM pg_stat_activity a
+      JOIN pg_locks l ON l.pid=a.pid AND NOT l.granted
+      WHERE a.datname=current_database() AND $1=ANY(pg_blocking_pids(a.pid))`, [owner]);
+    expect(waiting.some(row => expected.test(row.query))).toBe(true);
+  }, { timeout: 5000 });
+}
+
 export const groupsBeforeProject = [
   /FROM groups g .*ORDER BY g.id FOR NO KEY UPDATE OF g/i,
   /FROM projects WHERE id=\$1 FOR UPDATE/i,

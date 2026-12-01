@@ -1,4 +1,4 @@
-import { withTransactionOrder, expectNoWriteTransaction } from "./transaction-order.js";
+import { withTransactionOrder, expectNoWriteTransaction, waitForBlockedStatement } from "./transaction-order.js";
 import {
   afterAll,
   afterEach,
@@ -232,6 +232,15 @@ describe("儲存庫找不到時先停用並記下原狀", () => {
     expect((await notices())[0].text).toContain("2 個待處理或執行中的任務");
   });
 
+  it("盤點未改變的儲存庫時不占用綁定表或群組列", async () => {
+    const id=await fixture();
+    await syncProjectRepos(db,here);
+    const tx=vi.spyOn(db,"transaction");
+    await syncProjectRepos(db,here);
+    expect(tx).not.toHaveBeenCalled();
+    expect(await project(id)).toMatchObject({enabled:true,repo_missing_at:null});
+  });
+
   it("GitHub 暫時查不到不算找不到", async () => {
     const id = await fixture();
     await syncProjectRepos(db, {
@@ -445,6 +454,46 @@ describe("GitHub Webhook", () => {
     } finally { await app.close(); }
   });
 
+  it.each(["刪除","移除存取權"])("收到另一個已知儲存庫的舊%s事件，保留現在使用同名路徑的專案", async event => {
+    const id=await fixture();
+    await syncProjectRepos(db,at("test/repo",21));
+    const app=await buildApp(db);
+    const lookup=locate(null);
+    try {
+      const repo={id:17,full_name:"test/repo"};
+      const response=event==="刪除"
+        ? await webhook(app)("repository",{action:"deleted",repository:repo})
+        : await webhook(app)("installation_repositories",{action:"removed",repositories_removed:[repo]});
+      expect(response.statusCode).toBe(200);
+      expect(await project(id)).toMatchObject({enabled:true,repo_missing_at:null});
+      expect(await bindings()).toHaveLength(1);
+      expect(await notices()).toHaveLength(0);
+      expect(lookup).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it("整批查詢後舊名稱由另一個專案使用，只處理當初查到的專案", async () => {
+    const first=await fixture();
+    const second=await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id");
+    let replacement:string|undefined;
+    locate(null).mockImplementation(async repo=>{
+      if(repo==="test/repo") {
+        await db.query("UPDATE projects SET repo='example/moved' WHERE id=$1",[first]);
+        replacement=(await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例丙','test/repo',true,now()) RETURNING id")).id;
+      }
+      return null;
+    });
+    const app=await buildApp(db);
+    try {
+      const res=await webhook(app)("installation_repositories",{action:"removed",repositories_removed:[{full_name:"test/repo"},{full_name:"example/second"}]});
+      expect(res.statusCode).toBe(200);
+      expect(await project(first)).toMatchObject({enabled:true,repo:"example/moved"});
+      expect(await project(replacement!)).toMatchObject({enabled:true,repo:"test/repo",repo_missing_at:null});
+      expect(await project(second.id)).toMatchObject({enabled:false,repo_missing_at:expect.anything()});
+      expect(await notices()).toHaveLength(1);
+    } finally { await app.close(); }
+  });
+
   it("儲存庫刪除或 App 被移出時立即處理，其他 deleted 事件不受影響", async () => {
     const id = await fixture(),
       app = await buildApp(db),
@@ -598,6 +647,31 @@ describe("管理 API", () => {
     expect(kept.project_id).toBeNull();
     expect((await statusOf(ready.id)).status).toBe("closed");
     await app.close();
+  });
+
+  it("清除舊專案時會等候沒有綁定但仍有歷史任務的群組", async () => {
+    const id = await fixture();
+    await db.query("DELETE FROM group_projects WHERE project_id=$1",[id]);
+    const history=await task(id,"merged","history",5);
+    const app=await buildApp(db);
+    const headers=await session();
+    const gate=await db.pool.connect();
+    let removal: Promise<number> | undefined;
+    try {
+      await gate.query("BEGIN");
+      const {rows:[owner]}=await gate.query("SELECT pg_backend_pid() pid FROM groups WHERE id='group-a' FOR SHARE");
+      removal=app.inject({method:"DELETE",url:`/api/projects/${id}`,headers}).then(r=>r.statusCode);
+      await waitForBlockedStatement(owner.pid,/FROM groups g/);
+      expect(await db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT",[id])).toEqual([{id}]);
+      await gate.query("COMMIT");
+      expect(await removal).toBe(200);
+      expect(await statusOf(history.id)).toMatchObject({status:"merged",project_id:null});
+    } finally {
+      await gate.query("ROLLBACK");
+      gate.release();
+      await removal;
+      await app.close();
+    }
   });
 
   it("沒有群組使用的專案可以刪除；還有群組在用時要先解除綁定", async () => {

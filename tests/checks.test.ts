@@ -304,7 +304,7 @@ describe("排程與通知", () => {
     await runDueChecks(db, r.call);
     expect(r.calls).toHaveLength(0);
     await approveCheck(db, created.id, created.version, "管理者");
-    await withTransactionOrder(() => runDueChecks(db, async <T>(path: string, body: unknown, timeout?: number) => {
+    await withTransactionOrder(() => runDueChecks(db, async <T>(path: string, body: unknown) => {
       await expectNoWriteTransaction();
       return r.call<T>(path, body);
     }), /FROM groups .*FOR SHARE/i, /FROM scheduled_checks .*FOR UPDATE/i, /INSERT INTO tasks/i);

@@ -182,6 +182,30 @@ it("推論期間訊息換群組，即使票號相同也須重讀來源才建立�
   expect(await new Retrieval(db, model()).indexBatch()).toBe(1);
   expect(await db.query("SELECT group_id FROM embeddings")).toEqual([{ group_id: "sample-b" }]);
 });
+it.each(["票號","內容","專案"])("推論後%s已變更，保留新工作並在下次只存最新向量", async change => {
+  const p=await fixture();
+  const q=await db.one<{id:string}>("INSERT INTO projects(name,repo) VALUES('範例乙','example/second') RETURNING id");
+  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-a',$1)",[q.id]);
+  await turnOn();
+  const id=await task(p);
+  await db.query("DELETE FROM rag_pending WHERE kind<>'task'");
+  const original=await db.one<{ticket:string}>("SELECT ticket FROM rag_pending WHERE kind='task' AND ref_id=$1",[id]);
+  const fake=model();
+  const embed=fake.embed.getMockImplementation()!;
+  fake.embed.mockImplementationOnce(async texts=>{
+    await db.query("UPDATE tasks SET title=$2,project_id=$3 WHERE id=$1",[id,change==="內容"?"新版範例":"營收報表",change==="專案"?q.id:p]);
+    if(change!=="票號") await db.query("UPDATE rag_pending SET ticket=$2 WHERE kind='task' AND ref_id=$1",[id,original.ticket]);
+    return embed(texts);
+  });
+  const index=new Retrieval(db,fake);
+  await index.indexBatch();
+  expect(await db.query("SELECT id FROM embeddings WHERE kind='task' AND ref_id=$1",[id])).toHaveLength(0);
+  expect(await db.query("SELECT ticket FROM rag_pending WHERE kind='task' AND ref_id=$1",[id])).toHaveLength(1);
+  await index.indexBatch();
+  expect(await db.query("SELECT project_id FROM embeddings WHERE kind='task' AND ref_id=$1",[id])).toEqual([{project_id:change==="專案"?q.id:p}]);
+  expect(fake.embed.mock.calls.at(-1)?.[0].join(" ")).toContain(change==="內容"?"新版範例":"營收報表");
+});
+
 it("撤回不會讓推論中的舊版本復活；保存期縮短時立即停止讀取，清理後刪除向量", async () => {
   const p = await fixture();
   await turnOn();

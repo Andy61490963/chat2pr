@@ -1282,6 +1282,20 @@ async function queuedAt(
 
 const groupGate = "SELECT pg_backend_pid() AS pid FROM groups WHERE id=$1 FOR UPDATE";
 
+async function deletedRepoEvent() {
+  const payload = JSON.stringify({ action: "deleted", repository: { full_name: "test/repo" } });
+  const response = await app.inject({
+    method: "POST", url: "/webhooks/github", payload,
+    headers: {
+      "content-type": "application/json", "x-github-event": "repository",
+      "x-github-delivery": "Deleted" + nextId(),
+      "x-hub-signature-256": "sha256=" + createHmac("sha256", "Example321").update(payload).digest("hex"),
+    },
+  });
+  expect(response.statusCode).toBe(200);
+  return response.statusCode;
+}
+
 it("LINE 引用回答在提交前失敗，重送相同事件只記錄一次回答", async () => {
   const task = await waitingQuery("可用", 0);
   const answer = answering(task)["LINE 引用回答"];
@@ -1362,7 +1376,7 @@ it("兩個成員同時核准同一版本，只有一筆核准與稽核", async (
   expect(await approvals(task.id)).toMatchObject([{ status: "queued", approved_version: task.version, confirmed: 1 }]);
 });
 
-describe("儲存庫遺失與成員操作的先後順序", () => {
+describe.each(["鎖順序", "操作結果"])("%s：儲存庫遺失與成員操作的先後順序", kind => {
   const ways = ["核准", "採用", "重試", "LINE 引用回答", "LINE 按鈕", "Discord 引用回答", "Discord 按鈕", "判讀建立", "判讀併入"] as const;
   it.each(ways.flatMap(way => [true, false].map(missingFirst => ({ way, missingFirst }))))(
     "$way，儲存庫遺失先開始 $missingFirst", async ({ way, missingFirst }) => {
@@ -1391,10 +1405,10 @@ describe("儲存庫遺失與成員操作的先後順序", () => {
         "採用": () => post(task, "actions", { ...body, action: "adopt", index: 0 }).then(r => r.statusCode),
         "重試": () => post(task, "actions", { ...body, action: "retry" }).then(r => r.statusCode),
       }[way];
-      const missing = () => db.transaction(c => markRepoMissing(c, "test/repo", "deleted"));
-      const pair = missingFirst ? [missing, operate] as const : [operate, missing] as const;
-      const results = await queuedAt(groupGate, group, pair[0], pair[1],
-        () => db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT", [projectId]));
+      const pair = missingFirst ? [deletedRepoEvent, operate] as const : [operate, deletedRepoEvent] as const;
+      const results = await queuedAt(groupGate, group, pair[0], pair[1], kind === "鎖順序"
+        ? () => db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT", [projectId]) : undefined);
+      if (kind === "鎖順序") return;
       if (!isAnswer) expect(results[missingFirst ? 1 : 0]).toBe(missingFirst ? 409 : 200);
       const saved = (await detail(task.id)).task;
       expect(saved).toMatchObject({ project_id: null, status: "awaiting_approval", approved_version: null });
@@ -1424,7 +1438,7 @@ describe("儲存庫遺失與成員操作的先後順序", () => {
     });
 });
 
-describe("追問與追加修改遇到來源撤回或編輯", () => {
+describe.each(["鎖順序", "操作結果"])("%s：追問與追加修改遇到來源撤回或編輯", suite => {
   const changes = ["LINE 撤回", "Discord 刪除", "Discord 編輯"] as const;
   it.each(changes.flatMap(change => ["追問", "追加修改"].flatMap(way =>
     [true, false].map(followFirst => ({ change, way, followFirst })))))(
@@ -1441,8 +1455,9 @@ describe("追問與追加修改遇到來源撤回或編輯", () => {
       }[change];
       const follow = () => post(parent, "followup", { text: "補充範例內容" }).then(r => r.statusCode);
       const pair = followFirst ? [follow, revoke] as const : [revoke, follow] as const;
-      const results = await queuedAt(groupGate, group, pair[0], pair[1],
-        () => db.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE NOWAIT", [parent.id]));
+      const results = await queuedAt(groupGate, group, pair[0], pair[1], suite === "鎖順序"
+        ? () => db.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE NOWAIT", [parent.id]) : undefined);
+      if (suite === "鎖順序") return;
       expect(results[followFirst ? 0 : 1]).toBe(200);
       await revoke();
       const edited = change === "Discord 編輯";
