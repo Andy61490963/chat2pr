@@ -671,26 +671,23 @@ it("固定種子替換全部識別碼並打亂來源、清單與任務順序，�
   };
   const seenIds = new Set<string>();
   let baseline: unknown;
+  const counts={large:0,images:0,documents:0,quoted:0,attachments:0,threads:0,retried:0,revoked:0};
+  const indexes=Array.from({length:21},(_,i)=>i);
+  const picture=await sharp({create:{width:1,height:1,channels:3,background:"white"}}).png().toBuffer();
+  const pictureHash=createHash("sha256").update(picture).digest("hex");
   for (let round = 0; round < 6; round++) {
-    const itemIds = [uuid(), uuid(), uuid()],
-      taskIds = [uuid(), uuid(), uuid()],
-      msgIds = [uuid(), uuid(), uuid()];
+    const itemIds=indexes.map(uuid), taskIds=indexes.map(uuid), msgIds=Array.from({length:7},uuid);
+    const thread=uuid(), attachment=uuid();
     for (const id of [...itemIds, ...taskIds, ...msgIds]) {
       expect(seenIds.has(id)).toBe(false);
       seenIds.add(id);
     }
-    const docs = ["藍色規格唯一正文", "橙色附錄資料遷移", "補充西元日期"];
-    for (const n of shuffle([0, 1, 2]))
-      await db.query(
-        "INSERT INTO messages(id,group_id,type,text,document_name) VALUES($1,'group-a',$2,$3,$4)",
-        [
-          msgIds[n],
-          n === 2 ? "text" : "document",
-          docs[n],
-          n === 2 ? null : docs[n] + ".txt",
-        ],
-      );
-    const origins = [[0], [0, 1, 2], [1]].map((ids, n) => {
+    const docs = ["藍色規格唯一正文", "橙色附錄資料遷移", "補充西元日期", "黃頁附件", "紅頁附件", "綠頁附件", "圖片"];
+    for(const n of shuffle(docs.map((_,i)=>i))) await db.query(
+      "INSERT INTO messages(id,group_id,type,text,document_name,discord_thread_id,discord_message_id,quoted_id,image,image_mime) VALUES($1,'group-a',$2,$3,$4,$5,$6,$7,$8,$9)",
+      [msgIds[n],n===6?"image":n===2?"text":"document",n===6?null:docs[n],n===2||n===6?null:docs[n]+".txt",thread,n===3||n===4?attachment:null,n===5?msgIds[0]:null,n===6?picture:null,n===6?"image/png":null]);
+    const origins = indexes.map(n => {
+      const ids=n===0?[0]:n===1?[0,1,2]:n===2?[1]:[0,3+(n%4)];
       const shuffled = shuffle(ids);
       if (n === 1) orders.sources.add(shuffled.join());
       return {
@@ -701,10 +698,10 @@ it("固定種子替換全部識別碼並打亂來源、清單與任務順序，�
         missing: n === 2 ? ["缺少時程"] : [],
         risk_reasons: n === 1 ? ["歷史風險"] : [],
         source_ids: shuffled.map((i) => msgIds[i]),
-        discord_thread_id: null,
-        images: [],
+        discord_thread_id: thread,
+        images: ids.includes(6)?[{id:msgIds[6],hash:pictureHash,origin:"direct"}]:[],
         evidence: shuffled
-          .filter((i) => i !== 2)
+          .filter((i) => i !== 2 && i !== 6)
           .map((i) => ({
             mechanism: "direct",
             source_kind: "message",
@@ -713,8 +710,8 @@ it("固定種子替換全部識別碼並打亂來源、清單與任務順序，�
           })),
       };
     });
-    const listOrder = shuffle([0, 1, 2]),
-      taskOrder = shuffle([0, 1, 2]);
+    const listOrder = shuffle(indexes),
+      taskOrder = shuffle(indexes);
     orders.items.add(listOrder.join());
     orders.tasks.add(taskOrder.join());
     const list = await db.one<{ id: string }>(
@@ -724,7 +721,7 @@ it("固定種子替換全部識別碼並打亂來源、清單與任務順序，�
     for (const n of taskOrder) {
       const o = origins[n];
       await db.query(
-        `INSERT INTO tasks(id,group_id,project_id,title,summary,acceptance,risk_reasons,missing,source_ids,dedupe_key) VALUES($1,'group-a',$2,$3,$4,$5,$6,$7,$8,$9)`,
+        `INSERT INTO tasks(id,group_id,project_id,title,summary,acceptance,risk_reasons,missing,source_ids,dedupe_key,discord_thread_id) VALUES($1,'group-a',$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [
           taskIds[n],
           target.projectId,
@@ -734,9 +731,10 @@ it("固定種子替換全部識別碼並打亂來源、清單與任務順序，�
           JSON.stringify(o.risk_reasons),
           JSON.stringify(o.missing),
           shuffle(o.source_ids),
-          taskIds[n],
+          taskIds[n],thread,
         ],
       );
+      for(const image of o.images) await db.query("INSERT INTO task_image_refs(task_id,task_version,message_id,source_hash,mime,origin) VALUES($1,1,$2,$3,'image/png','direct')",[taskIds[n],image.id,image.hash]);
       for (const e of o.evidence)
         await db.query(
           `INSERT INTO task_context_evidence(task_id,version,phase,source_id,source_kind,mechanism,source_hash) VALUES($1,1,'triage-selected',$2,'message','direct',$3)`,
@@ -750,17 +748,30 @@ it("固定種子替換全部識別碼並打亂來源、清單與任務順序，�
         tasks: taskOrder.map((i) => ({ id: taskIds[i], version: 1 })),
       },
     ];
+    const completed:string[]=[];
+    const sample=await db.one<{quoted:number;attachments:number;threads:number}>("SELECT count(*) FILTER(WHERE quoted_id=$2)::int AS quoted,count(*) FILTER(WHERE discord_message_id=$3)::int AS attachments,count(DISTINCT discord_thread_id)::int AS threads FROM messages WHERE id=ANY($1)",[msgIds,msgIds[0],attachment]);
+    counts.quoted+=sample.quoted;counts.attachments+=sample.attachments;counts.threads+=sample.threads;
     for (const source of sources) {
       const p = await start(source);
       let evidence: unknown;
+      const groupOutput=(items:PlanItem[])=>{
+        const sorted=items.toSorted((a,b)=>a.title.localeCompare(b.title));
+        const steps=JSON.parse(output(sorted.slice(0,20))).steps;
+        steps[0].itemIds.push(sorted[20].id);
+        steps[0].covers.push(...sorted[20].acceptance.map(a=>a.id));
+        return JSON.stringify({steps});
+      };
       await work(p, (input) => {
+        counts.large+=Number(input.items.length>20);counts.images+=input.images.filter(image=>image.modelSha256===pictureHash).length;
+        counts.documents+=input.sources.filter(doc=>doc.name?.endsWith(".txt")).length;
         evidence = input.sources
           .map((s) => ({ name: s.name, text: s.text, token: s.token }))
           .sort((a, b) => String(a.text).localeCompare(String(b.text)));
-        return output(input.items);
+        return groupOutput(input.items);
       });
       const done = await get(p.id);
-      expect(done.steps).toHaveLength(3);
+      expect(done.steps).toHaveLength(20);
+      expect(new Set(done.steps.flatMap(step=>step.itemIds)).size).toBe(21);
       const covered = done.steps
         .map((s) => ({
           title: s.title,
@@ -770,21 +781,30 @@ it("固定種子替換全部識別碼並打亂來源、清單與任務順序，�
             i.acceptance
               .filter((a) => s.covers.includes(a.id))
               .map((a) => a.text),
-          ),
+          ).sort(),
           items: done.items
             .filter((i) => s.itemIds.includes(i.id))
-            .map((i) => i.title),
+            .map((i) => i.title).sort(),
         }))
         .sort((a, b) => a.title.localeCompare(b.title));
-      expect(covered.map((s) => s.sourceTexts.length)).toEqual([1, 3, 1]);
-      expect(covered[0].risks).toEqual([]);
-      expect(covered[1].risks).toContain("歷史風險");
-      expect(covered[2].risks).toContain("涉及敏感功能，必須人工審核");
+      expect(covered.find(s=>s.items.includes("項目1"))!.risks).toContain("歷史風險");
+      expect(covered.find(s=>s.items.includes("項目2"))!.risks).toContain("涉及敏感功能，必須人工審核");
       const actual = { covered, gaps: done.gaps, evidence };
       if (!baseline) baseline = actual;
       expect(actual).toEqual(baseline);
+      const last=done.steps.at(-1)!;
+      const edited=await action(done,{action:"edit",order:done.steps.slice(0,-1).map(({key,batch})=>({key,batch})),removed:{[last.key]:"範例項目另次處理"}});
+      expect(Object.keys(edited.json().exclusions)).toHaveLength(1);
+      const retry=await action(edited.json(),{action:"retry",source,target});
+      expect(retry.statusCode,retry.body).toBe(200);
+      await work(retry.json(),({items})=>groupOutput(items));
+      expect((await get(p.id)).exclusions).toEqual({});counts.retried++;
+      completed.push(p.id);
     }
+    await db.query("UPDATE messages SET revoked=true WHERE id=$1",[msgIds[0]]);
+    for(const id of completed){const stale=await get(id);expect(stale.status).toBe("stale");expect(stale.steps).toEqual([]);counts.revoked++;}
   }
+  expect(counts).toEqual({large:12,images:12,documents:60,quoted:6,attachments:12,threads:6,retried:12,revoked:12});
   for (const set of Object.values(orders)) expect(set.size).toBeGreaterThan(1);
 });
 
