@@ -88,10 +88,11 @@ if (triage) {
     type: "object",
     properties: {
       passed: { type: "boolean" },
+      blocker: { type: "string", enum: ["none", "change", "evidence", "environment"] },
       findings: { type: "array", items: { type: "string" } },
       notes: { type: "array", items: { type: "string" } },
     },
-    required: ["passed", "findings", "notes"],
+    required: ["passed", "blocker", "findings", "notes"],
     additionalProperties: false,
   };
 } else if (job.query === true) {

@@ -13,7 +13,7 @@ import {
   repairPhaseDetail,
   type PhaseMark,
 } from "../shared/observation.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { APIConnectionError } from "openai";
 import {
   approvalNotice,
@@ -1613,9 +1613,11 @@ export class Execution {
       // 分支或建置設定不同時，先驗證該版本基底，不能拿其他分支的成功結果派工。
       // 修復目標分支的任務（#248）才可以在基底為紅時繼續；結束時的測試與審查關卡完全不變。
       let knownFailures = "";
+      let baselineExitCode: number | null = null;
       if (setup && !setup.cached && task.mode !== "query") {
         const baseline = await phase("test", { command: testCommand });
         assertTestEnvironment(baseline);
+        baselineExitCode = baseline.exitCode;
         const output = baseline.stdout + baseline.stderr;
         if (baseline.exitCode !== 0) {
           const report = baselineReport(output, await baselineSince(this.db, this.github, project, task.base_sha!));
@@ -2174,6 +2176,14 @@ ${querySummary(answer)}`,
               ...job,
               review: true,
               testReport: report,
+              testObservation: project.test_command.trim() ? {
+                baseSha: task.base_sha,
+                candidateDigest: createHash("sha256").update(candidateKey(files)).digest("hex"),
+                commandDigest: createHash("sha256").update(testCommand).digest("hex"),
+                configuredImage: project.image,
+                baselineExitCode,
+                candidateExitCode: test.exitCode,
+              } : null,
               diff: changes.diff,
               diffTruncated: changes.diffTruncated,
               diffBytes: changes.diffBytes,
@@ -2187,6 +2197,20 @@ ${querySummary(answer)}`,
             );
           const result = JSON.parse(JSON.parse(review.stdout).final);
           await stable();
+          if (result?.blocker === "evidence" || result?.blocker === "environment") {
+            await settle();
+            const reason = result.blocker === "evidence" ? "缺少可信測試證據" : "目前環境無法驗證必要條件";
+            const next = result.blocker === "evidence" ? "請管理者核對基底與候選的測試紀錄後重試" : "請管理者確認必要的測試環境後重試";
+            const detail = reviewVerdict(result).findings.join("；");
+            throw new AppError(422, `${reason}；未發布，也未進入程式修復。${next}。${redact(detail).slice(0, 800)}`);
+          }
+          if (result?.blocker !== undefined && !(
+            (result.blocker === "none" && result.passed === true) ||
+            (result.blocker === "change" && result.passed === false && !reviewVerdict(result).passed)
+          )) {
+            await settle();
+            throw new AppError(422, "審查結果與阻擋原因不一致，未發布；請管理者核對審查紀錄後重試");
+          }
           const verdict = reviewVerdict(result);
           reviewNotes = verdict.notes;
           const note = verdict.passed

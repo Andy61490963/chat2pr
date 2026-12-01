@@ -39,7 +39,7 @@ async function autoScenario(
   tests: PhaseResult[],
   opts: {
     path?: string;
-    review?: { passed: boolean; findings: string[]; notes?: string[] };
+    review?: { passed: boolean; findings: string[]; notes?: string[]; blocker?: string };
   } = {},
 ) {
   const projectId = await fixture();
@@ -79,6 +79,7 @@ async function autoScenario(
     locks: [],
   });
   const queue = [...tests];
+  const observations: unknown[] = [];
   let coded = 0,
     testCalls = 0,
     prompt = "",
@@ -92,7 +93,7 @@ async function autoScenario(
     async call<T>(path: string, raw: unknown): Promise<T> {
       const body = raw as {
         phase?: string;
-        job?: { prompt?: string; feedback?: string };
+        job?: { prompt?: string; feedback?: string; testObservation?: unknown };
       };
       const ok: PhaseResult = { exitCode: 0, stdout: "", stderr: "" };
       if (path === "ai")
@@ -135,7 +136,8 @@ async function autoScenario(
               : [],
           }),
         } as T;
-      if (body.phase === "review")
+      if (body.phase === "review") {
+        observations.push(body.job?.testObservation);
         return {
           ...ok,
           stdout: JSON.stringify({
@@ -144,6 +146,7 @@ async function autoScenario(
             ),
           }),
         } as T;
+      }
       return ok as T;
     },
   };
@@ -170,6 +173,7 @@ async function autoScenario(
     execution,
     setSha: (next: string) => (sha = next),
     counts: () => ({ coded, testCalls, published, prompt, feedback }),
+    observations,
     reload: (id = task.id) =>
       db.one<Task>("SELECT * FROM tasks WHERE id=$1", [id]),
   };
@@ -178,12 +182,29 @@ async function autoScenario(
 it("審查指出缺少可信基底證據時，不發布也不花掉程式修復次數", async () => {
   const result = { exitCode: 0, stdout: "Passed!  - Failed: 0, Passed: 3, Skipped: 0, Total: 3", stderr: "" };
   const run = await autoScenario([result, result, result, result], {
-    review: { passed: false, findings: ["缺少可信基底結果，不需修改專案檔案"], notes: [] },
+    review: { passed: false, blocker: "evidence", findings: ["缺少可信基底結果，不需修改專案檔案"], notes: [] },
   });
   await run.execution.execute(run.task.id);
   expect(run.counts().testCalls).toBeGreaterThanOrEqual(3);
   expect(run.counts().published).toBe(0);
   expect(run.counts().coded).toBe(1);
+  expect(run.observations).toEqual([expect.objectContaining({
+    baseSha: "1111111aaaaaaaaa", baselineExitCode: 0, candidateExitCode: 0,
+    candidateDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    commandDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+  })]);
+  expect((await run.reload()).last_error).toContain("缺少可信測試證據");
+});
+
+it.each([
+  ["environment", true, "目前環境無法驗證必要條件"],
+  ["none", false, "審查結果與阻擋原因不一致"],
+  ["change", false, "審查結果與阻擋原因不一致"],
+] as const)("必要環境不足或互相矛盾的判決不發布（%s）", async (blocker, passed, reason) => {
+  const run = await autoScenario([ok, ok, ok], { review: { blocker, passed, findings: [], notes: [] } });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({ published: 0, coded: 1 });
+  expect((await run.reload()).last_error).toContain(reason);
 });
 
 it("基底驗證失敗：看板與群組列出失敗的測試名稱與錯誤訊息，不再只有統計數字", async () => {
