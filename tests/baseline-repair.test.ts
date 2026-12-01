@@ -456,6 +456,34 @@ it.each([false, true])("固定時鐘記錄安裝、基底、修改、測試及�
   } finally { clock.mockRestore(); }
 });
 
+it("慢速基底在兩次執行都計入三十分鐘，只自動接續一次且保留候選", async () => {
+  const start = Date.now();
+  let elapsed = 0, tracking = false;
+  const testsByAttempt: number[][] = [[], []];
+  let attempt = 0;
+  const clock = vi.spyOn(Date,"now").mockImplementation(() => start + elapsed);
+  try {
+    const run = await autoScenario(Array(8).fill(ok), {resumable:true,keepSetup:true,additions:["src/button.ts"],phaseStarted:(phase,left) => {
+      if (!tracking || phase !== "test") return;
+      testsByAttempt[attempt].push(left);
+      const cost = 16 * 60_000;
+      elapsed += Math.min(cost,left);
+      if (cost > left) throw new AppError(408,"執行超過時間限制");
+    }});
+    await db.query("UPDATE settings SET value=jsonb_set(value,'{task_minutes}','30')");
+    tracking = true;
+    await run.execution.execute(run.task.id);
+    expect((await run.reload()).status).toBe("queued");
+    attempt++;
+    await run.restart().execute(run.task.id);
+    expect(testsByAttempt).toEqual([[1800000,840000],[1800000,840000]]);
+    expect(elapsed).toBe(60 * 60000);
+    expect((await run.reload()).status).toBe("failed");
+    expect(run.counts()).toMatchObject({coded:1,published:0});
+    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='auto_resume'",[run.task.id])).toHaveLength(1);
+  } finally { clock.mockRestore(); }
+});
+
 it.each([false,true])("審查逾時後系統接續，同一候選可用當次剩餘時間補證（舊接續點：%s）", async legacy => {
   let restarted = false;
   const start = Date.now();
