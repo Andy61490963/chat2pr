@@ -1948,14 +1948,14 @@ it("接回時先鎖已暫時解除的群組，重複接回只恢復一次", asyn
   expect(await db.query("SELECT id FROM notifications WHERE kind='repo_found'")).toHaveLength(1);
 });
 
-it("執行中儲存庫遺失，版本失效後不能發布，接回也不會繼續舊執行", async () => {
+it("執行中儲存庫遺失，版本失效後不能發布，接回後維持未指定且不會繼續舊執行", async () => {
   const task = await ready("change", 0);
   await must(task.id, "approve");
   const result = await run(task.id, { code: () => db.transaction(c => markRepoMissing(c, "test/repo", "access")) });
   expect(result).toMatchObject({ published: 0, status: "awaiting_approval" });
   expect((await detail(task.id)).task).toMatchObject({ approved_version: null, project_id: null });
   await db.transaction(c => repoFound(c, projectId, { id: 17, full_name: "test/repo" }));
-  expect((await detail(task.id)).task).toMatchObject({ status: "awaiting_approval", approved_version: null, project_id: projectId });
+  expect((await detail(task.id)).task).toMatchObject({ status: "awaiting_approval", approved_version: null, project_id: null });
   expect((await run(task.id)).code).toBe(0);
   expect(await db.query("SELECT id FROM runs WHERE task_id=$1 AND completed_at IS NULL", [task.id])).toEqual([]);
 });
