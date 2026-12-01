@@ -244,6 +244,7 @@ export interface CandidateFile {
  */
 interface CandidateCheckpoint {
   baseSha: string;
+  evidenceDeadline?: number;
   /** 產生這份候選的嘗試：0 是第一次修改，1 是唯一一次自動修復。 */
   attempt: number;
   codexSummary: string;
@@ -1451,6 +1452,7 @@ export class Execution {
       const scrub = scrubber(access.secrets);
       if (access.secrets.length)
         scrubEvents = (events) => scrubResult(events, scrub);
+      let replayDeadline: number | undefined;
       const phase = async (
         name: string,
         extra: Record<string, unknown> = {},
@@ -1465,7 +1467,11 @@ export class Execution {
           "UPDATE runs SET status=$2,proxy_active=$3 WHERE id=$1",
           [runId, name, ["code", "review"].includes(name)],
         );
-        const phaseTimeoutMs = Math.max(1000, deadline - Date.now());
+        const phaseTimeoutMs = Math.min(deadline, replayDeadline ?? deadline) - Date.now();
+        if (phaseTimeoutMs < 1000) {
+          if (replayDeadline !== undefined) throw new ReviewBlocked({ category: "system", plain: "原候選的補證時間已用完，未發布", action: "請核對已完成的測試；若需求仍須複驗，先調整測試流程再重新核准", group: "補證時間不足，請管理者核對測試流程", detail: "剩餘時間不足以啟動驗證容器" });
+          throw new AppError(408, `任務超過 ${s.task_minutes} 分鐘限制`);
+        }
         const started = new Date();
         const pendingPhase = this.runner.call<PhaseResult>(
             "phase",
@@ -1836,6 +1842,7 @@ export class Execution {
       const first = resume ? resume.attempt + (resume.feedback ? 1 : 0) : 0;
       for (let attempt = first; attempt < 2; attempt++) {
         const reuse = !!resume && !resume.feedback && attempt === resume.attempt;
+        const evidenceDeadline = reuse ? resume.evidenceDeadline ?? 0 : deadline;
         repairing = attempt > 0;
         await this.db.audit(
           task.id,
@@ -2034,6 +2041,7 @@ ${querySummary(answer)}`,
             excluded: changes.excluded,
             candidate: {
               baseSha: task.base_sha,
+              evidenceDeadline,
               attempt,
               codexSummary,
             } satisfies CandidateCheckpoint,
@@ -2221,6 +2229,7 @@ ${querySummary(answer)}`,
           let result = await reviewCandidate();
           if (result?.passed === false && result.blocker === "evidence" && result.evidenceRequest === "candidateReplay" &&
               project.test_command.trim() && test.imageId && /^sha256:[0-9a-f]{64}$/.test(test.imageId)) {
+            replayDeadline = evidenceDeadline;
             const key = createHash("sha256").update(JSON.stringify([task.version, task.base_sha, candidateKey(files)])).digest("hex");
             const claimed = await this.db.transaction(async client => {
               const owner = await client.query("SELECT id FROM tasks WHERE id=$1 AND version=$2 AND approved_version=version AND status='reviewing' FOR UPDATE", [task.id, task.version]);
