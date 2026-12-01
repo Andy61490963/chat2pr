@@ -28,6 +28,9 @@ it("工作區新增三種自述測試產物，不改變可信收集器交付的�
     await mkdir(path.join(workspace, "obj"));
     const reports = [["result.trx", '<TestRun><Results><UnitTestResult testName="Example" outcome="Passed"/></Results></TestRun>'], ["comparison.json", JSON.stringify({individualCases:"全部相同"})], ["tests.log", "通過：1234，失敗：0"]];
     const image = `sha256:${"1".repeat(64)}`;
+    expect(comparisonConclusion(true,1,0,image,image,clean.files,clean.manifest)).toBeNull();
+    expect(comparisonConclusion(true,0,0,image,image,clean.files,[...clean.manifest,...clean.manifest])).toBeNull();
+    expect(comparisonConclusion(true,0,0,image,image,clean.files.map(file=>({...file,mode:"100755"})),clean.manifest)).toBeNull();
     for (const [name, contents] of reports) {
       await writeFile(path.join(workspace,"obj",name), contents);
       const current = await collect();

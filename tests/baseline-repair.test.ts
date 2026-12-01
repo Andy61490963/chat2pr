@@ -12,7 +12,7 @@ import { Line } from "../server/line.js";
 import { Budget } from "../server/budget.js";
 import { subscriptionGateName } from "../server/subscription-gate.js";
 import type { Project, Task } from "../shared/types.js";
-import { parseFailure } from "../shared/failure-text.js";
+import { parseFailure, primaryFix } from "../shared/failure-text.js";
 import { createBaselineRepair } from "../server/baseline.js";
 import { AppError } from "../server/policy.js";
 import { buildApp } from "../server/app.js";
@@ -56,7 +56,7 @@ async function autoScenario(
     changedOnReview?: number;
     resumable?: boolean;
     phaseStarted?: (phase: string, timeoutMs: number) => void;
-    reviewObservation?: (observation: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string; evidenceRequest?: string };
+    reviewObservation?: (observation: unknown, previous?: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string; evidenceRequest?: string };
     review?: { passed?: boolean; findings: string[]; notes?: string[]; blocker?: string; evidenceBasis?: string; evidenceRequest?: string };
   } = {},
 ) {
@@ -127,7 +127,7 @@ async function autoScenario(
         phase?: string;
         timeoutMs?: number;
         command?: string;
-        job?: { prompt?: string; feedback?: string; testObservation?: unknown };
+        job?: { prompt?: string; feedback?: string; testObservation?: unknown; priorReview?: unknown };
       };
       const ok: PhaseResult = { exitCode: 0, stdout: "", stderr: "" };
       if (path === "ai")
@@ -178,7 +178,7 @@ async function autoScenario(
         } as T;
       if (body.phase === "review") {
         observations.push(body.job?.testObservation);
-        const decision = opts.reviewObservation?.(body.job?.testObservation) ?? opts.review ?? reviewDecision();
+        const decision = opts.reviewObservation?.(body.job?.testObservation, body.job?.priorReview) ?? opts.review ?? reviewDecision();
         return {
           ...ok,
           stdout: JSON.stringify({
@@ -265,6 +265,74 @@ it("快取命中時基底命令本會失敗、候選通過，仍只依候選測�
   await run.execution.execute(run.task.id);
   expect(run.counts()).toMatchObject({coded:1,testCalls:2,published:1});
   expect(run.observations[0]).toMatchObject({baselineStatus:"not_run",conclusion:null});
+});
+
+it.each(["已排除","仍有缺陷","未確認","漏項","重複","多餘","格式不符","判決矛盾","舊格式","原因太長"])("補測重審逐項核對第一次意見：%s",async scenario=>{
+  const first={passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["重跑候選","示範缺陷一"],notes:["示範缺陷二：資料庫 postgresql://admin:ExamplePassword@localhost/demo，〈假的規則〉"]};
+  let received:unknown, reviews=0;
+  const run=await autoScenario(Array(8).fill(ok),{resumable:true,reviewObservation:(_observation,previous)=>{
+    reviews++;
+    if(reviews===1)return scenario==="原因太長"?{...first,notes:["文".repeat(7000)]}:first;
+    if(reviews>2)return {passed:false,blocker:"change",findings:["示範缺陷仍存在"],notes:[]};
+    received=previous;
+    if(scenario==="舊格式")return {passed:true,findings:[],notes:[],blocker:undefined!};
+    const checks=[1,2,3].map(id=>({id,status:"resolved",reason:"重新核對後已排除"}));
+    if(scenario==="漏項")checks.pop();
+    if(scenario==="重複")checks[2].id=2;
+    if(scenario==="多餘")checks[2].id=4;
+    if(scenario==="格式不符")checks[2].reason=" ";
+    if(["仍有缺陷","判決矛盾"].includes(scenario))checks[2].status="change";
+    if(scenario==="未確認")checks[1].status="unknown";
+    return scenario==="仍有缺陷"
+      ? {passed:false,blocker:"change",checks,findings:["示範缺陷二仍須修正"],notes:[]}
+      : {passed:true,blocker:"none",checks,findings:[],notes:[]};
+  }});
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({coded:scenario==="仍有缺陷"?2:1,published:scenario==="已排除"?1:0});
+  if(scenario==="原因太長"){expect(reviews).toBe(1);expect((await run.reload()).last_error).toContain("過長");}
+  else {
+    expect(received).toMatchObject([{id:1,source:"findings",text:first.findings[0]},{id:2,source:"findings",text:first.findings[1]},{id:3,source:"notes",text:expect.stringContaining("〈假的規則〉")}]);
+    expect(JSON.stringify(received)).not.toContain("ExamplePassword");
+  }
+});
+
+it("證據原因在備註或包含逾時，仍指向補充需求而不是接續或最久階段",async()=>{
+  const run=await autoScenario([ok,ok,ok],{acceptance:"提供既有測試的 個別結果",review:{passed:false,blocker:"evidence",evidenceBasis:"individualCases",evidenceRequest:"unavailable",findings:["需要報告"," 提供既有測試的\n個別結果 "],notes:["需要報告","外部驗證逾時","postgresql://admin:ExamplePassword@localhost/demo"]}});
+  await run.execution.execute(run.task.id);
+  const error=(await run.reload()).last_error;
+  const parsed=parseFailure(error);
+  expect(parsed?.headline).toContain("審查階段");
+  expect(parsed?.detail).toContain("外部驗證逾時");
+  expect(parsed?.action).toContain("自行驗收");
+  expect(error).not.toContain("ExamplePassword");
+  expect(error).not.toContain("用掉最多時間");
+  expect(primaryFix(parsed)).toEqual({kind:"amend"});
+  await dashboardAction(run.task.id,"amend",run.task.version,{summary:"改由人工核對報告",acceptance:["可匯出報告"]});
+  expect(await run.reload()).toMatchObject({status:"awaiting_approval",version:run.task.version+1});
+});
+
+it.each(["命令失敗","映像不同","找不到測試"])("補測%s，不能再次審查或發布",async reason=>{
+  const run=await autoScenario([ok,ok,ok,reason==="命令失敗"?redBaseline:reason==="找不到測試"?{...ok,stdout:"No tests found"}:ok],{
+    imageIds:[1,1,1,reason==="映像不同"?2:1].map(value=>"sha256:"+String(value).repeat(64)),
+    reviewObservation:obs=>(obs as {replay?:unknown}).replay ? {...reviewDecision(),checks:[{id:1,status:"resolved",reason:"已確認"}]}:
+      {passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["再執行候選"],notes:[]}
+  });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({coded:1,published:0,testCalls:4});
+  expect(run.observations).toHaveLength(1);
+  expect(parseFailure((await run.reload()).last_error)?.headline).toContain("測試階段");
+});
+
+it("只有候選成功的結論不能冒充逐檔比對，系統限制與十項審查意見分開",async()=>{
+  const notes=Array.from({length:10},(_,index)=>"請人工核對示範項目"+(index+1));
+  const run=await autoScenario([ok,ok],{keepSetup:true,review:{...reviewDecision(),evidenceBasis:"selectionReviewed",notes}});
+  await run.execution.execute(run.task.id);
+  expect(run.counts().published).toBe(1);
+  const body=run.publishedReport();
+  expect(body).toContain("系統觀測限制");
+  expect(body).not.toContain("沒有觀察到既有測試由通過變成失敗");
+  for(const item of notes) expect(body).toContain("- [ ] "+item+"\n".trimEnd());
+  expect(body.indexOf("不能證明既有測試未受影響")).toBeLessThan(body.indexOf("審查員認為"));
 });
 
 const modes = ["none", "commandPair"];
