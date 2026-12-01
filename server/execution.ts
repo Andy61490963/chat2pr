@@ -923,8 +923,8 @@ export class Execution {
     } catch (e) {
       const reportSuperseded = async () => {
         const text = `專案「${project.name}」在驗證期間已變更，本次結果已略過。請核對儲存庫位置與環境設定，再重新驗證。`;
-        await this.db.query("INSERT INTO notifications(kind,dedupe_key,text) VALUES('validation_superseded',$1,$2) ON CONFLICT DO NOTHING",
-          [`validation-superseded:${runId}`, text]);
+        await this.db.query("INSERT INTO notifications(kind,dedupe_key,text) VALUES('project_validation_superseded',$1,$2) ON CONFLICT DO NOTHING",
+          [`validation-superseded:${project.id}:${runId}`, text]);
         return superseded;
       };
       if (e === superseded) throw await reportSuperseded();

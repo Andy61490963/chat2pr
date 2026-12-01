@@ -60,7 +60,7 @@ export class ValidationQueue {
       if (pending.rowCount) return false;
       if (project.setup_input?.configVersion === project.config_version)
         throw new AppError(409, "請先回答環境驗證的補問");
-      await c.query("UPDATE projects SET validation_error=NULL WHERE id=$1", [
+      await c.query("UPDATE projects SET validation_error=NULL WHERE id=$1 AND repo_missing_at IS NULL", [
         id,
       ]);
       const job = await this.boss.send(
