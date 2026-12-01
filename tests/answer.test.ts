@@ -114,6 +114,20 @@ describe("在群組發問", () => {
       .rejects.toMatchObject({ code: "23514", constraint: "tasks_auto_continue_version_check" });
     expect(await reload(task.id)).toEqual(before);
   });
+  it("舊任務升級與重跑遷移不回填許可，約束只建立一次", async () => {
+    const task = await waiting("query");
+    await db.transaction(async client => {
+      await client.query("ALTER TABLE tasks DROP COLUMN auto_continue_version");
+      await db.migrate(client);
+      await db.migrate(client);
+      expect((await client.query("SELECT version,auto_continue_version FROM tasks WHERE id=$1", [task.id])).rows)
+        .toEqual([{ version: task.version, auto_continue_version: null }]);
+      expect((await client.query("SELECT conname FROM pg_constraint WHERE conrelid='tasks'::regclass AND conname='tasks_auto_continue_version_check'")).rows)
+        .toEqual([{ conname: "tasks_auto_continue_version_check" }]);
+    });
+    await reply("沒有下載", "bot-q-1");
+    expect(await reload(task.id)).toMatchObject({ status: "awaiting_approval", approved_version: null, question: null });
+  });
   it.each([false, true])("判讀缺一件事時發出補問；分支不明確時不給許可（%s）", async (uncertain) => {
     const id = randomUUID();
     await new Line(db).ingest({
