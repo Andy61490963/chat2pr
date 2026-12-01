@@ -162,8 +162,11 @@ async function scenario() {
 }
 async function checkNotice(taskId: string, kind: string, live: boolean) {
   const notice = await db.one<{ id: string }>("SELECT id FROM notifications WHERE task_id=$1 AND kind=$2", [taskId, kind]);
-  const alert = (await dashboardAlerts(db, true)).find(row => row.id === notice.id);
-  expect(alert?.disposition).toEqual(live ? expect.stringMatching(/^(action|inbox)$/) : "resolved");
+  const alerts = (await dashboardAlerts(db, true)).filter(row => row.id === notice.id ||
+    (kind === "input_required" && row.kind === "group_question" && row.task_id === taskId));
+  expect(alerts.some(row => row.id === notice.id)).toBe(true);
+  expect(alerts.filter(row => ["action", "inbox"].includes(row.disposition))).toHaveLength(live ? 1 : 0);
+  if (!live) expect(alerts.every(row => row.disposition === "resolved")).toBe(true);
   expect(((await prepareDigest(db, "all"))?.itemIds ?? []).includes(notice.id)).toBe(live);
   return notice.id;
 }
