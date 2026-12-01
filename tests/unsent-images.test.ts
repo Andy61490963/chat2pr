@@ -2264,7 +2264,7 @@ describe("因圖片停止自動排程時的待確認通知", () => {
   });
 });
 
-describe("判讀鎖定多個專案，另一個群組同時解除綁定", () => {
+describe("判讀或改派會鎖定多個專案，另一個群組同時解除綁定", () => {
   const small = "00000000-0000-4000-8000-00000000000a";
   const large = "ffffffff-ffff-4fff-bfff-fffffffffff0";
   /** 依指定順序新增專案列與兩個群組的綁定列。 */
@@ -2297,6 +2297,28 @@ describe("判讀鎖定多個專案，另一個群組同時解除綁定", () => {
     expect(await db.query("SELECT 1 FROM group_projects WHERE group_id='group-b'")).toEqual([]);
     expect(await db.query("SELECT id FROM tasks")).toHaveLength(1);
     expect(await db.query("SELECT processed FROM messages")).toEqual([{ processed: true }]);
+  });
+
+  it.each([
+    { from: large, to: small, way: "單一專案" },
+    { from: small, to: large, way: "單一專案" },
+    { from: large, to: small, way: "加上參考專案" },
+  ])("改派（$way，$from → $to）與設定都完成", async ({ from, to, way }) => {
+    await twoProjects([large, small], [large, small]);
+    const task = await db.one<Task>(
+      `INSERT INTO tasks(group_id,project_id,title,summary,mode,status,dedupe_key)
+       VALUES('group-a',$1,'範例任務','整理範例資料','query','awaiting_approval','Assign329') RETURNING *`, [from]);
+    const body = { ...await actionBody(task.id), action: "assign", project_id: to,
+      ...(way === "單一專案" ? {} : { related_project_ids: [from] }) };
+    const errors = databaseErrors();
+    const results = await queuedOperations("SELECT id FROM tasks WHERE id=$1 FOR UPDATE", task.id, [
+      () => app.inject({ method: "POST", url: `/api/tasks/${task.id}/actions`, headers, payload: body }),
+      () => app.inject({ method: "PUT", url: "/api/groups/group-b", headers,
+        payload: { name: "範例乙群組", project_ids: [], enabled: false } }),
+    ]);
+    expect(errors).toEqual([]);
+    expect(results).toMatchObject([{ statusCode: 200 }, { statusCode: 200 }]);
+    expect((await detail(task.id)).task).toMatchObject({ project_id: to, version: task.version + 1 });
   });
 
   it.each([1, 3])("判讀遇到 %i 次死結：訊息保留，之後重試只建立一個任務", async (failures) => {

@@ -1688,13 +1688,28 @@ describe("改名或轉移事件等綁定表時，其他操作先完成", () => {
     },
   );
 
-  // 目前沒有只清空編號而不改版本的操作；這裡直接改資料，確認第一次用編號找到時不會改用舊名稱。
+  // 目前沒有操作會產生下面兩種狀態，所以直接改資料，分別確認舊名稱備援的兩個條件。
   it("第一次以固定編號找到專案，重查時編號是空的：不可改用舊名稱", async () => {
     await known();
     await changeWhileWaiting((c) =>
       c.query("UPDATE projects SET repo_id=NULL WHERE id=$1", [id]),
     );
     expect(await place()).toEqual(original);
+  });
+
+  it("第一次以舊名稱找到時已遺失，等待時版本加 1 但仍遺失：不依舊名稱移動", async () => {
+    await lose();
+    await changeWhileWaiting((c) =>
+      c.query("UPDATE projects SET repo='Test/Repo' WHERE id=$1", [id]),
+    );
+    expect(await place()).toEqual({
+      ...original,
+      repo: "Test/Repo",
+      enabled: false,
+      valid: false,
+      missing: true,
+      bound: 0,
+    });
   });
 
   it("以舊名稱找到的專案在等待時被移除：移到新位置並接回", async () => {
