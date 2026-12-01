@@ -272,12 +272,19 @@ it.each(["obj/result.trx", "obj/comparison.json", "obj/tests.log", "模型摘要
 
 it("核准條件要求提供逐項測試報告時，不可用兩次退出碼或模型通過判決代替", async () => {
   const run = await autoScenario([ok,ok,ok], {
-    additions: ["docs/example.md", "tests/ExampleTests.cs"], acceptance:"必須提供逐項測試報告",
-    review: {passed:true,blocker:"none",evidenceBasis:"commandPair",findings:[],notes:[]},
+    additions: ["docs/example.md", "tests/ExampleTests.cs"], acceptance:"交付既有測試各項的前後結果",
+    review: {passed:false,blocker:"evidence",evidenceRequest:"unavailable",evidenceBasis:"individualCases",findings:["交付既有測試各項的前後結果"],notes:[]},
   });
   await run.execution.execute(run.task.id);
   expect(run.counts()).toMatchObject({ published:0, coded:1 });
   expect((await run.reload()).last_error).toContain("逐項報告");
+});
+
+it("逐項證據判決引用不存在的驗收條件時，不接受為有效退回原因", async () => {
+  const run = await autoScenario([ok,ok,ok], { acceptance:"匯出庫存明細", review:{passed:false,blocker:"evidence",evidenceRequest:"unavailable",evidenceBasis:"individualCases",findings:["交付既有測試各項的前後結果"],notes:[]} });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({published:0,coded:1});
+  expect((await run.reload()).last_error).toContain("沒有對應的驗收條件");
 });
 
 it.each(["src/stock.ts", "tests/ExampleTests.cs", "tests/vitest.config.ts", "Directory.Build.props", "scripts/test.sh"])("更動既有 %s 時發布通過審查的候選，並說明證據限制", async path => {
@@ -285,7 +292,7 @@ it.each(["src/stock.ts", "tests/ExampleTests.cs", "tests/vitest.config.ts", "Dir
   await run.execution.execute(run.task.id);
   expect(run.observations[0]).toMatchObject({conclusion:null});
   expect(run.counts()).toMatchObject({published:1,coded:1});
-  const task = await run.reload();
+  const task = await db.one<{ status: string; review_note: string }>("SELECT status,review_note FROM tasks WHERE id=$1", [run.task.id]);
   expect(task.status).toBe("ready");
   expect(task.review_note).toContain("不能證明既有測試未受影響");
 });
