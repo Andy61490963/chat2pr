@@ -41,6 +41,8 @@ type Pending = {
   ref_id: string;
   ticket: string;
   content: string | null;
+  group_id: string | null;
+  project_id: string | null;
 };
 const enabled =
   "(SELECT (value->>'rag_enabled')::boolean FROM settings WHERE id=1)";
@@ -117,7 +119,7 @@ export class Retrieval {
   }
   async indexBatch() {
     const batch = await this.db
-      .query<Pending>(`SELECT p.kind,p.ref_id,p.ticket,left(s.content,20000) content FROM
+      .query<Pending>(`SELECT p.kind,p.ref_id,p.ticket,s.group_id,s.project_id,left(s.content,20000) content FROM
       (SELECT * FROM rag_pending WHERE available_at<=now() AND (backfill OR ${enabled})
        ORDER BY available_at,kind,ref_id LIMIT 16) p
       LEFT JOIN rag_sources s USING(kind,ref_id) ORDER BY p.available_at,p.kind,p.ref_id`);
@@ -142,30 +144,31 @@ export class Retrieval {
       }
     }
     let i = 0;
-    await this.db.transaction(async (c) => {
-      for (const row of batch) {
-        const vector = row.content === null ? undefined : vectors[i++];
-        // 認領同一版本的工作。推論期間若來源被撤回或修改，捨棄舊結果。
-        const claim = await c.query(
-          "DELETE FROM rag_pending WHERE kind=$1 AND ref_id=$2 AND ticket=$3 AND (backfill OR " +
-            enabled +
-            ") RETURNING ticket",
-          [row.kind, row.ref_id, row.ticket],
-        );
-        if (!claim.rowCount || !vector) continue;
+    for (const row of batch) {
+      const vector = row.content === null ? undefined : vectors[i++];
+      await this.db.transaction(async (c) => {
+        // 一次只持有一筆來源的外鍵鎖，避免跨群組等候；推論已在交易外完成。
+        if (row.group_id) await c.query("SELECT id FROM groups WHERE id=$1 FOR KEY SHARE", [row.group_id]);
+        if (row.project_id) await c.query("SELECT id FROM projects WHERE id=$1 FOR KEY SHARE", [row.project_id]);
+        // 移動中的來源留給下一次重讀；已到期或已刪除的同一張票可以清除。
         await c.query(
-          `INSERT INTO embeddings(kind,ref_id,group_id,project_id,embedding,content)
-          SELECT kind,ref_id,group_id,project_id,$3::vector,$4 FROM rag_sources WHERE kind=$1 AND ref_id=$2
+          `WITH source AS MATERIALIZED (SELECT kind,ref_id,group_id,project_id,left(content,20000) AS content
+             FROM rag_sources WHERE kind=$1 AND ref_id=$2),
+           claimed AS (DELETE FROM rag_pending WHERE kind=$1 AND ref_id=$2 AND ticket=$3 AND (backfill OR ${enabled})
+             AND NOT EXISTS (SELECT 1 FROM source WHERE group_id IS DISTINCT FROM $4::text
+               OR project_id IS DISTINCT FROM $5::uuid OR content IS DISTINCT FROM $6::text) RETURNING ticket)
+           INSERT INTO embeddings(kind,ref_id,group_id,project_id,embedding,content)
+           SELECT kind,ref_id,group_id,project_id,$7::vector,$8 FROM source CROSS JOIN claimed WHERE $7::vector IS NOT NULL
           ON CONFLICT(kind,ref_id,chunk,(coalesce(sha,''))) DO UPDATE SET embedding=excluded.embedding,content=excluded.content,group_id=excluded.group_id,project_id=excluded.project_id,created_at=now()`,
           [
             row.kind,
             row.ref_id,
-            JSON.stringify(vector),
-            row.kind === "outcome" ? outcomeSummary(row.content!) : null,
+            row.ticket, row.group_id, row.project_id, row.content, vector ? JSON.stringify(vector) : null,
+            row.kind === "outcome" && row.content !== null ? outcomeSummary(row.content) : null,
           ],
         );
-      }
-    });
+      });
+    }
     if (live.length) await this.health("rag_index", true, "索引計算正常");
     await finishBackfill(this.db);
     return batch.length;
