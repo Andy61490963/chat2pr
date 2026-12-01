@@ -381,15 +381,17 @@ export async function buildApp(
         : event === "installation" && body.action === "deleted"
           ? (body.repositories ?? [])
           : [];
+    const deletedRepo = event === "repository" && body.action === "deleted" ? body.repository : undefined;
     const checkedRepos = new Map<string, { project: CheckedRepo; at?: RepoLocation }>();
-    for (const r of removed) {
+    for (const r of deletedRepo ? [deletedRepo] : removed) {
       const p = await db.one<Project & CheckedRepo>(
-        "SELECT p.* FROM projects p WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL",
-        [r.full_name],
+        "SELECT p.* FROM projects p WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL AND ($2::bigint IS NULL OR repo_id IS NULL OR repo_id=$2)",
+        [r.full_name, r.id],
       );
       if (!p) continue;
       const checked: { project: CheckedRepo; at?: RepoLocation } = { project: p };
       checkedRepos.set(p.id, checked);
+      if (deletedRepo) continue;
       try {
         const at = await github.locateRepo(
           p.repo,
@@ -406,20 +408,13 @@ export async function buildApp(
         [`github:${delivery}`],
       );
       if (!insert.rowCount) return;
-      // 儲存庫被刪除，或 GitHub App 被移出儲存庫／整個解除安裝：對應的專案立即停用並通知。
-      // 其他事件（標籤、分支保護等）也有 action=deleted，所以一定要看事件種類。
-      if (
-        event === "repository" &&
-        body.action === "deleted" &&
-        body.repository
-      )
-        await markRepoMissing(c, body.repository.full_name, "deleted");
+      // 依查詢到的專案識別碼與版本處理；等待期間可能已有其他專案使用原路徑。
       if (checkedRepos.size > 1)
         await lockRepoGroups(c, [...checkedRepos.keys()]);
       for (const id of [...checkedRepos.keys()].sort()) {
         const checked = checkedRepos.get(id)!;
         if (checked.at) await repoFound(c, id, checked.at, checked.project);
-        else await markRepoMissing(c, checked.project.repo, "access", checked.project);
+        else await markRepoMissing(c, checked.project.repo, deletedRepo ? "deleted" : "access", checked.project);
       }
       // 改名或轉移：GitHub 直接告訴我們新位置，專案跟過去就好。
       if (

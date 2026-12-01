@@ -251,7 +251,7 @@ export async function repoFound(
     await c.query(`SELECT * FROM projects WHERE id=$1 AND ($2::integer IS NULL OR
       (repo_revision=$2 AND repo=$3 AND config_version=$4)) FOR UPDATE`,
       [projectId, checked?.repo_revision, checked?.repo, checked?.config_version])
-  ).rows[0] as Project | undefined;
+  ).rows[0] as (Project & CheckedRepo) | undefined;
   if (!p) return;
   const moved = found.full_name.toLowerCase() !== p.repo.toLowerCase();
   if (moved) {
@@ -261,7 +261,7 @@ export async function repoFound(
       [found.full_name, p.id],
     );
     if (taken.rowCount) {
-      await markRepoMissing(c, p.repo, "missing");
+      await markRepoMissing(c, p.repo, "missing", p);
       return;
     }
   }
