@@ -1,0 +1,82 @@
+
+// ===== 真正的 pg-boss、ValidationQueue 與 Execution；只有 GitHub、執行器是替身 =====
+import { PgBoss } from "pg-boss";
+import { ValidationQueue } from "../server/validation-queue.js";
+import { validationKind } from "../shared/project-setup.js";
+const outage = (text = "虛構的資料庫中斷") => Object.assign(new Error(text), { code: "57P01" });
+async function queueCase(label: string, o: {
+  steps: ("額度" | "中斷" | "等鎖" | "成功" | "暫時")[]; prepare?: string; first?: boolean; legacy?: boolean; failReason?: boolean; between?: (n: number) => Promise<unknown>;
+}) {
+  const s = await scenario();
+  if (o.first) await db.query("UPDATE projects SET enabled=false,validated_at=NULL");
+  if (o.prepare) await db.query(o.prepare);
+  await db.query("DROP SCHEMA IF EXISTS pgboss CASCADE");
+  const boss = new PgBoss(db.pool.options.connectionString!);
+  boss.on("error", () => {});
+  await boss.start();
+  const holder = await db.pool.connect();
+  const log: string[] = [];
+  let reasonWrites = 0;
+  try {
+    await boss.createQueue("validate", { retryLimit: 2, retryDelay: 0, retryBackoff: false, expireInSeconds: 2400 });
+    const queue = new ValidationQueue(db, boss);
+    const { id, config_version } = await db.one<any>("SELECT id,config_version FROM projects");
+    const key = "validate:" + id;
+    if (o.legacy) await boss.send("validate", { id, version: config_version });
+    else await queue.enqueue(id);
+    const real = db.query.bind(db);
+    vi.spyOn(db, "query").mockImplementation((async (sql: string, params?: unknown[]) => {
+      if (sql.includes("自動重試次數已用完")) { reasonWrites++; if (o.failReason) throw Object.assign(new Error("虛構的原因寫入失敗"), { code: "08006" }); }
+      return real(sql, params);
+    }) as any);
+    for (let n = 0; n < 8; n++) {
+      await real("UPDATE pgboss.job SET start_after=now()-interval '1 second' WHERE name='validate' AND state IN ('created','retry')");
+      const [job] = await boss.fetch<any>("validate", { includeMetadata: true });
+      if (!job) break;
+      const step = o.steps[Math.min(n, o.steps.length - 1)];
+      await o.between?.(n);
+      s.github.archive = async () => {
+        if (step === "額度") throw new SubscriptionBlocked(reservedQuotaHold, "reserve");
+        if (step === "中斷") throw outage();
+        if (step === "暫時") throw Object.assign(new Error("虛構的暫時錯誤"), { status: 503 });
+        return new Blob(["archive"]).stream();
+      };
+      if (step === "等鎖") await holder.query("SELECT pg_advisory_lock(hashtext($1))", [key]);
+      const at = `${step} ${job.retryCount}/${job.retryLimit} 依據=${job.data.original ? "有" : "無"}`;
+      try {
+        await queue.work(job, s.execution);
+        const [row] = await real<any>("SELECT state FROM pgboss.job WHERE name='validate' AND id=$1", [job.id]);
+        if (row.state === "active") await boss.complete("validate", job.id);
+        log.push(`${at} 正常結束`);
+      } catch (e: any) {
+        log.push(`${at} 丟出「${e.message}」${e.code ?? ""}`);
+        await boss.fail("validate", job.id, { message: "範例失敗" });
+      }
+      if (step === "等鎖") await holder.query("SELECT pg_advisory_unlock(hashtext($1))", [key]);
+    }
+    const p = await db.one<any>("SELECT enabled,validated_at,validation_error,setup_status,setup_input,repo_missing_at FROM projects");
+    console.log("PROBE", label, JSON.stringify({ log, reasonWrites, 工作: (await real<any>("SELECT state,retry_count FROM pgboss.job WHERE name='validate' ORDER BY created_on")).map(j => `${j.state}/${j.retry_count}`),
+      進度: (await queue.progress()).map((x: any) => x.progress), 專案: { enabled: p.enabled, valid: !!p.validated_at, error: p.validation_error, status: p.setup_status }, 畫面分類: validationKind(p), 可重新驗證: await queue.enqueue(id).catch((e: any) => e.message) }));
+  } finally {
+    vi.restoreAllMocks();
+    await holder.query("SELECT pg_advisory_unlock_all()");
+    holder.release();
+    await boss.stop({ graceful: false });
+  }
+}
+it("PROBE Q0 對照：三次都中斷", () => queueCase("Q0", { steps: ["中斷"] }));
+it("PROBE Q1 先等額度，恢復後三次都中斷", () => queueCase("Q1", { steps: ["額度", "中斷"] }));
+it("PROBE Q2 第一次驗證先等額度，恢復後三次都中斷", () => queueCase("Q2", { steps: ["額度", "中斷"], first: true }));
+it("PROBE Q3 先等鎖，之後三次都中斷", () => queueCase("Q3", { steps: ["等鎖", "中斷"] }));
+it("PROBE Q4 中斷兩次後等鎖，再中斷", () => queueCase("Q4", { steps: ["中斷", "中斷", "等鎖", "中斷"] }));
+it("PROBE Q5 最後的原因寫不進去", () => queueCase("Q5", { steps: ["中斷"], failReason: true }));
+it("PROBE Q6 部署前排隊、沒有依據的工作", () => queueCase("Q6", { steps: ["中斷"], legacy: true }));
+it("PROBE Q7 最後一次前管理者停用", () => queueCase("Q7", { steps: ["中斷"], between: async n => { if (n === 2) await db.query("UPDATE projects SET enabled=false"); } }));
+it("PROBE Q8 等額度後第二次成功", () => queueCase("Q8", { steps: ["額度", "中斷", "成功"] }));
+
+const newer = (sql: string) => async (n: number) => { if (n === 3) await db.query(sql); };
+it("PROBE Q9 先有暫時錯誤的原因，再用完資料庫重試", () => queueCase("Q9", { steps: ["暫時", "中斷"],
+  prepare: "UPDATE projects SET setup_status='重新驗證遇到暫時性問題，沿用先前通過的設定；稍後再按「'||CASE WHEN setup_mode='auto' THEN 'AI 自動設定並驗證' ELSE '驗證環境' END||'」'" }));
+it("PROBE Q10 等額度後，另一次驗證已通過", () => queueCase("Q10", { steps: ["額度", "中斷"], between: newer("UPDATE projects SET validated_at=now(),setup_status='較新的驗證已完成'") }));
+it("PROBE Q11 第一次驗證等額度後，另一次驗證已失敗", () => queueCase("Q11", { steps: ["額度", "中斷"], first: true, between: newer("UPDATE projects SET validation_error='較新的失敗',setup_status='驗證未完成'") }));
+it("PROBE Q12 等額度後，另一次驗證需要補問", () => queueCase("Q12", { steps: ["額度", "中斷"], between: newer("UPDATE projects SET setup_input='{\"id\":\"sample\",\"configVersion\":0,\"questions\":[]}',setup_status='等待你補充資訊'") }));
