@@ -1238,14 +1238,15 @@ const messageStop = (id: string) => db.query(
 
 /** 讓兩個工作在同一個群組排隊，核對實際阻塞鏈才放行。探查列鎖不等待持有者。 */
 async function queuedAt(
-  sql: string, key: string, first: () => PromiseLike<unknown>, second: () => PromiseLike<unknown>,
+  sql: string, key: string | null, first: () => PromiseLike<unknown>, second: () => PromiseLike<unknown>,
   probe?: () => Promise<unknown>,
 ) {
   const gate = await db.pool.connect();
   const pending: Promise<unknown>[] = [];
   try {
     await gate.query("BEGIN");
-    const { rows: [owner] } = await gate.query(sql, [key]);
+    const { rows: [owner] } = await gate.query("SELECT pg_backend_pid() AS pid");
+    await gate.query(sql, key === null ? [] : [key]);
     for (const work of [first, second]) {
       pending.push(Promise.resolve(work()));
       void pending.at(-1)!.catch(() => {});
@@ -1316,6 +1317,27 @@ it("Discord 收訊交易回滾後，後續事件與重新連線都沒有補收�
   } finally {
     await service.stop();
   }
+});
+
+it("LINE 撤回在提交前失敗，重送相同事件仍能清除來源且只通知一次", async () => {
+  const task = await ready("change", 0);
+  await must(task.id, "approve");
+  const id = task.source_ids[0];
+  const withdraw = () => webhook({ type: "unsend", webhookEventId: "Withdraw322", unsend: { messageId: id } });
+  const transaction = db.transaction.bind(db);
+  vi.spyOn(db, "transaction").mockImplementationOnce(work => transaction(async c => {
+    await work(c);
+    throw new Error("虛構的交易中斷");
+  }));
+  await expect(withdraw()).rejects.toThrow(/500/);
+  expect(await db.one("SELECT revoked FROM messages WHERE id=$1", [id])).toEqual({ revoked: false });
+  expect((await detail(task.id)).task).toMatchObject({ status: "queued", approved_version: task.version });
+  await withdraw();
+  await withdraw();
+  expect(await db.one("SELECT revoked,text FROM messages WHERE id=$1", [id])).toEqual({ revoked: true, text: null });
+  expect((await detail(task.id)).task).toMatchObject({ status: "awaiting_approval", approved_version: null, version: task.version + 1 });
+  for (const table of ["audit", "notifications"])
+    expect(await db.query(`SELECT id FROM ${table} WHERE task_id=$1 AND kind='unsend'`, [task.id])).toHaveLength(1);
 });
 
 it("兩個成員同時核准同一版本，只有一筆核准與稽核", async () => {
@@ -1464,6 +1486,20 @@ it("同時儲存舊的專案啟用選項，不能重新啟用已遺失的儲存�
   expect(results[1]).toBe(409);
   expect(await db.one("SELECT enabled,validated_at FROM projects WHERE id=$1", [projectId]))
     .toEqual({ enabled: false, validated_at: null });
+});
+
+it("綁定並指定先等綁定表，同版本只會一次更改群組並保留人工核准", async () => {
+  const task = await ready("change", 0);
+  const other = await db.one<{ id: string; config_version: number }>(
+    "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/binding',true,now()) RETURNING id,config_version");
+  await db.query("UPDATE tasks SET project_id=NULL,project_routing=$2 WHERE id=$1", [task.id,
+    JSON.stringify({ unboundSuggestions: [{ projectId: other.id, configVersion: other.config_version }] })]);
+  const bind = () => post(task, "actions", { action: "bind_assign", project_id: other.id }).then(r => r.statusCode);
+  expect(await queuedAt("LOCK TABLE group_projects IN SHARE MODE", null, bind, bind,
+    () => db.query("SELECT id FROM groups WHERE id=$1 FOR UPDATE NOWAIT", [group]))).toEqual([200, 409]);
+  expect(await db.query("SELECT group_id FROM group_projects WHERE project_id=$1", [other.id])).toEqual([{ group_id: group }]);
+  expect((await detail(task.id)).task).toMatchObject({ project_id: other.id, approved_version: null, status: "awaiting_approval" });
+  expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='bind_assign'", [task.id])).toHaveLength(1);
 });
 
 it("兩個群組的任務在同一筆交易停下，接回時每筆都要重新核准", async () => {
