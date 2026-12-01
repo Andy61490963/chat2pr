@@ -1,3 +1,6 @@
+import { createHmac } from "node:crypto";
+import * as config from "../server/config.js";
+import { emptyContext } from "../shared/project-context.js";
 import { beforeEach, afterAll, it, expect, vi } from "vitest";
 import {
   groupGate,
@@ -1031,93 +1034,95 @@ it("GitHub 請求進行中取消任務，不會被完成回覆覆蓋，並通知
       .length,
   ).toBe(1);
 });
-it.each([
-  { cleaned: true, remote: "原分支" },
-  { cleaned: false, remote: "原分支" },
-  { cleaned: true, remote: "來源不符" },
-  { cleaned: true, remote: "編號不符" },
-  { cleaned: true, remote: "儲存庫編號不符" },
-])(
-  "發布完成時儲存庫遺失後接回，取消成功 $cleaned、$remote，不重複開 PR",
-  async ({ cleaned, remote }) => {
-    const s = await scenario();
-    await db.query("UPDATE projects SET repo_id=17 WHERE id=$1", [
-      s.task.project_id,
-    ]);
-    const publish = s.github.publish.bind(s.github);
-    let publishedBranch: string | undefined;
-    s.github.publish = async (...args) => {
-      const pr = await publish(...args);
-      if (!publishedBranch) {
-        publishedBranch = args[1].branch!;
-        await syncProjectRepos(db, { locateRepo: async () => null });
-        await syncProjectRepos(db, {
-          locateRepo: async (repo) => ({ id: 17, full_name: repo }),
-        });
-      }
-      return pr;
-    };
-    const find = vi
-      .spyOn(s.github, "findPr")
-      .mockImplementation(async (_p, branch) => {
-        if (branch !== publishedBranch) return undefined!;
-        return {
-          number: remote === "編號不符" ? 3 : 2,
-          html_url: "https://github.com/test/repo/pull/2",
-          state: "open",
-          head: {
-            ref: branch,
-            repo: {
-              id: remote === "儲存庫編號不符" ? 18 : 17,
-              full_name: remote === "來源不符" ? "example/other" : "test/repo",
-            },
-          },
-          base: { ref: "main", repo: { id: 17, full_name: "test/repo" } },
-        } as Awaited<ReturnType<GitHub["findPr"]>>;
-      });
-    const call = s.runner.call.bind(s.runner);
-    s.runner.call = async <T>(path: string, raw: unknown, timeout?: number) => {
-      if (path === "cancel" && !cleaned) throw new Error("範例清理暫時失敗");
-      return call<T>(path, raw, timeout);
-    };
-    await s.execution.execute(s.task.id);
-    const pending = await db.one<Task>("SELECT * FROM tasks");
-    expect(pending).toMatchObject({
-      status: "awaiting_approval",
-      project_id: s.task.project_id,
-      approved_version: null,
-    });
-    expect(
-      await db.query("SELECT 1 FROM notifications WHERE kind='publish_race'"),
-    ).toHaveLength(1);
-    const approval = dashboardAction(pending.id, "approve", pending.version);
-    if (cleaned) await approval;
-    else await expect(approval).rejects.toThrow("尚未完成清理");
-    await s.execution.execute(pending.id);
-    expect(
-      await db.query("SELECT id FROM runs WHERE completed_at IS NULL"),
-    ).toHaveLength(cleaned ? 0 : 1);
-    expect(s.counts().published).toBe(1);
-    if (cleaned) {
-      expect(find).toHaveBeenCalledWith(
-        expect.objectContaining({ id: s.task.project_id }),
-        publishedBranch,
-        2,
-      );
-      const saved = await db.one<Task>("SELECT * FROM tasks");
-      expect(saved).toMatchObject({
-        status: "failed",
-        approved_version: null,
-        pr_number: remote === "原分支" ? 2 : null,
-        pr_url:
-          remote === "原分支" ? "https://github.com/test/repo/pull/2" : null,
-      });
-      expect(saved.last_error).toContain(
-        remote === "原分支" ? "先檢視" : "無法核對",
-      );
+const publicationCases = [
+  ...["未推送","只有分支","查無原單","開啟","已合併","已關閉","改名","更換儲存庫","查詢失敗","回覆中斷"].map(remote => ({remote,parent:""})),
+  ...["未推送","開啟"].flatMap(remote=>["開啟","已合併"].map(parent=>({remote,parent}))),
+  {remote:"清理失敗",parent:""},
+];
+it.each(publicationCases)("發布中遺失須人工指定再核准，遠端為$remote，上一題為$parent", async ({remote,parent})=>{
+  const s=parent ? await changeFollowup("ready") : await scenario();
+  const parentId="parent" in s ? (s.parent as {id:string}).id : undefined;
+  const id=s.task.project_id!;
+  const target=s.task.id;
+  const read=()=>db.one<Task>("SELECT * FROM tasks WHERE id=$1",[target]);
+  await db.query("UPDATE projects SET repo_id=17 WHERE id=$1",[id]);
+  const api=await (await import("../server/app.js")).buildApp(db);
+  const secrets=vi.spyOn(config,"secrets").mockReturnValue({githubWebhookSecret:"Example329"});
+  const locate=vi.spyOn(GitHub.prototype,"locateRepo").mockResolvedValue(null);
+  const branchHeads=new Set<string>();
+  const publications: number[]=[];
+  let interrupted=false;
+  const oldBranch=new Set<string>();
+  const firstPushed=!["未推送","只有分支","更換儲存庫","清理失敗"].includes(remote);
+  let merged=false;
+  if(parentId) s.github.pullHead=async(_project,n)=>{return {state:merged?"closed":"open",merged,headRef:"agentflow/parent-v1",headSha:"pr-head-sha",base:"main",sameRepo:true};};
+  s.github.findPr=async (p,branch)=>{
+    if(!oldBranch.has(branch)) return undefined!;
+    if(remote==="查詢失敗") throw Object.assign(new Error("範例服務暫停"),{status:503});
+    if(!firstPushed || remote==="查無原單") return undefined!;
+    return {number:71,html_url:"https://github.com/test/repo/pull/71",state:remote==="已關閉"||remote==="已合併"?"closed":"open",
+      merged_at:remote==="已合併"?"2026-11-01":null,head:{ref:branch,repo:{id:17,full_name:p.repo}},base:{ref:"main",repo:{id:17,full_name:p.repo}}} as Awaited<ReturnType<GitHub["findPr"]>>;
+  };
+  const publish=async(task:Task,guard:(()=>Promise<void>)|undefined,prior?:number)=>{
+    await guard?.();
+    const number=prior ?? 71+publications.length;
+    if(!interrupted){
+      interrupted=true;
+      oldBranch.add(task.branch!);
+      if(firstPushed||remote==="只有分支") branchHeads.add(task.branch!);
+      if(firstPushed) publications.push(number);
+      const payload=JSON.stringify({action:"removed",repositories_removed:[{id:17,full_name:"test/repo"}]});
+      const r=await api.inject({method:"POST",url:"/webhooks/github",payload,headers:{
+        "content-type":"application/json","x-github-delivery":"ExampleLoss329","x-github-event":"installation_repositories",
+        "x-hub-signature-256":"sha256="+createHmac("sha256","Example329").update(payload).digest("hex")}});
+      expect(r.statusCode).toBe(200);
+      if(!firstPushed) {await guard?.();throw new Error("舊執行應已停止");}
+      if(remote==="回覆中斷") throw new Error("範例回覆中斷");
+    } else {branchHeads.add(task.branch!);publications.push(number);}
+    return {number,html_url:"https://github.com/test/repo/pull/"+number} as Awaited<ReturnType<GitHub["publish"]>>;
+  };
+  s.github.publish=async(_p,t,_f,_r,guard)=>publish(t,guard);
+  s.github.continuePr=async(_p,t,n,_f,_r,guard)=>(await publish(t,guard,n)) as Awaited<ReturnType<GitHub["continuePr"]>>;
+  const run=s.runner.call.bind(s.runner);
+  s.runner.call=async <T>(path:string,body:unknown,timeout?:number)=>{
+    if(remote==="清理失敗" && path==="cancel")throw new Error("示範清理暫停");
+    return run<T>(path,body,timeout);
+  };
+  try{
+    await s.execution.execute(target);
+    expect(interrupted).toBe(true);
+    expect(await read()).toMatchObject({status:"awaiting_approval",approved_version:null,project_id:null,pr_number:null});
+    if(remote==="只有分支")expect(branchHeads.size).toBe(1);
+    if(remote==="更換儲存庫"){
+      locate.mockResolvedValue({id:27,full_name:"example/new"});
+      const p=await db.one<Project>("SELECT * FROM projects WHERE id=$1",[id]);
+      const r=await api.inject({method:"PUT",url:"/api/projects/"+id,headers:await session(),payload:{...p,repo:"example/new",enabled:false}});
+      expect(r.statusCode,r.body).toBe(200);
+      expect(await s.execution.validate(await db.one<Project>("SELECT * FROM projects WHERE id=$1",[id]))).toMatchObject({ok:true});
+    } else await syncProjectRepos(db,{locateRepo:async repo=>({id:17,full_name:remote==="改名"?"sample/renamed":repo})},"missing");
+    if(parentId && parent==="已合併"){merged=true;await db.query("UPDATE tasks SET status='merged' WHERE id=$1",[parentId]);}
+    const after=await read();
+    expect(after).toMatchObject({status:"awaiting_approval",project_id:null,approved_version:null,pr_number:null});
+    const premature=await api.inject({method:"POST",url:`/api/tasks/${target}/actions`,headers:await session(),payload:{action:"approve",version:after.version}});
+    expect(premature.statusCode,premature.body).toBe(409);
+    await s.execution.execute(target);
+    expect(publications).toHaveLength(firstPushed?1:0);
+    const assigned=await api.inject({method:"POST",url:`/api/tasks/${target}/actions`,headers:await session(),payload:{action:"assign",version:after.version,project_id:id}});
+    if(remote==="清理失敗"){
+      expect(assigned.statusCode).toBe(409);expect(assigned.body).toContain("尚未完成清理");
+      await s.execution.execute(target);
+      expect(await db.query("SELECT id FROM runs WHERE task_id=$1 AND completed_at IS NULL",[target])).toHaveLength(1);
+      expect(publications).toEqual([]);
+    } else{
+      expect(assigned.statusCode,assigned.body).toBe(200);
+      await dashboardAction(target,"approve",(await read()).version);
+      await s.execution.execute(target);
+      expect(await read()).toMatchObject({status:"ready",project_id:id,pr_number:publications.at(-1)});
+      expect(publications).toHaveLength(firstPushed?2:1);
+      if(parentId) expect(publications.at(-1)===2).toBe(!merged);
     }
-  },
-);
+  }finally{locate.mockRestore();secrets.mockRestore();await api.close();}
+});
 
 it("原先有風險理由也不代表核准所有敏感檔案", async () => {
   const s = await scenario();
@@ -1470,7 +1475,7 @@ it.each(["額度等待", "暫時錯誤"])(
   },
 );
 
-it.each(["搬家", "接回"])(
+it.each(["搬家", "接回", "設定改版"])(
   "最後一道檢查通過後才%s，保留較新的設定並略過舊成果",
   async (change) => {
     const s = await scenario();
@@ -1481,7 +1486,8 @@ it.each(["搬家", "接回"])(
     const spy = vi
       .spyOn(db, "transaction")
       .mockImplementationOnce(async (work) => {
-        await syncProjectRepos(db, {
+        if (change === "設定改版") await db.query("UPDATE projects SET config_version=config_version+1 WHERE id=$1",[original.id]);
+        else await syncProjectRepos(db, {
           locateRepo: async () => ({
             id: 17,
             full_name: change === "搬家" ? "example/new" : original.repo,
@@ -3987,4 +3993,34 @@ it("用戶端中途斷線且任務仍有效時，容器退出只重試一次並�
     expect((await new Tasks(db).detail(sample.task.id)).runs[0].upstream_failure).toBeNull();
     await db.query("UPDATE tasks SET retry_at=now()-interval '1 second' WHERE id=$1", [sample.task.id]);
   }
+});
+
+it.each(["專案資訊","基底分支"])("移除存取權時已儲存%s，重送後仍拒絕核准且不會開始寫程式",async setting=>{
+  const s=await scenario();
+  const project=await db.one<Project>("SELECT * FROM projects WHERE id=$1",[s.task.project_id]);
+  const app=await (await import("../server/app.js")).buildApp(db),headers=await session();
+  const secrets=vi.spyOn(config,"secrets").mockReturnValue({githubWebhookSecret:"Example329"});
+  const locate=vi.spyOn(GitHub.prototype,"locateRepo").mockImplementation(async()=>{
+    const context=setting==="專案資訊";
+    const r=await app.inject({method:"PUT",url:`/api/projects/${project.id}${context?"/context":""}`,headers,
+      payload:context?{configVersion:project.config_version,context:{...emptyContext,notes:"範例系統"}}:
+        {...project,enabled:false,base_branch:"sample"}});
+    expect(r.statusCode,r.body).toBe(200);return null;
+  });
+  try{
+    const payload=JSON.stringify({action:"removed",repositories_removed:[{id:17,full_name:"test/repo"}]});
+    const send=()=>app.inject({method:"POST",url:"/webhooks/github",payload,headers:{"content-type":"application/json",
+      "x-github-delivery":"ExampleConfig329","x-github-event":"installation_repositories",
+      "x-hub-signature-256":"sha256="+createHmac("sha256","Example329").update(payload).digest("hex")}});
+    expect((await send()).statusCode).toBe(200);
+    expect((await db.one("SELECT repo_missing_at FROM projects WHERE id=$1",[project.id])).repo_missing_at).toBeTruthy();
+    expect((await send()).statusCode).toBe(200);
+    const t=await db.one<Task>("SELECT * FROM tasks WHERE id=$1",[s.task.id]);
+    expect(t.project_id).toBeNull();
+    const approval=await app.inject({method:"POST",url:`/api/tasks/${t.id}/actions`,headers,payload:{action:"approve",version:t.version}});
+    expect(approval.statusCode,approval.body).toBe(409);
+    await s.execution.execute(t.id);
+    expect(s.counts().codeCalls).toBe(0);
+    expect(await db.query("SELECT id FROM notifications WHERE kind='repo_missing'")).toHaveLength(1);
+  }finally{locate.mockRestore();secrets.mockRestore();await app.close();}
 });

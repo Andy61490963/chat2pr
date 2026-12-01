@@ -2,6 +2,7 @@ import {
   withTransactionOrder,
   expectNoWriteTransaction,
   waitForBlockedStatement,
+  queuedOperations,
 } from "./transaction-order.js";
 import {
   afterAll,
@@ -1178,8 +1179,10 @@ it.each(["移除","盤點遺失","盤點接回","改名","轉移","刪除"].flat
             work(new Proxy(c,{get(target,key){
               if(key!=="query") return Reflect.get(target,key);
               return async (sql:string,params?:unknown[])=>{
-                if(!edits && sql.includes("SHARE ROW EXCLUSIVE MODE")) await edit();
-                return target.query(sql,params);
+                const result=await target.query(sql,params);
+                const checkpoint=moved?/FROM projects WHERE repo_id=/:/INSERT INTO events/;
+                if(!edits && checkpoint.test(sql)) await edit();
+                return result;
               };
             }}))));
           try {expect((await send()).statusCode).toBe(200);}
@@ -1196,9 +1199,23 @@ it.each(["移除","盤點遺失","盤點接回","改名","轉移","刪除"].flat
       expect((await statusOf(ready.id)).status).toBe(event==="刪除"?"closed":"ready");
       if(!available) {
         expect(await bindings()).toHaveLength(0);
-        const t=await db.one("SELECT version FROM tasks WHERE id=$1",[pending.id]);
+        const t=await db.one<{version:number}>("SELECT version FROM tasks WHERE id=$1",[pending.id]);
         await expect(dashboardAction(pending.id,"approve",t.version)).rejects.toThrow();
       }
     } finally {await app.close();}
   },
 );
+
+it("群組實體順序與識別碼相反時，盤點先保護較小的群組且允許新增外鍵", async()=>{
+  const id=await fixture();
+  await db.query("INSERT INTO groups(id,name) VALUES('group-0','第一個範例群組')");
+  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-0',$1)",[id]);
+  expect(await db.query("SELECT id FROM groups ORDER BY ctid")).toEqual([{id:"group-a"},{id:"group-0"}]);
+  await queuedOperations("SELECT id FROM groups WHERE id=$1 FOR UPDATE","group-a",
+    [()=>syncProjectRepos(db,gone)],async()=>{
+      expect(await db.query("SELECT id FROM groups WHERE id='group-0' FOR SHARE SKIP LOCKED")).toEqual([]);
+      expect(await db.query("SELECT id FROM groups WHERE id='group-0' FOR KEY SHARE SKIP LOCKED")).toEqual([{id:"group-0"}]);
+    });
+  expect((await project(id)).repo_missing_at).toBeTruthy();
+  expect(await bindings()).toHaveLength(0);
+});
