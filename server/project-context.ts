@@ -76,6 +76,7 @@ export async function requestProjectInput(
   db: Database,
   project: Project,
   error: NeedsProjectInput,
+  missingSince: string | null,
 ) {
   const request: ProjectInputRequest = {
     id: randomUUID(),
@@ -101,8 +102,8 @@ export async function requestProjectInput(
   }
   await db.transaction(async (c) => {
     const changed = await c.query(
-      "UPDATE projects SET setup_input=$3,validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='等待你補充資訊',validation_error=NULL WHERE id=$1 AND config_version=$2 AND setup_input IS NULL RETURNING id",
-      [project.id, project.config_version, JSON.stringify(request)],
+      "UPDATE projects SET setup_input=$3,validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='等待你補充資訊',validation_error=NULL WHERE id=$1 AND config_version=$2 AND setup_input IS NULL AND repo=$4 AND repo_missing_at IS NOT DISTINCT FROM $5::timestamptz RETURNING id",
+      [project.id, project.config_version, JSON.stringify(request), project.repo, missingSince],
     );
     if (!changed.rowCount) return;
     await c.query(

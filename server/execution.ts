@@ -655,12 +655,15 @@ export class Execution {
     const lock = await this.db.pool.connect();
     const lockName = `validate:${project.id}`;
     let acquired: boolean;
+    let missingSince: string | null;
     try {
-      acquired = (
-        await lock.query("SELECT pg_try_advisory_lock(hashtext($1)) AS locked", [
-          lockName,
-        ])
-      ).rows[0].locked;
+      // 以資料庫時間保留微秒，驗證途中遺失或接回都會使這次結果過期。
+      const { rows: [state] } = await lock.query(
+        "SELECT pg_try_advisory_lock(hashtext($1)) AS locked,(SELECT repo_missing_at::text FROM projects WHERE id=$2) AS missing_since",
+        [lockName, project.id],
+      );
+      acquired = state.locked;
+      missingSince = state.missing_since;
     } catch (error) {
       lock.release(true);
       throw error;
@@ -676,8 +679,8 @@ export class Execution {
       if (Date.now() >= deadline)
         throw new AppError(408, "環境驗證已超過 30 分鐘，已停止並清理資源");
       const row = await this.db.one(
-        "SELECT 1 FROM projects WHERE id=$1 AND config_version=$2",
-        [project.id, project.config_version],
+        "SELECT 1 FROM projects WHERE id=$1 AND config_version=$2 AND repo=$3 AND repo_missing_at IS NOT DISTINCT FROM $4::timestamptz",
+        [project.id, project.config_version, project.repo, missingSince],
       );
       if (!row) throw new AppError(409, "環境設定已變更，請重新驗證");
     };
@@ -889,7 +892,7 @@ export class Execution {
         const row = (
           await c.query(
             // 驗證通過後自動啟用，但保留驗證期間管理者較新的停用選擇。
-            "UPDATE projects SET validated_at=now(),validation_error=NULL,setup_plan=$4,setup_status=$5,enabled=CASE WHEN enabled=$3 THEN true ELSE enabled END WHERE id=$1 AND config_version=$2 RETURNING *",
+            "UPDATE projects SET validated_at=now(),validation_error=NULL,setup_plan=$4,setup_status=$5,enabled=CASE WHEN enabled=$3 THEN true ELSE enabled END WHERE id=$1 AND config_version=$2 AND repo=$6 AND repo_missing_at IS NOT DISTINCT FROM $7::timestamptz RETURNING *",
             [
               project.id,
               project.config_version,
@@ -898,6 +901,7 @@ export class Execution {
               plan
                 ? verificationLabel(plan).status
                 : "手動指令執行完成；測試範圍依指令設定",
+              project.repo, missingSince,
             ],
           )
         ).rows[0] as Project | undefined;
@@ -915,13 +919,13 @@ export class Execution {
           ? e.message
           : `${e.message}，確認你有可用額度後會自動繼續驗證。`;
         await this.db.query(
-          "UPDATE projects SET setup_status=$2,validation_error=NULL WHERE id=$1 AND config_version=$3",
-          [project.id, `${projectQuotaWaitPrefix}${quotaWait}`, project.config_version],
+          "UPDATE projects SET setup_status=$2,validation_error=NULL WHERE id=$1 AND config_version=$3 AND repo=$4 AND repo_missing_at IS NOT DISTINCT FROM $5::timestamptz",
+          [project.id, `${projectQuotaWaitPrefix}${quotaWait}`, project.config_version, project.repo, missingSince],
         );
         return { ok: false, quota: quotaWait };
       }
       if (e instanceof NeedsProjectInput) {
-        await requestProjectInput(this.db, project, e);
+        await requestProjectInput(this.db, project, e, missingSince);
         return { ok: false, waiting: true };
       }
       // 已經驗證通過的專案重新驗證時，碰到 AI 服務、訂閱或網路的暫時性問題：
@@ -938,19 +942,20 @@ export class Execution {
         (isTransientValidationFailure(e) || subscriptionLimited(message))
       ) {
         await this.db.query(
-          "UPDATE projects SET setup_status=$2,validation_error=$3 WHERE id=$1 AND config_version=$4 AND validated_at IS NOT NULL",
+          "UPDATE projects SET setup_status=$2,validation_error=$3 WHERE id=$1 AND config_version=$4 AND validated_at IS NOT NULL AND repo=$5 AND repo_missing_at IS NOT DISTINCT FROM $6::timestamptz",
           [
             project.id,
             `重新驗證遇到暫時性問題，沿用先前通過的設定；稍後再按「${validateLabel(project)}」`,
             shown,
             project.config_version,
+            project.repo, missingSince,
           ],
         );
         throw e;
       }
       await this.db.query(
-        "UPDATE projects SET validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='驗證未完成',validation_error=$2 WHERE id=$1 AND config_version=$3",
-        [project.id, shown, project.config_version],
+        "UPDATE projects SET validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='驗證未完成',validation_error=$2 WHERE id=$1 AND config_version=$3 AND repo=$4 AND repo_missing_at IS NOT DISTINCT FROM $5::timestamptz",
+        [project.id, shown, project.config_version, project.repo, missingSince],
       );
       throw e;
     } finally {
