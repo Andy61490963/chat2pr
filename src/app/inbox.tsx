@@ -1,5 +1,6 @@
 import {
   groupPlatformLabels,
+  planStatusLabels,
   inboxStatusLabels,
   taskListLabels,
   taskStatusFilterLabels,
@@ -524,7 +525,7 @@ export function InboxView({
             {state.specPlans.map(p => (
               <Button key={p.id} className="min-h-11 justify-start whitespace-normal" variant="outline"
                 onClick={() => setPlanEntry({ id: p.id, groupId: p.groupId })}>
-                檢查草稿：{state.groups.find(g => g.id === p.groupId)?.name}，{p.branch}，版本 {p.version}
+                檢查草稿：{state.groups.find(g => g.id === p.groupId)?.name}，{p.branch}，版本 {p.version}，上次檢查為{planStatusLabels[p.status]}
               </Button>
             ))}
           </section>

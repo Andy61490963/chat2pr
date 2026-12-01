@@ -646,7 +646,7 @@ export async function buildApp(
       ),
       validationProgress?.() ?? [],
       admin ? pickLists(db) : [],
-      admin ? db.query(`SELECT id,group_id AS "groupId",branch,version FROM spec_plans WHERE status<>'discarded' ORDER BY created_at DESC`) : [],
+      admin ? db.query(`SELECT id,group_id AS "groupId",branch,version,status FROM spec_plans WHERE status<>'discarded' ORDER BY created_at DESC`) : [],
       stuckTasks(db),
     ]);
     const progressByProject = new Map(

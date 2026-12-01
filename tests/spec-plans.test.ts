@@ -4,7 +4,7 @@ import { buildApp } from "../server/app.js";
 import sharp from "sharp";
 import { AppError } from "../server/policy.js";
 import type { TaskImage } from "../server/image-context.js";
-import { GitHub } from "../server/github.js";
+import { GitHub, BranchUnavailable } from "../server/github.js";
 import { Execution, type Runner } from "../server/execution.js";
 import { queueSnapshot } from "../server/capacity.js";
 import { Line } from "../server/line.js";
@@ -1260,4 +1260,24 @@ it("部分移除保留調整前後與原因，撤回後清除歷史引文並保�
   const stale=await get(plan.id);
   expect(stale.detail).toContain("先前規劃曾標示風險，原文已隨來源清除，請人工重新確認");
   expect(JSON.stringify(stale)).not.toMatch(/紫色風險|琥珀色/);
+});
+it("規劃說明反映排隊、暫停與額度，清單標示上次檢查的狀態",async()=>{
+  const plan=await start((await seed(1)).source);
+  expect.soft((await get(plan.id)).detail).toContain("排隊");
+  await db.query(`UPDATE settings SET value=value||'{"paused":true}'::jsonb`);
+  expect.soft((await get(plan.id)).detail).toContain("暫停");
+  await db.query(`UPDATE settings SET value=value||'{"paused":false}'::jsonb`);
+  await db.query("UPDATE tasks SET status='budget_wait' WHERE spec_plan_id=$1",[plan.id]);
+  expect.soft((await get(plan.id)).detail).toContain("額度");
+  expect((await app.inject({url:"/api/state",headers})).json().specPlans[0]).toMatchObject({id:plan.id,status:"planning"});
+});
+
+it("無法確認分支時保留草稿且管理者可以捨棄",async()=>{
+  const plan=await start((await seed(1)).source);
+  vi.mocked(GitHub.prototype.base).mockRejectedValue(new BranchUnavailable("main"));
+  const response=await app.inject({url:"/api/spec-plans/"+plan.id,headers});
+  expect.soft(response.statusCode).toBe(503);
+  expect.soft((await db.one("SELECT status FROM spec_plans WHERE id=$1",[plan.id])).status).toBe("planning");
+  vi.mocked(GitHub.prototype.base).mockRejectedValue(new Error("虛構連線錯誤"));
+  expect((await action(plan,{action:"discard"})).statusCode).toBe(200);
 });

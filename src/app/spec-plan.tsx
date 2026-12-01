@@ -380,15 +380,17 @@ export function PlanDialog({
   useEffect(() => {
     if (!id || plan?.status !== "planning" || busy || confirm) return;
     let live = true;
-    const timer = window.setTimeout(() => {
+    let timer: number;
+    const poll = () => {
       request<SpecPlan>("/api/spec-plans/" + id)
         .then((next) => {
-          if (live) setPlan(next);
+          if (live) { setError(""); setPlan(next); }
         })
         .catch((e) => {
-          if (live) setError(message(e));
+          if (live) { setError(message(e)); timer = window.setTimeout(poll, 15000); }
         });
-    }, 5000);
+    };
+    timer = window.setTimeout(poll, 15000);
     return () => {
       live = false;
       window.clearTimeout(timer);

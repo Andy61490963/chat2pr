@@ -159,7 +159,7 @@ export class SpecPlans {
     try {
       return await this.github.base({ ...project, base_branch: t.branch });
     } catch (e) {
-      if (e instanceof BranchUnavailable) return null;
+      if (e instanceof BranchUnavailable) throw new AppError(503, "目前無法確認分支是否存在或仍有存取權，請稍後重新檢查。");
       throw new AppError(503, "無法確認遠端分支版本，請稍後再試。");
     }
   }
@@ -237,10 +237,11 @@ export class SpecPlans {
     }
     if (p.status === "planning" && p.work_id) {
       const work = (
-        await c.query("SELECT status FROM tasks WHERE id=$1 FOR SHARE", [
+        await c.query("SELECT status,(SELECT (value->>'paused')::boolean FROM settings WHERE id=1) AS paused FROM tasks WHERE id=$1", [
           p.work_id,
         ])
       ).rows[0];
+      if (work) p.detail = work.status === "budget_wait" ? "等待額度恢復。" : work.status === "queued" ? (work.paused ? "系統暫停派工，規劃仍在排隊。" : "規劃工作排隊中。") : "正在執行唯讀規劃。";
       if (
         !work ||
         !["running", "queued", "budget_wait"].includes(work.status)
@@ -378,7 +379,7 @@ export class SpecPlans {
   }
   async change(id: string, a: z.infer<typeof action>, actor: string) {
     const prior = await this.find(id);
-    const oldHead = await this.head(prior.group_id, targetOf(prior));
+    const oldHead = a.action === "discard" ? prior.base_sha : await this.head(prior.group_id, targetOf(prior));
     const newHead =
       a.action === "retry" ? await this.head(prior.group_id, a.target) : null;
     const result = await this.db.transaction(async (c) => {
