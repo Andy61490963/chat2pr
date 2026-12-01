@@ -1503,3 +1503,21 @@ it('規劃預檢以轉換後圖片及完整請求計算，超量就保留清單'
     expect(await db.query('SELECT id FROM tasks')).toEqual([]);
   } finally {subscriptionLimits.requestBytes=original;}
 });
+it.each(['建立','捨棄'])('儲存庫遺失先鎖專案時，%s計畫不會占住群組阻止解除綁定',async operation=>{
+  const list=await seed(2);
+  const plan=operation==='捨棄'?await start(list.source):null;
+  const {markRepoMissing}=await import('../server/repo-missing.js');
+  const c=await db.pool.connect();
+  let pending:PromiseLike<{statusCode:number}>|undefined;
+  try {
+    await c.query('BEGIN');
+    const {rows:[{repo,pid}]}=await c.query('SELECT repo,pg_backend_pid() AS pid FROM projects WHERE id=$1 FOR UPDATE',[target.projectId]);
+    pending=plan?Promise.resolve(action(plan,{action:'discard'})):Promise.resolve(create(list.source));
+    await vi.waitFor(async()=>expect((await db.one<{blocked:boolean}>('SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))) AS blocked',[pid])).blocked).toBe(true));
+    await c.query("SET LOCAL lock_timeout='700ms'");
+    await markRepoMissing(c,repo,'missing');
+    await c.query('COMMIT');
+    expect([200,409]).toContain((await pending).statusCode);
+    expect((await db.one<{missing:boolean}>('SELECT repo_missing_at IS NOT NULL AS missing FROM projects WHERE id=$1',[target.projectId])).missing).toBe(true);
+  } finally {await c.query('ROLLBACK');c.release();await pending;}
+});

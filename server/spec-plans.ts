@@ -174,17 +174,18 @@ export class SpecPlans {
     }
   }
   private async lockTarget(c: DbClient, groupId: string, t: SpecPlan["target"]) {
-    const g = (
-      await c.query(
-        "SELECT enabled,binding_version FROM groups WHERE id=$1 FOR UPDATE",
-        [groupId],
-      )
-    ).rows[0];
+    // 儲存庫遺失先鎖專案再解除綁定，規劃須在取得群組鎖前等候專案。
     const p = (
       await c.query(
         `SELECT p.config_version FROM projects p JOIN group_projects gp ON gp.project_id=p.id
       WHERE gp.group_id=$1 AND gp.project_id=$2 AND p.enabled AND p.validated_at IS NOT NULL AND p.repo_missing_at IS NULL FOR SHARE OF p,gp`,
         [groupId, t.projectId],
+      )
+    ).rows[0];
+    const g = (
+      await c.query(
+        "SELECT enabled,binding_version FROM groups WHERE id=$1 FOR UPDATE",
+        [groupId],
       )
     ).rows[0];
     return (
