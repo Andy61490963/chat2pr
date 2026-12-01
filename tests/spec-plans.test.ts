@@ -1559,3 +1559,64 @@ it.each([
   expect.soft(await db.one('SELECT failure FROM spec_plans WHERE id=$1',[plan.id])).toMatchObject({failure:{code}});
   expect(JSON.stringify(result)).not.toContain('虛構琥珀內部路徑');
 });
+const planLockCases = ['建立','捨棄','清除衍生文字','刪除專案'].flatMap(plan =>
+  ['撤回','編輯','到期清理','儲存庫遺失'].flatMap(source => ['計畫先','來源先'].map(first => ({plan,source,first}))));
+it.each(planLockCases)('$plan 與 $source 的交易交錯：$first',async scenario=>{
+  const list=await seed(2);
+  await db.query("UPDATE messages SET received_at=now()-interval '2 days' WHERE id='spec'");
+  const draft=scenario.plan==='建立'?null:await start(list.source);
+  if(scenario.plan==='刪除專案') await db.query('DELETE FROM group_projects WHERE project_id=$1',[target.projectId]);
+  const planOperation=async()=>{
+    if(scenario.plan==='建立') return (await create(list.source)).statusCode;
+    if(scenario.plan==='捨棄') return (await action(draft!,{action:'discard'})).statusCode;
+    if(scenario.plan==='刪除專案') return (await app.inject({method:'DELETE',url:'/api/projects/'+target.projectId,headers})).statusCode;
+    await db.transaction(c=>c.query("UPDATE messages SET revoked=true,text=NULL WHERE id='extra'"));
+    return 200;
+  };
+  const sourceOperation=async()=>{
+    await db.transaction(async c=>{
+      switch(scenario.source){
+        case '撤回':await c.query("UPDATE messages SET revoked=true,text=NULL WHERE id='spec'");break;
+        case '編輯':await c.query("UPDATE messages SET text='修訂後的範例',content_revision=content_revision+1 WHERE id='spec'");break;
+        case '到期清理':{
+          await c.query(`UPDATE settings SET value=value||'{"retention_days":1}'::jsonb`);
+          const scoped=Object.create(db) as typeof db;
+          scoped.query=async(sql,params)=>(await c.query(sql,params)).rows;
+          await (await import('../server/maintenance.js')).cleanup(scoped);
+          break;
+        }
+        default:await (await import('../server/repo-missing.js')).markRepoMissing(c,'test/repo','missing');
+      }
+    });
+    return 200;
+  };
+  let entered!: (pid:number)=>void;
+  const enteredPromise=new Promise<number>(resolve=>{entered=resolve});
+  let release!: ()=>void;
+  const releasePromise=new Promise<void>(resolve=>{release=resolve});
+  const original=db.transaction.bind(db);
+  vi.spyOn(db,'transaction').mockImplementationOnce(fn=>original(async c=>{
+    const result=await fn(c);
+    entered((await c.query('SELECT pg_backend_pid() AS pid')).rows[0].pid);
+    await releasePromise;
+    return result;
+  }));
+  const [first,second]=scenario.first==='計畫先'?[planOperation,sourceOperation]:[sourceOperation,planOperation];
+  const pending=first();
+  let following:Promise<number>|undefined;
+  try {
+    const pid=await Promise.race([enteredPromise,pending.then(code=>{throw new Error('第一筆未持有交易，狀態 '+code)})]);
+    let settled=false;
+    following=second().finally(()=>{settled=true;});
+    await vi.waitFor(async()=>{
+      const {waiting}=await db.one<{waiting:boolean}>('SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))) AS waiting',[pid]);
+      expect(waiting||settled).toBe(true);
+    });
+  } finally {release();await pending;}
+  const codes=[await pending,await following!];
+  expect(codes[scenario.first==='計畫先'?1:0]).toBe(200);
+  expect([200,409]).toContain(codes[scenario.first==='計畫先'?0:1]);
+  if(scenario.plan==='刪除專案') expect(await db.one('SELECT project_id,status FROM spec_plans WHERE id=$1',[draft!.id])).toEqual({project_id:null,status:'discarded'});
+  if(scenario.plan==='清除衍生文字') expect(await db.one('SELECT draft_steps,adjustments,work_id FROM spec_plans WHERE id=$1',[draft!.id])).toEqual({draft_steps:[],adjustments:[],work_id:null});
+  expect(await db.query("SELECT id FROM runs")).toEqual([]);
+});
