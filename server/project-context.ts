@@ -16,16 +16,22 @@ export async function lockProjectForInvalidation(c: DbClient, id: string) {
   const affected = `SELECT group_id FROM group_projects WHERE project_id=$1
                     UNION SELECT group_id FROM tasks WHERE project_id=$1`;
   const groups = await c.query<{ id: string }>(
-    `SELECT g.id FROM groups g WHERE g.id IN (${affected}) ORDER BY g.id FOR NO KEY UPDATE OF g`, [id],
+    `SELECT g.id FROM groups g WHERE g.id IN (${affected}) ORDER BY g.id FOR NO KEY UPDATE OF g`,
+    [id],
   );
-  const project = (await c.query<Project>("SELECT * FROM projects WHERE id=$1 FOR UPDATE", [id])).rows[0];
+  const project = (
+    await c.query<Project>("SELECT * FROM projects WHERE id=$1 FOR UPDATE", [
+      id,
+    ])
+  ).rows[0];
   if (!project) throw new AppError(404, "找不到專案");
   // 專案鎖擋住新增外鍵。若等待期間已有新群組提交，交還給管理者重讀，避免逆序補鎖。
   const added = await c.query(
     `SELECT 1 FROM (${affected}) current_groups WHERE NOT (group_id=ANY($2::text[])) LIMIT 1`,
-    [id, groups.rows.map(group => group.id)],
+    [id, groups.rows.map((group) => group.id)],
   );
-  if (added.rowCount) throw new AppError(409, "專案所屬群組已變更，請重新整理後再儲存");
+  if (added.rowCount)
+    throw new AppError(409, "專案所屬群組已變更，請重新整理後再儲存");
   return project;
 }
 

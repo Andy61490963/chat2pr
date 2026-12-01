@@ -102,17 +102,25 @@ export async function createBaselineRepair(
 ) {
   return db.transaction(async (c) => {
     const group = await c.query<{ id: string }>(
-      "SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 FOR SHARE OF g", [id],
+      "SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 FOR SHARE OF g",
+      [id],
     );
     const project = await c.query<{ id: string }>(
-      "SELECT p.id FROM projects p JOIN tasks t ON t.project_id=p.id WHERE t.id=$1 FOR SHARE OF p", [id],
+      "SELECT p.id FROM projects p JOIN tasks t ON t.project_id=p.id WHERE t.id=$1 FOR SHARE OF p",
+      [id],
     );
     const parent = (
       await c.query<Task>("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", [id])
     ).rows[0];
     if (!parent) throw new AppError(404, "找不到任務");
-    if (parent.group_id !== group.rows[0]?.id || parent.project_id !== (project.rows[0]?.id ?? null))
-      throw new AppError(409, "任務的群組或專案已變更，請重新整理後再建立修復任務");
+    if (
+      parent.group_id !== group.rows[0]?.id ||
+      parent.project_id !== (project.rows[0]?.id ?? null)
+    )
+      throw new AppError(
+        409,
+        "任務的群組或專案已變更，請重新整理後再建立修復任務",
+      );
     const failure = parseFailure(parent.last_error);
     if (
       parent.status !== "failed" ||

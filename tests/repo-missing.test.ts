@@ -1,4 +1,8 @@
-import { withTransactionOrder, expectNoWriteTransaction, waitForBlockedStatement } from "./transaction-order.js";
+import {
+  withTransactionOrder,
+  expectNoWriteTransaction,
+  waitForBlockedStatement,
+} from "./transaction-order.js";
 import {
   afterAll,
   afterEach,
@@ -98,12 +102,17 @@ const webhook = (app: Awaited<ReturnType<typeof buildApp>>) => {
 describe("儲存庫找不到時先停用並記下原狀", () => {
   it("儲存庫版本由身分與遺失狀態決定，重跑遷移與指定版本都不能覆寫", async () => {
     const id = await fixture();
-    const version = () => db.one("SELECT repo_revision FROM projects WHERE id=$1", [id]);
+    const version = () =>
+      db.one("SELECT repo_revision FROM projects WHERE id=$1", [id]);
     expect(await version()).toEqual({ repo_revision: 1 });
     for (const [assignment, expected] of [
-      ["repo_id=17", 1], ["description='補充說明',repo_revision=77", 1],
-      ["repo_id=18", 2], ["repo_missing_at=now()", 3], ["repo_missing_at=now()", 3],
-      ["repo_missing_at=NULL", 4], ["repo='example/renamed',repo_revision=1", 5],
+      ["repo_id=17", 1],
+      ["description='補充說明',repo_revision=77", 1],
+      ["repo_id=18", 2],
+      ["repo_missing_at=now()", 3],
+      ["repo_missing_at=now()", 3],
+      ["repo_missing_at=NULL", 4],
+      ["repo='example/renamed',repo_revision=1", 5],
     ] as const) {
       await db.query(`UPDATE projects SET ${assignment} WHERE id=$1`, [id]);
       expect(await version()).toEqual({ repo_revision: expected });
@@ -113,52 +122,98 @@ describe("儲存庫找不到時先停用並記下原狀", () => {
     expect(await version()).toEqual({ repo_revision: 5 });
   });
   it("建立與編輯專案時表單無法指定儲存庫版本", async () => {
-    const template=await project(await fixture());
-    const app=await buildApp(db);
-    const headers=await session();
-    vi.spyOn(GitHub.prototype,"installation").mockResolvedValue(17);
-    const payload={...template,repo:"example/version",enabled:false,repo_revision:34};
+    const template = await project(await fixture());
+    const app = await buildApp(db);
+    const headers = await session();
+    vi.spyOn(GitHub.prototype, "installation").mockResolvedValue(17);
+    const payload = {
+      ...template,
+      repo: "example/version",
+      enabled: false,
+      repo_revision: 34,
+    };
     try {
-      const created=await app.inject({method:"POST",url:"/api/projects",headers,payload});
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/projects",
+        headers,
+        payload,
+      });
       expect(created.statusCode).toBe(200);
-      const id=created.json().id;
+      const id = created.json().id;
       expect(created.json().repo_revision).toBe(1);
-      const edited=await app.inject({method:"PUT",url:`/api/projects/${id}`,headers,payload:{...payload,repo_revision:-2}});
+      const edited = await app.inject({
+        method: "PUT",
+        url: `/api/projects/${id}`,
+        headers,
+        payload: { ...payload, repo_revision: -2 },
+      });
       expect(edited.statusCode).toBe(200);
       expect(edited.json().repo_revision).toBe(1);
-      const changed = await withTransactionOrder(() => app.inject({method:"PUT",url:`/api/projects/${id}`,headers,
-        payload:{...payload,base_branch:"example",repo_revision:-2}}),
-        /FROM groups g .*FOR NO KEY UPDATE OF g/i, /UPDATE projects SET name=/i);
+      const changed = await withTransactionOrder(
+        () =>
+          app.inject({
+            method: "PUT",
+            url: `/api/projects/${id}`,
+            headers,
+            payload: { ...payload, base_branch: "example", repo_revision: -2 },
+          }),
+        /FROM groups g .*FOR NO KEY UPDATE OF g/i,
+        /UPDATE projects SET name=/i,
+      );
       expect(changed.statusCode).toBe(200);
       expect(changed.json().repo_revision).toBe(1);
-      const deleted = await withTransactionOrder(() => app.inject({method:"DELETE",url:`/api/projects/${id}`,headers}),
-        /FROM groups g .*FOR NO KEY UPDATE OF g/i, /FROM projects .*FOR UPDATE/i);
+      const deleted = await withTransactionOrder(
+        () =>
+          app.inject({ method: "DELETE", url: `/api/projects/${id}`, headers }),
+        /FROM groups g .*FOR NO KEY UPDATE OF g/i,
+        /FROM projects .*FOR UPDATE/i,
+      );
       expect(deleted.statusCode).toBe(200);
-    } finally { await app.close(); }
+    } finally {
+      await app.close();
+    }
   });
   it("舊專案第一次遷移取得預設版本，重新遷移保留已增加的版本", async () => {
     const id = await fixture();
-    const sql=await readFile(new URL("../server/schema.sql", import.meta.url),"utf8");
-    await db.transaction(async c => {
+    const sql = await readFile(
+      new URL("../server/schema.sql", import.meta.url),
+      "utf8",
+    );
+    await db.transaction(async (c) => {
       await c.query("ALTER TABLE projects DROP COLUMN repo_revision");
       await c.query(sql);
-      expect((await c.query("SELECT repo_revision FROM projects WHERE id=$1",[id])).rows).toEqual([{repo_revision:1}]);
-      await c.query("UPDATE projects SET repo='example/new' WHERE id=$1",[id]);
+      expect(
+        (await c.query("SELECT repo_revision FROM projects WHERE id=$1", [id]))
+          .rows,
+      ).toEqual([{ repo_revision: 1 }]);
+      await c.query("UPDATE projects SET repo='example/new' WHERE id=$1", [id]);
       await c.query(sql);
-      expect((await c.query("SELECT repo_revision FROM projects WHERE id=$1",[id])).rows).toEqual([{repo_revision:2}]);
+      expect(
+        (await c.query("SELECT repo_revision FROM projects WHERE id=$1", [id]))
+          .rows,
+      ).toEqual([{ repo_revision: 2 }]);
     });
   });
-  it.each(["遺失", "接回"])("更新說明不影響同時盤點的%s結果", async transition => {
-    const id = await fixture();
-    if (transition === "接回") await syncProjectRepos(db, gone);
-    await syncProjectRepos(db, { locateRepo: async repo => {
-      await expectNoWriteTransaction();
-      await db.query("UPDATE projects SET description='新說明' WHERE id=$1", [id]);
-      return transition === "遺失" ? null : { id: 17, full_name: repo };
-    } });
-    expect((await project(id)).enabled).toBe(transition === "接回");
-    expect(await bindings()).toHaveLength(transition === "接回" ? 1 : 0);
-  });
+  it.each(["遺失", "接回"])(
+    "更新說明不影響同時盤點的%s結果",
+    async (transition) => {
+      const id = await fixture();
+      if (transition === "接回") await syncProjectRepos(db, gone);
+      await syncProjectRepos(db, {
+        locateRepo: async (repo) => {
+          await expectNoWriteTransaction();
+          await db.query(
+            "UPDATE projects SET description='新說明' WHERE id=$1",
+            [id],
+          );
+          return transition === "遺失" ? null : { id: 17, full_name: repo };
+        },
+      });
+      expect((await project(id)).enabled).toBe(transition === "接回");
+      expect(await bindings()).toHaveLength(transition === "接回" ? 1 : 0);
+    },
+  );
   it("解除一個專案的綁定，只讓同群組的舊核准失效", async () => {
     const lost = await fixture();
     const other = await db.one<{ id: string }>(
@@ -251,21 +306,34 @@ describe("儲存庫找不到時先停用並記下原狀", () => {
     const id = await fixture();
     await task(id, "running", "started");
     await task(id, "queued", "waiting");
-    await withTransactionOrder(() => syncProjectRepos(db, gone),
+    await withTransactionOrder(
+      () => syncProjectRepos(db, gone),
       /LOCK TABLE group_projects IN SHARE ROW EXCLUSIVE MODE/i,
       /SELECT gp.group_id FROM group_projects .*jsonb_array_elements_text\(p.repo_missing_state->'groups'\).*SELECT t.group_id FROM tasks .*ORDER BY g.id FOR NO KEY UPDATE OF g/i,
-      /FROM projects .*FOR UPDATE/i);
-    expect(await db.query("SELECT status,approved_version,project_id FROM tasks")).toEqual(Array(2).fill({status:"awaiting_approval",approved_version:null,project_id:null}));
+      /FROM projects .*FOR UPDATE/i,
+    );
+    expect(
+      await db.query("SELECT status,approved_version,project_id FROM tasks"),
+    ).toEqual(
+      Array(2).fill({
+        status: "awaiting_approval",
+        approved_version: null,
+        project_id: null,
+      }),
+    );
     expect((await notices())[0].text).toContain("2 個待處理或執行中的任務");
   });
 
   it("盤點未改變的儲存庫時不占用綁定表或群組列", async () => {
-    const id=await fixture();
-    await syncProjectRepos(db,here);
-    const tx=vi.spyOn(db,"transaction");
-    await syncProjectRepos(db,here);
+    const id = await fixture();
+    await syncProjectRepos(db, here);
+    const tx = vi.spyOn(db, "transaction");
+    await syncProjectRepos(db, here);
     expect(tx).not.toHaveBeenCalled();
-    expect(await project(id)).toMatchObject({enabled:true,repo_missing_at:null});
+    expect(await project(id)).toMatchObject({
+      enabled: true,
+      repo_missing_at: null,
+    });
   });
 
   it("GitHub 暫時查不到不算找不到", async () => {
@@ -321,9 +389,12 @@ describe("儲存庫接回後照原狀復原", () => {
     const id = await fixture();
     const queued = await task(id, "queued", "q");
     await syncProjectRepos(db, gone);
-    await withTransactionOrder(() => syncProjectRepos(db, here),
+    await withTransactionOrder(
+      () => syncProjectRepos(db, here),
       /LOCK TABLE group_projects IN SHARE ROW EXCLUSIVE MODE/i,
-      /FROM groups g .*ORDER BY g.id FOR NO KEY UPDATE OF g/i, /FROM projects .*FOR UPDATE/i);
+      /FROM groups g .*ORDER BY g.id FOR NO KEY UPDATE OF g/i,
+      /FROM projects .*FOR UPDATE/i,
+    );
     await syncProjectRepos(db, here);
 
     const p = await project(id);
@@ -442,113 +513,222 @@ describe("儲存庫接回後照原狀復原", () => {
 
 describe("GitHub Webhook", () => {
   it.each([
-    ["說明", "description='更新範例說明'"], ["權限", "full_access=NOT full_access"],
-    ["編號", "repo_id=17"], ["排隊", "validation_error=NULL"],
-  ])("移除存取權的查詢期間修改%s，仍立即停用且重送不重複通知", async (_label, edit) => {
-    const id = await fixture();
-    const app = await buildApp(db);
-    const payload = { action: "removed", repositories_removed: [{id: 17, full_name: "test/repo"}] };
-    locate(null).mockImplementation(async () => {
-      await expectNoWriteTransaction();
-      await db.query(`UPDATE projects SET ${edit} WHERE id=$1`, [id]);
-      return null;
-    });
-    try {
-      for (let i=0; i<2; i++) {
-        const response = await webhook(app)("installation_repositories", payload);
+    ["說明", "description='更新範例說明'"],
+    ["權限", "full_access=NOT full_access"],
+    ["編號", "repo_id=17"],
+    ["排隊", "validation_error=NULL"],
+  ])(
+    "移除存取權的查詢期間修改%s，仍立即停用且重送不重複通知",
+    async (_label, edit) => {
+      const id = await fixture();
+      const app = await buildApp(db);
+      const payload = {
+        action: "removed",
+        repositories_removed: [{ id: 17, full_name: "test/repo" }],
+      };
+      locate(null).mockImplementation(async () => {
+        await expectNoWriteTransaction();
+        await db.query(`UPDATE projects SET ${edit} WHERE id=$1`, [id]);
+        return null;
+      });
+      try {
+        for (let i = 0; i < 2; i++) {
+          const response = await webhook(app)(
+            "installation_repositories",
+            payload,
+          );
+          expect(response.statusCode).toBe(200);
+        }
+        expect(await project(id)).toMatchObject({
+          enabled: false,
+          validated_at: null,
+          repo_missing_at: expect.anything(),
+        });
+        expect(await bindings()).toHaveLength(0);
+        expect(await notices()).toHaveLength(1);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it.each(["移除", "搬家"])(
+    "查詢期間接回儲存庫，Webhook 較早的%s結果作廢",
+    async (change) => {
+      const id = await fixture();
+      await syncProjectRepos(db, at("test/repo", 17));
+      const app = await buildApp(db);
+      locate(null).mockImplementation(async () => {
+        await syncProjectRepos(db, gone);
+        await syncProjectRepos(db, at("test/repo", 17));
+        return change === "移除" ? null : { id: 17, full_name: "example/old" };
+      });
+      try {
+        const response = await webhook(app)("installation_repositories", {
+          action: "removed",
+          repositories_removed: [{ id: 17, full_name: "test/repo" }],
+        });
         expect(response.statusCode).toBe(200);
+        expect(await project(id)).toMatchObject({
+          enabled: true,
+          repo: "test/repo",
+          repo_missing_at: null,
+        });
+        expect(await bindings()).toHaveLength(1);
+        expect(await notices()).toHaveLength(1);
+        expect(await notices("repo_found")).toHaveLength(1);
+      } finally {
+        await app.close();
       }
-      expect(await project(id)).toMatchObject({ enabled: false, validated_at: null, repo_missing_at: expect.anything() });
-      expect(await bindings()).toHaveLength(0);
-      expect(await notices()).toHaveLength(1);
-    } finally { await app.close(); }
-  });
+    },
+  );
 
-  it.each(["移除","搬家"])("查詢期間接回儲存庫，Webhook 較早的%s結果作廢", async change => {
-    const id=await fixture();
-    await syncProjectRepos(db, at("test/repo",17));
-    const app=await buildApp(db);
-    locate(null).mockImplementation(async () => {
-      await syncProjectRepos(db, gone);
-      await syncProjectRepos(db, at("test/repo",17));
-      return change==="移除" ? null : {id:17, full_name:"example/old"};
-    });
-    try {
-      const response=await webhook(app)("installation_repositories", {action:"removed",repositories_removed:[{id:17,full_name:"test/repo"}]});
-      expect(response.statusCode).toBe(200);
-      expect(await project(id)).toMatchObject({enabled:true,repo:"test/repo",repo_missing_at:null});
-      expect(await bindings()).toHaveLength(1);
-      expect(await notices()).toHaveLength(1);
-      expect(await notices("repo_found")).toHaveLength(1);
-    } finally { await app.close(); }
-  });
+  it.each(["刪除", "移除存取權"])(
+    "收到另一個已知儲存庫的舊%s事件，保留現在使用同名路徑的專案",
+    async (event) => {
+      const id = await fixture();
+      await syncProjectRepos(db, at("test/repo", 21));
+      const app = await buildApp(db);
+      const lookup = locate(null);
+      try {
+        const repo = { id: 17, full_name: "test/repo" };
+        const response =
+          event === "刪除"
+            ? await webhook(app)("repository", {
+                action: "deleted",
+                repository: repo,
+              })
+            : await webhook(app)("installation_repositories", {
+                action: "removed",
+                repositories_removed: [repo],
+              });
+        expect(response.statusCode).toBe(200);
+        expect(await project(id)).toMatchObject({
+          enabled: true,
+          repo_missing_at: null,
+        });
+        expect(await bindings()).toHaveLength(1);
+        expect(await notices()).toHaveLength(0);
+        expect(lookup).not.toHaveBeenCalled();
+      } finally {
+        await app.close();
+      }
+    },
+  );
 
-  it.each(["刪除","移除存取權"])("收到另一個已知儲存庫的舊%s事件，保留現在使用同名路徑的專案", async event => {
-    const id=await fixture();
-    await syncProjectRepos(db,at("test/repo",21));
-    const app=await buildApp(db);
-    const lookup=locate(null);
-    try {
-      const repo={id:17,full_name:"test/repo"};
-      const response=event==="刪除"
-        ? await webhook(app)("repository",{action:"deleted",repository:repo})
-        : await webhook(app)("installation_repositories",{action:"removed",repositories_removed:[repo]});
-      expect(response.statusCode).toBe(200);
-      expect(await project(id)).toMatchObject({enabled:true,repo_missing_at:null});
-      expect(await bindings()).toHaveLength(1);
-      expect(await notices()).toHaveLength(0);
-      expect(lookup).not.toHaveBeenCalled();
-    } finally { await app.close(); }
-  });
-
-  it.each(["單一","批次"])("%s事件等候最後一個群組時，專案仍可由別的交易鎖定", async size => {
-    const a = await fixture();
-    const b = (await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id")).id;
-    await db.query("INSERT INTO groups(id,name) VALUES('group-z','第二範例群組')");
-    await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-z',$1)", [b]);
-    const ordered = size === "批次" ? [a,b].sort() : [a];
-    const lastGroup = ordered.at(-1) === b ? "group-z" : "group-a";
-    const app = await buildApp(db);
-    const gate = await db.pool.connect();
-    const remove = () => webhook(app)("installation_repositories",{action:"removed",repositories_removed:
-      (size === "批次" ? ["example/second","test/repo"] : ["test/repo"]).map(full_name => ({full_name}))}).then(r=>r.statusCode);
-    locate(null);
-    let result: Promise<number> | undefined;
-    try {
-      await gate.query("BEGIN");
-      const {rows:[owner]} = await gate.query("SELECT pg_backend_pid() AS pid FROM groups WHERE id=$1 FOR UPDATE",[lastGroup]);
-      result = remove();
-      await waitForBlockedStatement(owner.pid,/FROM groups g/);
-      expect(await db.query("SELECT id FROM projects WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE SKIP LOCKED",[ordered]))
-        .toEqual(ordered.map(id=>({id})));
-    } finally {
-      try { await gate.query("ROLLBACK"); } finally {gate.release();}
-      try {await result;} finally {await app.close();}
-    }
-    expect(await result).toBe(200);
-    expect(await db.query("SELECT id FROM projects WHERE NOT enabled AND repo_missing_at IS NOT NULL ORDER BY id")).toEqual(ordered.map(id=>({id})));
-    expect(await notices()).toHaveLength(ordered.length);
-  });
+  it.each(["單一", "批次"])(
+    "%s事件等候最後一個群組時，專案仍可由別的交易鎖定",
+    async (size) => {
+      const a = await fixture();
+      const b = (
+        await db.one<{ id: string }>(
+          "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id",
+        )
+      ).id;
+      await db.query(
+        "INSERT INTO groups(id,name) VALUES('group-z','第二範例群組')",
+      );
+      await db.query(
+        "INSERT INTO group_projects(group_id,project_id) VALUES('group-z',$1)",
+        [b],
+      );
+      const ordered = size === "批次" ? [a, b].sort() : [a];
+      const lastGroup = ordered.at(-1) === b ? "group-z" : "group-a";
+      const app = await buildApp(db);
+      const gate = await db.pool.connect();
+      const remove = () =>
+        webhook(app)("installation_repositories", {
+          action: "removed",
+          repositories_removed: (size === "批次"
+            ? ["example/second", "test/repo"]
+            : ["test/repo"]
+          ).map((full_name) => ({ full_name })),
+        }).then((r) => r.statusCode);
+      locate(null);
+      let result: Promise<number> | undefined;
+      try {
+        await gate.query("BEGIN");
+        const {
+          rows: [owner],
+        } = await gate.query(
+          "SELECT pg_backend_pid() AS pid FROM groups WHERE id=$1 FOR UPDATE",
+          [lastGroup],
+        );
+        result = remove();
+        await waitForBlockedStatement(owner.pid, /FROM groups g/);
+        expect(
+          await db.query(
+            "SELECT id FROM projects WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE SKIP LOCKED",
+            [ordered],
+          ),
+        ).toEqual(ordered.map((id) => ({ id })));
+      } finally {
+        try {
+          await gate.query("ROLLBACK");
+        } finally {
+          gate.release();
+        }
+        try {
+          await result;
+        } finally {
+          await app.close();
+        }
+      }
+      expect(await result).toBe(200);
+      expect(
+        await db.query(
+          "SELECT id FROM projects WHERE NOT enabled AND repo_missing_at IS NOT NULL ORDER BY id",
+        ),
+      ).toEqual(ordered.map((id) => ({ id })));
+      expect(await notices()).toHaveLength(ordered.length);
+    },
+  );
   it("整批查詢後舊名稱由另一個專案使用，只處理當初查到的專案", async () => {
-    const first=await fixture();
-    const second=await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id");
-    let replacement:string|undefined;
-    locate(null).mockImplementation(async repo=>{
-      if(repo==="test/repo") {
-        await db.query("UPDATE projects SET repo='example/moved' WHERE id=$1",[first]);
-        replacement=(await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例丙','test/repo',true,now()) RETURNING id")).id;
+    const first = await fixture();
+    const second = await db.one<{ id: string }>(
+      "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id",
+    );
+    let replacement: string | undefined;
+    locate(null).mockImplementation(async (repo) => {
+      if (repo === "test/repo") {
+        await db.query("UPDATE projects SET repo='example/moved' WHERE id=$1", [
+          first,
+        ]);
+        replacement = (
+          await db.one<{ id: string }>(
+            "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例丙','test/repo',true,now()) RETURNING id",
+          )
+        ).id;
       }
       return null;
     });
-    const app=await buildApp(db);
+    const app = await buildApp(db);
     try {
-      const res=await webhook(app)("installation_repositories",{action:"removed",repositories_removed:[{full_name:"test/repo"},{full_name:"example/second"}]});
+      const res = await webhook(app)("installation_repositories", {
+        action: "removed",
+        repositories_removed: [
+          { full_name: "test/repo" },
+          { full_name: "example/second" },
+        ],
+      });
       expect(res.statusCode).toBe(200);
-      expect(await project(first)).toMatchObject({enabled:true,repo:"example/moved"});
-      expect(await project(replacement!)).toMatchObject({enabled:true,repo:"test/repo",repo_missing_at:null});
-      expect(await project(second.id)).toMatchObject({enabled:false,repo_missing_at:expect.anything()});
+      expect(await project(first)).toMatchObject({
+        enabled: true,
+        repo: "example/moved",
+      });
+      expect(await project(replacement!)).toMatchObject({
+        enabled: true,
+        repo: "test/repo",
+        repo_missing_at: null,
+      });
+      expect(await project(second.id)).toMatchObject({
+        enabled: false,
+        repo_missing_at: expect.anything(),
+      });
       expect(await notices()).toHaveLength(1);
-    } finally { await app.close(); }
+    } finally {
+      await app.close();
+    }
   });
 
   it("儲存庫刪除或 App 被移出時立即處理，其他 deleted 事件不受影響", async () => {
@@ -680,9 +860,17 @@ describe("管理 API", () => {
     const remove = () =>
       app.inject({ method: "DELETE", url: `/api/projects/${id}`, headers });
     expect((await remove()).statusCode).toBe(409);
-    const allowed = await withTransactionOrder(() => app.inject({
-      method:"PUT",url:"/api/groups/group-a",headers,payload:{name:"範例群組",enabled:true,project_ids:[id]},
-    }), /LOCK TABLE group_projects IN ROW EXCLUSIVE MODE/i, /FROM groups WHERE id=\$1 FOR UPDATE/i);
+    const allowed = await withTransactionOrder(
+      () =>
+        app.inject({
+          method: "PUT",
+          url: "/api/groups/group-a",
+          headers,
+          payload: { name: "範例群組", enabled: true, project_ids: [id] },
+        }),
+      /LOCK TABLE group_projects IN ROW EXCLUSIVE MODE/i,
+      /FROM groups WHERE id=\$1 FOR UPDATE/i,
+    );
     expect(allowed.statusCode).toBe(200);
 
     await syncProjectRepos(db, gone);
@@ -712,21 +900,35 @@ describe("管理 API", () => {
 
   it("清除舊專案時會等候沒有綁定但仍有歷史任務的群組", async () => {
     const id = await fixture();
-    await db.query("DELETE FROM group_projects WHERE project_id=$1",[id]);
-    const history=await task(id,"merged","history",5);
-    const app=await buildApp(db);
-    const headers=await session();
-    const gate=await db.pool.connect();
+    await db.query("DELETE FROM group_projects WHERE project_id=$1", [id]);
+    const history = await task(id, "merged", "history", 5);
+    const app = await buildApp(db);
+    const headers = await session();
+    const gate = await db.pool.connect();
     let removal: Promise<number> | undefined;
     try {
       await gate.query("BEGIN");
-      const {rows:[owner]}=await gate.query("SELECT pg_backend_pid() pid FROM groups WHERE id='group-a' FOR SHARE");
-      removal=app.inject({method:"DELETE",url:`/api/projects/${id}`,headers}).then(r=>r.statusCode);
-      await waitForBlockedStatement(owner.pid,/FROM groups g/);
-      expect(await db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT",[id])).toEqual([{id}]);
+      const {
+        rows: [owner],
+      } = await gate.query(
+        "SELECT pg_backend_pid() pid FROM groups WHERE id='group-a' FOR SHARE",
+      );
+      removal = app
+        .inject({ method: "DELETE", url: `/api/projects/${id}`, headers })
+        .then((r) => r.statusCode);
+      await waitForBlockedStatement(owner.pid, /FROM groups g/);
+      expect(
+        await db.query(
+          "SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT",
+          [id],
+        ),
+      ).toEqual([{ id }]);
       await gate.query("COMMIT");
       expect(await removal).toBe(200);
-      expect(await statusOf(history.id)).toMatchObject({status:"merged",project_id:null});
+      expect(await statusOf(history.id)).toMatchObject({
+        status: "merged",
+        project_id: null,
+      });
     } finally {
       await gate.query("ROLLBACK");
       gate.release();
@@ -859,11 +1061,21 @@ describe("管理 API", () => {
       return { id: 1, full_name: "test/repo" };
     });
     try {
-      const res = await app.inject({method:"POST",url:`/api/projects/${id}/validate`,headers});
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/projects/${id}/validate`,
+        headers,
+      });
       expect(res.statusCode).toBe(202);
-      expect(await project(id)).toMatchObject({enabled:false,repo_missing_at:expect.anything(),validation_error:expect.stringContaining("找不到")});
+      expect(await project(id)).toMatchObject({
+        enabled: false,
+        repo_missing_at: expect.anything(),
+        validation_error: expect.stringContaining("找不到"),
+      });
       expect(await bindings()).toHaveLength(0);
-    } finally { await app.close(); }
+    } finally {
+      await app.close();
+    }
   });
 
   it("「重新檢查」先找儲存庫的新位置，找到就接回再排程驗證", async () => {

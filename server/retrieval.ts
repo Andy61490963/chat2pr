@@ -148,8 +148,14 @@ export class Retrieval {
       const vector = row.content === null ? undefined : vectors[i++];
       await this.db.transaction(async (c) => {
         // 一次只持有一筆來源的外鍵鎖，避免跨群組等候；推論已在交易外完成。
-        if (row.group_id) await c.query("SELECT id FROM groups WHERE id=$1 FOR KEY SHARE", [row.group_id]);
-        if (row.project_id) await c.query("SELECT id FROM projects WHERE id=$1 FOR KEY SHARE", [row.project_id]);
+        if (row.group_id)
+          await c.query("SELECT id FROM groups WHERE id=$1 FOR KEY SHARE", [
+            row.group_id,
+          ]);
+        if (row.project_id)
+          await c.query("SELECT id FROM projects WHERE id=$1 FOR KEY SHARE", [
+            row.project_id,
+          ]);
         // 移動中的來源留給下一次重讀；已到期或已刪除的同一張票可以清除。
         await c.query(
           `WITH source AS MATERIALIZED (SELECT kind,ref_id,group_id,project_id,left(content,20000) AS content
@@ -163,8 +169,14 @@ export class Retrieval {
           [
             row.kind,
             row.ref_id,
-            row.ticket, row.group_id, row.project_id, row.content, vector ? JSON.stringify(vector) : null,
-            row.kind === "outcome" && row.content !== null ? outcomeSummary(row.content) : null,
+            row.ticket,
+            row.group_id,
+            row.project_id,
+            row.content,
+            vector ? JSON.stringify(vector) : null,
+            row.kind === "outcome" && row.content !== null
+              ? outcomeSummary(row.content)
+              : null,
           ],
         );
       });

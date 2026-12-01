@@ -76,24 +76,41 @@ it("封存檔傳輸錯誤可見且不公開未完成索引", async () => {
     [],
   );
 });
-it.each(["索引","盤點"])("儲存庫索引與盤點交錯，%s先開始，接回後能重建同一版索引", async first => {
-  const p = await loadProject(await fixture());
-  await on();
-  const gh = new GitHub();
-  gh.archive = async () => tar({ "src/example.ts": "範例報表" });
-  await scheduleRepoIndex(db, p, "sample");
-  const save = () => new RepoIndexer(db, gh, model).work();
-  const loss = () => syncProjectRepos(db, { locateRepo: async () => null });
-  const pair = first === "索引" ? [save, loss] as const : [loss, save] as const;
-  await queuedAt("SELECT id FROM projects WHERE id=$1 FOR UPDATE", p.id, pair[0], pair[1]);
-  expect((await loadProject(p.id)).repo_missing_at).toBeTruthy();
-  expect(await db.query("SELECT id FROM embeddings WHERE kind='repo'")).toEqual([]);
-  expect(await db.query("SELECT id FROM notifications WHERE kind='repo_missing'")).toHaveLength(1);
-  await syncProjectRepos(db, { locateRepo: async () => ({id:17, full_name:p.repo}) });
-  await scheduleRepoIndex(db, await loadProject(p.id), "sample");
-  await save();
-  expect(await db.query("SELECT sha,path FROM embeddings WHERE kind='repo'")).toEqual([{sha:"sample",path:"src/example.ts"}]);
-});
+it.each(["索引", "盤點"])(
+  "儲存庫索引與盤點交錯，%s先開始，接回後能重建同一版索引",
+  async (first) => {
+    const p = await loadProject(await fixture());
+    await on();
+    const gh = new GitHub();
+    gh.archive = async () => tar({ "src/example.ts": "範例報表" });
+    await scheduleRepoIndex(db, p, "sample");
+    const save = () => new RepoIndexer(db, gh, model).work();
+    const loss = () => syncProjectRepos(db, { locateRepo: async () => null });
+    const pair =
+      first === "索引" ? ([save, loss] as const) : ([loss, save] as const);
+    await queuedAt(
+      "SELECT id FROM projects WHERE id=$1 FOR UPDATE",
+      p.id,
+      pair[0],
+      pair[1],
+    );
+    expect((await loadProject(p.id)).repo_missing_at).toBeTruthy();
+    expect(
+      await db.query("SELECT id FROM embeddings WHERE kind='repo'"),
+    ).toEqual([]);
+    expect(
+      await db.query("SELECT id FROM notifications WHERE kind='repo_missing'"),
+    ).toHaveLength(1);
+    await syncProjectRepos(db, {
+      locateRepo: async () => ({ id: 17, full_name: p.repo }),
+    });
+    await scheduleRepoIndex(db, await loadProject(p.id), "sample");
+    await save();
+    expect(
+      await db.query("SELECT sha,path FROM embeddings WHERE kind='repo'"),
+    ).toEqual([{ sha: "sample", path: "src/example.ts" }]);
+  },
+);
 
 it("只取允許的文字檔、保留行號與重疊，專案達上限時仍保留後面檔案", async () => {
   const lines = Array.from({ length: 60 }, (_, i) =>
@@ -334,7 +351,12 @@ it("索引只公開完整的指定版本；相同基底不重建，失敗可重�
   expect(gh.archive).not.toHaveBeenCalled();
   await on();
   await scheduleRepoIndex(db, p, "v1");
-  await withTransactionOrder(() => indexer.work(), /FROM projects .*FOR KEY SHARE/i, /FROM repo_indexes .*FOR UPDATE/i, /INSERT INTO embeddings/i);
+  await withTransactionOrder(
+    () => indexer.work(),
+    /FROM projects .*FOR KEY SHARE/i,
+    /FROM repo_indexes .*FOR UPDATE/i,
+    /INSERT INTO embeddings/i,
+  );
   await scheduleRepoIndex(db, p, "v1");
   await indexer.work();
   expect(gh.archive).toHaveBeenCalledTimes(1);

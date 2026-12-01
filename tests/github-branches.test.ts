@@ -32,14 +32,24 @@ function provider(handle: (url: URL) => Response) {
   github.client = async () => api;
   return { github, requests };
 }
-it.each([200,404])("已有發布回條時依編號查回原 PR，遠端狀態 %i", async status => {
-  const {github,requests} = provider(url => url.pathname.endsWith("/pulls/7")
-    ? Response.json(status === 200 ? {number:7} : {message:"找不到"}, {status})
-    : Response.json([{number:8}]));
-  const pr = await github.findPr(project,"sample",7);
-  expect(pr?.number).toBe(status === 200 ? 7 : undefined);
-  expect(requests.map(url => new URL(url).pathname)).toEqual(["/repos/test/repo/pulls/7"]);
-});
+it.each([200, 404])(
+  "已有發布回條時依編號查回原 PR，遠端狀態 %i",
+  async (status) => {
+    const { github, requests } = provider((url) =>
+      url.pathname.endsWith("/pulls/7")
+        ? Response.json(
+            status === 200 ? { number: 7 } : { message: "找不到" },
+            { status },
+          )
+        : Response.json([{ number: 8 }]),
+    );
+    const pr = await github.findPr(project, "sample", 7);
+    expect(pr?.number).toBe(status === 200 ? 7 : undefined);
+    expect(requests.map((url) => new URL(url).pathname)).toEqual([
+      "/repos/test/repo/pulls/7",
+    ]);
+  },
+);
 
 it("分頁讀取真實分支與遠端預設，含斜線分支以分支 API 固定 commit", async () => {
   const { github, requests } = provider((url) => {

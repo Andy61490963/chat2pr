@@ -39,7 +39,11 @@ import {
 } from "./image-context.js";
 import { recordContextEvidence } from "./task-context.js";
 import { scheduleRepoIndex } from "./repo-index.js";
-import { checkLostPublication, lockRepoGroups, validatedWhileMissing } from "./repo-missing.js";
+import {
+  checkLostPublication,
+  lockRepoGroups,
+  validatedWhileMissing,
+} from "./repo-missing.js";
 import { GitHub, BranchUnavailable } from "./github.js";
 import { Line } from "./line.js";
 import { config, secrets, token } from "./config.js";
@@ -168,10 +172,16 @@ export class ValidationPhaseError extends Error {
 }
 
 function transientDatabaseError(error: unknown) {
-  if (!(error instanceof Error) || error instanceof ValidationPhaseError) return false;
+  if (!(error instanceof Error) || error instanceof ValidationPhaseError)
+    return false;
   // pg 的連線在查詢中斷開時可能沒有 SQLSTATE。
   if (error.message === "Connection terminated unexpectedly") return true;
-  return "code" in error && /^(?:40P01|40001|08[0-9A-Z]{3}|57P0[123]|ECONNRESET|ECONNREFUSED|EPIPE)$/.test(String(error.code));
+  return (
+    "code" in error &&
+    /^(?:40P01|40001|08[0-9A-Z]{3}|57P0[123]|ECONNRESET|ECONNREFUSED|EPIPE)$/.test(
+      String(error.code),
+    )
+  );
 }
 export function isTransientValidationFailure(error: unknown) {
   if (transientDatabaseError(error)) return true;
@@ -662,7 +672,14 @@ export class Execution {
     const lock = await this.db.pool.connect();
     const lockName = `validate:${project.id}`;
     let acquired: boolean;
-    let state: { locked: boolean; repo_revision: number; row_revision: string; enabled: boolean; valid: boolean; missing: boolean };
+    let state: {
+      locked: boolean;
+      repo_revision: number;
+      row_revision: string;
+      enabled: boolean;
+      valid: boolean;
+      missing: boolean;
+    };
     try {
       // 以取得驗證鎖當下的專案狀態決定如何保存結果及是否自動啟用。
       const { rows } = await lock.query(
@@ -913,7 +930,10 @@ export class Execution {
               plan
                 ? verificationLabel(plan).status
                 : "手動指令執行完成；測試範圍依指令設定",
-              project.repo, state.repo_revision, state.valid, state.row_revision,
+              project.repo,
+              state.repo_revision,
+              state.valid,
+              state.row_revision,
             ],
           )
         ).rows[0] as Project | undefined;
@@ -925,13 +945,19 @@ export class Execution {
     } catch (e) {
       const reportSuperseded = async () => {
         const text = `專案「${project.name}」在驗證期間已變更，本次結果已略過。請核對儲存庫位置與環境設定，再重新驗證。`;
-        await this.db.query("INSERT INTO notifications(kind,dedupe_key,text) VALUES('project_validation_superseded',$1,$2) ON CONFLICT DO NOTHING",
-          [`validation-superseded:${project.id}:${runId}`, text]);
+        await this.db.query(
+          "INSERT INTO notifications(kind,dedupe_key,text) VALUES('project_validation_superseded',$1,$2) ON CONFLICT DO NOTHING",
+          [`validation-superseded:${project.id}:${runId}`, text],
+        );
         return superseded;
       };
       if (e === superseded) throw await reportSuperseded();
       // 資料庫交易或連線失敗沒有驗證結果。交回原佇列有限次數重試。
-      if (transientDatabaseError(e) || (state.missing && isTransientValidationFailure(e))) throw e;
+      if (
+        transientDatabaseError(e) ||
+        (state.missing && isTransientValidationFailure(e))
+      )
+        throw e;
       const saveFailure = async (sql: string, params: unknown[]) => {
         const saved = await this.db.one(sql + " RETURNING id", params);
         if (!saved) throw await reportSuperseded();
@@ -945,12 +971,21 @@ export class Execution {
           : `${e.message}，確認你有可用額度後會自動繼續驗證。`;
         await saveFailure(
           "UPDATE projects SET setup_status=$2,validation_error=NULL WHERE id=$1 AND config_version=$3 AND repo=$4 AND repo_revision=$5",
-          [project.id, `${projectQuotaWaitPrefix}${quotaWait}`, project.config_version, project.repo, state.repo_revision],
+          [
+            project.id,
+            `${projectQuotaWaitPrefix}${quotaWait}`,
+            project.config_version,
+            project.repo,
+            state.repo_revision,
+          ],
         );
         return { ok: false, quota: quotaWait };
       }
       if (e instanceof NeedsProjectInput) {
-        if (!await requestProjectInput(this.db, project, e, state.repo_revision)) throw await reportSuperseded();
+        if (
+          !(await requestProjectInput(this.db, project, e, state.repo_revision))
+        )
+          throw await reportSuperseded();
         return { ok: false, waiting: true };
       }
       // 已經驗證通過的專案重新驗證時，碰到 AI 服務、訂閱或網路的暫時性問題：
@@ -973,14 +1008,21 @@ export class Execution {
             `重新驗證遇到暫時性問題，沿用先前通過的設定；稍後再按「${validateLabel(project)}」`,
             shown,
             project.config_version,
-            project.repo, state.repo_revision,
+            project.repo,
+            state.repo_revision,
           ],
         );
         throw e;
       }
       await saveFailure(
         "UPDATE projects SET validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='驗證未完成',validation_error=$2 WHERE id=$1 AND config_version=$3 AND repo=$4 AND repo_revision=$5",
-        [project.id, shown, project.config_version, project.repo, state.repo_revision],
+        [
+          project.id,
+          shown,
+          project.config_version,
+          project.repo,
+          state.repo_revision,
+        ],
       );
       throw e;
     } finally {
@@ -1218,7 +1260,11 @@ export class Execution {
         return;
       // 專案設定提供執行環境；本次來源與 PR 基底只使用任務已確認的分支。
       project.base_branch = task.target_branch!;
-      if (task.mode === "change" && await checkLostPublication(this.db, this.github, project, task)) return;
+      if (
+        task.mode === "change" &&
+        (await checkLostPublication(this.db, this.github, project, task))
+      )
+        return;
       if (task.branch && task.branch.endsWith(`-v${task.version}`)) {
         const pr = await this.github.findPr(project, task.branch);
         if (pr) {
@@ -2322,7 +2368,10 @@ ${querySummary(answer)}`,
         );
         if (!updated.rowCount) {
           // 遺失時已記下分支。遠端回覆後補記確切的 PR 編號，供重新核准時比對。
-          await c.query("UPDATE runs SET result=jsonb_set(result,'{lostPublication,number}',to_jsonb($2::int)) WHERE id=$1 AND result ? 'lostPublication'", [runId, pr.number]);
+          await c.query(
+            "UPDATE runs SET result=jsonb_set(result,'{lostPublication,number}',to_jsonb($2::int)) WHERE id=$1 AND result ? 'lostPublication'",
+            [runId, pr.number],
+          );
           return false;
         }
         await c.query("UPDATE runs SET result=$2 WHERE id=$1", [

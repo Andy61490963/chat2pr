@@ -1,5 +1,9 @@
 import { beforeEach, afterAll, it, expect, vi } from "vitest";
-import { groupGate, queuedAt, withTransactionOrder } from "./transaction-order.js";
+import {
+  groupGate,
+  queuedAt,
+  withTransactionOrder,
+} from "./transaction-order.js";
 import { Retrieval } from "../server/retrieval.js";
 import { reviewVerdict } from "../server/pr-body.js";
 import { phaseEndEvents } from "../server/test-failures.js";
@@ -1028,50 +1032,92 @@ it("GitHub 請求進行中取消任務，不會被完成回覆覆蓋，並通知
   ).toBe(1);
 });
 it.each([
-  { cleaned:true, remote:"原分支" }, { cleaned:false, remote:"原分支" },
-  { cleaned:true, remote:"來源不符" }, { cleaned:true, remote:"編號不符" },
-  { cleaned:true, remote:"儲存庫編號不符" },
-])("發布完成時儲存庫遺失後接回，取消成功 $cleaned、$remote，不重複開 PR", async ({cleaned,remote}) => {
-  const s = await scenario();
-  await db.query("UPDATE projects SET repo_id=17 WHERE id=$1",[s.task.project_id]);
-  const publish = s.github.publish.bind(s.github);
-  let publishedBranch: string | undefined;
-  s.github.publish = async (...args) => {
-    const pr = await publish(...args);
-    if (!publishedBranch) {
-      publishedBranch = args[1].branch!;
-      await syncProjectRepos(db, { locateRepo: async () => null });
-      await syncProjectRepos(db, { locateRepo: async repo => ({ id: 17, full_name: repo }) });
+  { cleaned: true, remote: "原分支" },
+  { cleaned: false, remote: "原分支" },
+  { cleaned: true, remote: "來源不符" },
+  { cleaned: true, remote: "編號不符" },
+  { cleaned: true, remote: "儲存庫編號不符" },
+])(
+  "發布完成時儲存庫遺失後接回，取消成功 $cleaned、$remote，不重複開 PR",
+  async ({ cleaned, remote }) => {
+    const s = await scenario();
+    await db.query("UPDATE projects SET repo_id=17 WHERE id=$1", [
+      s.task.project_id,
+    ]);
+    const publish = s.github.publish.bind(s.github);
+    let publishedBranch: string | undefined;
+    s.github.publish = async (...args) => {
+      const pr = await publish(...args);
+      if (!publishedBranch) {
+        publishedBranch = args[1].branch!;
+        await syncProjectRepos(db, { locateRepo: async () => null });
+        await syncProjectRepos(db, {
+          locateRepo: async (repo) => ({ id: 17, full_name: repo }),
+        });
+      }
+      return pr;
+    };
+    const find = vi
+      .spyOn(s.github, "findPr")
+      .mockImplementation(async (_p, branch) => {
+        if (branch !== publishedBranch) return undefined!;
+        return {
+          number: remote === "編號不符" ? 3 : 2,
+          html_url: "https://github.com/test/repo/pull/2",
+          state: "open",
+          head: {
+            ref: branch,
+            repo: {
+              id: remote === "儲存庫編號不符" ? 18 : 17,
+              full_name: remote === "來源不符" ? "example/other" : "test/repo",
+            },
+          },
+          base: { ref: "main", repo: { id: 17, full_name: "test/repo" } },
+        } as Awaited<ReturnType<GitHub["findPr"]>>;
+      });
+    const call = s.runner.call.bind(s.runner);
+    s.runner.call = async <T>(path: string, raw: unknown, timeout?: number) => {
+      if (path === "cancel" && !cleaned) throw new Error("範例清理暫時失敗");
+      return call<T>(path, raw, timeout);
+    };
+    await s.execution.execute(s.task.id);
+    const pending = await db.one<Task>("SELECT * FROM tasks");
+    expect(pending).toMatchObject({
+      status: "awaiting_approval",
+      project_id: s.task.project_id,
+      approved_version: null,
+    });
+    expect(
+      await db.query("SELECT 1 FROM notifications WHERE kind='publish_race'"),
+    ).toHaveLength(1);
+    const approval = dashboardAction(pending.id, "approve", pending.version);
+    if (cleaned) await approval;
+    else await expect(approval).rejects.toThrow("尚未完成清理");
+    await s.execution.execute(pending.id);
+    expect(
+      await db.query("SELECT id FROM runs WHERE completed_at IS NULL"),
+    ).toHaveLength(cleaned ? 0 : 1);
+    expect(s.counts().published).toBe(1);
+    if (cleaned) {
+      expect(find).toHaveBeenCalledWith(
+        expect.objectContaining({ id: s.task.project_id }),
+        publishedBranch,
+        2,
+      );
+      const saved = await db.one<Task>("SELECT * FROM tasks");
+      expect(saved).toMatchObject({
+        status: "failed",
+        approved_version: null,
+        pr_number: remote === "原分支" ? 2 : null,
+        pr_url:
+          remote === "原分支" ? "https://github.com/test/repo/pull/2" : null,
+      });
+      expect(saved.last_error).toContain(
+        remote === "原分支" ? "先檢視" : "無法核對",
+      );
     }
-    return pr;
-  };
-  const find = vi.spyOn(s.github, "findPr").mockImplementation(async (_p, branch) => {
-    if (branch !== publishedBranch) return undefined!;
-    return {number:remote==="編號不符"?3:2,html_url:"https://github.com/test/repo/pull/2",state:"open",head:{ref:branch,repo:{id:remote==="儲存庫編號不符"?18:17,full_name:remote==="來源不符"?"example/other":"test/repo"}},base:{ref:"main",repo:{id:17,full_name:"test/repo"}}} as Awaited<ReturnType<GitHub["findPr"]>>;
-  });
-  const call = s.runner.call.bind(s.runner);
-  s.runner.call = async <T>(path:string, raw:unknown, timeout?:number) => {
-    if (path==="cancel" && !cleaned) throw new Error("範例清理暫時失敗");
-    return call<T>(path,raw,timeout);
-  };
-  await s.execution.execute(s.task.id);
-  const pending=await db.one<Task>("SELECT * FROM tasks");
-  expect(pending).toMatchObject({status:"awaiting_approval",project_id:s.task.project_id,approved_version:null});
-  expect(await db.query("SELECT 1 FROM notifications WHERE kind='publish_race'")).toHaveLength(1);
-  const approval=dashboardAction(pending.id,"approve",pending.version);
-  if (cleaned) await approval;
-  else await expect(approval).rejects.toThrow("尚未完成清理");
-  await s.execution.execute(pending.id);
-  expect(await db.query("SELECT id FROM runs WHERE completed_at IS NULL")).toHaveLength(cleaned ? 0 : 1);
-  expect(s.counts().published).toBe(1);
-  if (cleaned) {
-    expect(find).toHaveBeenCalledWith(expect.objectContaining({id:s.task.project_id}),publishedBranch,2);
-    const saved=await db.one<Task>("SELECT * FROM tasks");
-    expect(saved).toMatchObject({status:"failed",approved_version:null,
-      pr_number:remote==="原分支"?2:null,pr_url:remote==="原分支"?"https://github.com/test/repo/pull/2":null});
-    expect(saved.last_error).toContain(remote==="原分支"?"先檢視":"無法核對");
-  }
-});
+  },
+);
 
 it("原先有風險理由也不代表核准所有敏感檔案", async () => {
   const s = await scenario();
@@ -1237,48 +1283,89 @@ it("驗證時其他已整理過的錯誤照原文保存，只去掉 Error: 前�
   expect(error).not.toContain("系統發生預期外的錯誤");
 });
 const unrelatedEdits = {
-  說明: "description='新的使用說明'", 權限: "full_access=NOT full_access",
-  補登編號: "repo_id=17", 排隊: "validation_error=NULL",
+  說明: "description='新的使用說明'",
+  權限: "full_access=NOT full_access",
+  補登編號: "repo_id=17",
+  排隊: "validation_error=NULL",
 };
-it.each(["成功", "失敗", "補問"].flatMap(result =>
-  Object.entries({ 對照: "", ...unrelatedEdits }).map(([change, edit]) => ({ result, change, edit }))))(
-  "儲存庫身分相同，驗證期間$change仍保存$result", async ({ result, edit }) => {
-    const s = await scenario();
-    const original = await db.one<Project>("SELECT * FROM projects");
-    s.github.archive = async () => {
-      if (edit) await db.query(`UPDATE projects SET ${edit} WHERE id=$1`, [original.id]);
-      if (result === "失敗") throw new Error("範例指令失敗");
-      if (result === "補問") throw new NeedsProjectInput("請說明範例指令");
-      return new Blob(["archive"]).stream();
-    };
-    const checking = s.execution.validate(original);
-    if (result === "失敗") await expect(checking).rejects.toThrow("範例指令失敗");
-    else await expect(checking).resolves.toMatchObject(result === "補問" ? { waiting: true } : { ok: true });
-    const saved = await db.one<Project>("SELECT * FROM projects");
-    expect(saved.enabled).toBe(result === "成功");
-    expect(!!saved.validated_at).toBe(result === "成功");
-    expect(!!saved.setup_input).toBe(result === "補問");
-    if (result === "失敗") expect(saved.validation_error).toContain("範例指令失敗");
-  });
-
-it.each(["驗證","索引"])("跨群組的訊息索引與環境驗證交錯，%s先開始，兩邊的結果都保存", async first => {
+it.each(
+  ["成功", "失敗", "補問"].flatMap((result) =>
+    Object.entries({ 對照: "", ...unrelatedEdits }).map(([change, edit]) => ({
+      result,
+      change,
+      edit,
+    })),
+  ),
+)("儲存庫身分相同，驗證期間$change仍保存$result", async ({ result, edit }) => {
   const s = await scenario();
-  const project = await db.one<Project>("SELECT * FROM projects");
-  await db.query("INSERT INTO groups(id,name) VALUES('group-b','第二範例群組')");
-  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)", [project.id]);
-  await db.query("UPDATE settings SET value=jsonb_set(value,'{rag_enabled}','true')");
-  await db.query("INSERT INTO messages(id,group_id,type,text) VALUES('sample1','group-a','text','範例一'),('sample2','group-b','text','範例二')");
-  const index = () => new Retrieval(db,{embed:async texts => texts.map(() => Array<number>(1024).fill(1))}).indexBatch();
-  const validate = () => s.execution.validate(project);
-  const pair = first === "驗證" ? [validate,index] as const : [index,validate] as const;
-  const results = await queuedAt(groupGate, "group-a", pair[0], pair[1]);
-  expect(results[first === "驗證" ? 0 : 1]).toEqual({ok:true});
-  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid,validation_error FROM projects WHERE id=$1",[project.id]))
-    .toEqual({enabled:true,valid:true,validation_error:null});
-  expect(await db.query("SELECT ref_id,group_id FROM embeddings WHERE kind='message' ORDER BY ref_id"))
-    .toEqual([{ref_id:"sample1",group_id:"group-a"},{ref_id:"sample2",group_id:"group-b"}]);
-  expect(await index()).toBe(0);
+  const original = await db.one<Project>("SELECT * FROM projects");
+  s.github.archive = async () => {
+    if (edit)
+      await db.query(`UPDATE projects SET ${edit} WHERE id=$1`, [original.id]);
+    if (result === "失敗") throw new Error("範例指令失敗");
+    if (result === "補問") throw new NeedsProjectInput("請說明範例指令");
+    return new Blob(["archive"]).stream();
+  };
+  const checking = s.execution.validate(original);
+  if (result === "失敗") await expect(checking).rejects.toThrow("範例指令失敗");
+  else
+    await expect(checking).resolves.toMatchObject(
+      result === "補問" ? { waiting: true } : { ok: true },
+    );
+  const saved = await db.one<Project>("SELECT * FROM projects");
+  expect(saved.enabled).toBe(result === "成功");
+  expect(!!saved.validated_at).toBe(result === "成功");
+  expect(!!saved.setup_input).toBe(result === "補問");
+  if (result === "失敗")
+    expect(saved.validation_error).toContain("範例指令失敗");
 });
+
+it.each(["驗證", "索引"])(
+  "跨群組的訊息索引與環境驗證交錯，%s先開始，兩邊的結果都保存",
+  async (first) => {
+    const s = await scenario();
+    const project = await db.one<Project>("SELECT * FROM projects");
+    await db.query(
+      "INSERT INTO groups(id,name) VALUES('group-b','第二範例群組')",
+    );
+    await db.query(
+      "INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)",
+      [project.id],
+    );
+    await db.query(
+      "UPDATE settings SET value=jsonb_set(value,'{rag_enabled}','true')",
+    );
+    await db.query(
+      "INSERT INTO messages(id,group_id,type,text) VALUES('sample1','group-a','text','範例一'),('sample2','group-b','text','範例二')",
+    );
+    const index = () =>
+      new Retrieval(db, {
+        embed: async (texts) => texts.map(() => Array<number>(1024).fill(1)),
+      }).indexBatch();
+    const validate = () => s.execution.validate(project);
+    const pair =
+      first === "驗證"
+        ? ([validate, index] as const)
+        : ([index, validate] as const);
+    const results = await queuedAt(groupGate, "group-a", pair[0], pair[1]);
+    expect(results[first === "驗證" ? 0 : 1]).toEqual({ ok: true });
+    expect(
+      await db.one(
+        "SELECT enabled,validated_at IS NOT NULL AS valid,validation_error FROM projects WHERE id=$1",
+        [project.id],
+      ),
+    ).toEqual({ enabled: true, valid: true, validation_error: null });
+    expect(
+      await db.query(
+        "SELECT ref_id,group_id FROM embeddings WHERE kind='message' ORDER BY ref_id",
+      ),
+    ).toEqual([
+      { ref_id: "sample1", group_id: "group-a" },
+      { ref_id: "sample2", group_id: "group-b" },
+    ]);
+    expect(await index()).toBe(0);
+  },
+);
 
 it("首次驗證遇到無關異動仍自動啟用專案", async () => {
   const s = await scenario();
@@ -1288,8 +1375,12 @@ it("首次驗證遇到無關異動仍自動啟用專案", async () => {
     await db.query("UPDATE projects SET description='補充範例說明'");
     return new Blob(["archive"]).stream();
   };
-  expect(await s.execution.validate(p)).toMatchObject({ok:true});
-  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid FROM projects")).toEqual({enabled:true,valid:true});
+  expect(await s.execution.validate(p)).toMatchObject({ ok: true });
+  expect(
+    await db.one(
+      "SELECT enabled,validated_at IS NOT NULL AS valid FROM projects",
+    ),
+  ).toEqual({ enabled: true, valid: true });
 });
 
 it("已停用且驗證過的專案遇到無關變動，保存成功結果並保留停用", async () => {
@@ -1300,10 +1391,17 @@ it("已停用且驗證過的專案遇到無關變動，保存成功結果並保�
     await db.query("UPDATE projects SET description='新說明'");
     return new Blob(["archive"]).stream();
   };
-  const result = await withTransactionOrder(() => s.execution.validate(p),
-    /FROM groups g .*FOR NO KEY UPDATE OF g/i, /UPDATE projects SET validated_at=now\(\)/i);
-  expect(result).toMatchObject({ok:true});
-  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid FROM projects")).toEqual({ enabled: false, valid: true });
+  const result = await withTransactionOrder(
+    () => s.execution.validate(p),
+    /FROM groups g .*FOR NO KEY UPDATE OF g/i,
+    /UPDATE projects SET validated_at=now\(\)/i,
+  );
+  expect(result).toMatchObject({ ok: true });
+  expect(
+    await db.one(
+      "SELECT enabled,validated_at IS NOT NULL AS valid FROM projects",
+    ),
+  ).toEqual({ enabled: false, valid: true });
 });
 
 it("儲存已驗證的專案前驗證失敗，拒絕較早的啟用並保存失敗原因", async () => {
@@ -1313,65 +1411,125 @@ it("儲存已驗證的專案前驗證失敗，拒絕較早的啟用並保存失�
   const app = await buildApp(db);
   const headers = await session();
   const transaction = db.transaction.bind(db);
-  const spy = vi.spyOn(db,"transaction").mockImplementationOnce(async work => {
-    s.github.archive=async () => { throw new Error("範例測試未通過"); };
-    await expect(s.execution.validate(p)).rejects.toThrow("範例測試未通過");
-    return transaction(work);
-  });
+  const spy = vi
+    .spyOn(db, "transaction")
+    .mockImplementationOnce(async (work) => {
+      s.github.archive = async () => {
+        throw new Error("範例測試未通過");
+      };
+      await expect(s.execution.validate(p)).rejects.toThrow("範例測試未通過");
+      return transaction(work);
+    });
   try {
-    const response=await app.inject({method:"PUT",url:`/api/projects/${p.id}`,headers,payload:{...p,enabled:true}});
+    const response = await app.inject({
+      method: "PUT",
+      url: `/api/projects/${p.id}`,
+      headers,
+      payload: { ...p, enabled: true },
+    });
     expect(response.statusCode).toBe(409);
-    expect(await db.one("SELECT enabled,validated_at,validation_error FROM projects")).toMatchObject({
-      enabled:false,validated_at:null,validation_error:expect.stringContaining("範例測試未通過"),
+    expect(
+      await db.one(
+        "SELECT enabled,validated_at,validation_error FROM projects",
+      ),
+    ).toMatchObject({
+      enabled: false,
+      validated_at: null,
+      validation_error: expect.stringContaining("範例測試未通過"),
     });
-  } finally { spy.mockRestore(); await app.close(); }
+  } finally {
+    spy.mockRestore();
+    await app.close();
+  }
 });
 
-it.each(["額度等待","暫時錯誤"])("查詢期間只有說明更新時，保存%s及既有驗證", async outcome => {
-  const s=await scenario();
-  const p=await db.one<Project>("SELECT * FROM projects");
-  s.github.archive=async () => {
-    await db.query("UPDATE projects SET description='範例環境說明'");
-    if (outcome==="額度等待") throw new SubscriptionBlocked(reservedQuotaHold, "reserve");
-    throw Object.assign(new Error("虛構服務暫時無法使用"), {status:503});
-  };
-  const checking=s.execution.validate(p);
-  if (outcome==="額度等待") await expect(checking).resolves.toMatchObject({ok:false,quota:expect.any(String)});
-  else await expect(checking).rejects.toThrow("虛構服務暫時無法使用");
-  const saved=await db.one<Project>("SELECT * FROM projects");
-  expect(saved.validated_at).toEqual(p.validated_at);
-  expect(saved.enabled).toBe(true);
-  if (outcome==="暫時錯誤") expect(saved.validation_error).toBe("虛構服務暫時無法使用");
-  else expect(saved.setup_status).toContain(reservedQuotaHold);
-});
+it.each(["額度等待", "暫時錯誤"])(
+  "查詢期間只有說明更新時，保存%s及既有驗證",
+  async (outcome) => {
+    const s = await scenario();
+    const p = await db.one<Project>("SELECT * FROM projects");
+    s.github.archive = async () => {
+      await db.query("UPDATE projects SET description='範例環境說明'");
+      if (outcome === "額度等待")
+        throw new SubscriptionBlocked(reservedQuotaHold, "reserve");
+      throw Object.assign(new Error("虛構服務暫時無法使用"), { status: 503 });
+    };
+    const checking = s.execution.validate(p);
+    if (outcome === "額度等待")
+      await expect(checking).resolves.toMatchObject({
+        ok: false,
+        quota: expect.any(String),
+      });
+    else await expect(checking).rejects.toThrow("虛構服務暫時無法使用");
+    const saved = await db.one<Project>("SELECT * FROM projects");
+    expect(saved.validated_at).toEqual(p.validated_at);
+    expect(saved.enabled).toBe(true);
+    if (outcome === "暫時錯誤")
+      expect(saved.validation_error).toBe("虛構服務暫時無法使用");
+    else expect(saved.setup_status).toContain(reservedQuotaHold);
+  },
+);
 
-it.each(["搬家","接回"])("最後一道檢查通過後才%s，保留較新的設定並略過舊成果", async change => {
-  const s=await scenario();
-  if (change==="接回") await syncProjectRepos(db,{locateRepo:async()=>null});
-  const original=await db.one<Project>("SELECT * FROM projects");
-  const transaction=db.transaction.bind(db);
-  const spy=vi.spyOn(db,"transaction").mockImplementationOnce(async work=>{
-    await syncProjectRepos(db,{locateRepo:async()=>({id:17,full_name:change==="搬家"?"example/new":original.repo})});
-    await db.query("UPDATE projects SET enabled=false,setup_status='管理者已確認目前設定'");
-    return transaction(work);
-  });
-  try {
-    await expect(s.execution.validate(original)).rejects.toMatchObject({statusCode:409});
-    expect(await db.one("SELECT enabled,setup_status,repo_missing_at FROM projects")).toEqual({
-      enabled:false,setup_status:"管理者已確認目前設定",repo_missing_at:null,
-    });
-    expect(await db.query("SELECT id FROM notifications WHERE kind='project_validation_superseded'")).toHaveLength(1);
-  } finally { spy.mockRestore(); }
-});
+it.each(["搬家", "接回"])(
+  "最後一道檢查通過後才%s，保留較新的設定並略過舊成果",
+  async (change) => {
+    const s = await scenario();
+    if (change === "接回")
+      await syncProjectRepos(db, { locateRepo: async () => null });
+    const original = await db.one<Project>("SELECT * FROM projects");
+    const transaction = db.transaction.bind(db);
+    const spy = vi
+      .spyOn(db, "transaction")
+      .mockImplementationOnce(async (work) => {
+        await syncProjectRepos(db, {
+          locateRepo: async () => ({
+            id: 17,
+            full_name: change === "搬家" ? "example/new" : original.repo,
+          }),
+        });
+        await db.query(
+          "UPDATE projects SET enabled=false,setup_status='管理者已確認目前設定'",
+        );
+        return transaction(work);
+      });
+    try {
+      await expect(s.execution.validate(original)).rejects.toMatchObject({
+        statusCode: 409,
+      });
+      expect(
+        await db.one(
+          "SELECT enabled,setup_status,repo_missing_at FROM projects",
+        ),
+      ).toEqual({
+        enabled: false,
+        setup_status: "管理者已確認目前設定",
+        repo_missing_at: null,
+      });
+      expect(
+        await db.query(
+          "SELECT id FROM notifications WHERE kind='project_validation_superseded'",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  },
+);
 
 it("驗證鎖取得前儲存庫已搬家，舊位置的驗證不會開始下載", async () => {
-  const s=await scenario();
-  const original=await db.one<Project>("SELECT * FROM projects");
-  await syncProjectRepos(db,{locateRepo:async()=>({id:17,full_name:"example/new"})});
-  const archive=vi.spyOn(s.github,"archive");
-  await expect(s.execution.validate(original)).rejects.toMatchObject({statusCode:409});
+  const s = await scenario();
+  const original = await db.one<Project>("SELECT * FROM projects");
+  await syncProjectRepos(db, {
+    locateRepo: async () => ({ id: 17, full_name: "example/new" }),
+  });
+  const archive = vi.spyOn(s.github, "archive");
+  await expect(s.execution.validate(original)).rejects.toMatchObject({
+    statusCode: 409,
+  });
   expect(archive).not.toHaveBeenCalled();
-  expect(await db.one("SELECT repo,enabled,repo_missing_at FROM projects")).toEqual({repo:"example/new",enabled:true,repo_missing_at:null});
+  expect(
+    await db.one("SELECT repo,enabled,repo_missing_at FROM projects"),
+  ).toEqual({ repo: "example/new", enabled: true, repo_missing_at: null });
 });
 
 it("已知儲存庫遺失又接回後停用，先前開始的成功驗證不得保存", async () => {
@@ -1380,37 +1538,64 @@ it("已知儲存庫遺失又接回後停用，先前開始的成功驗證不得�
   const original = await db.one<Project>("SELECT * FROM projects");
   s.github.archive = async () => {
     await syncProjectRepos(db, { locateRepo: async () => null });
-    await syncProjectRepos(db, { locateRepo: async repo => ({ id: 17, full_name: repo }) });
-    await db.query("UPDATE projects SET enabled=false,setup_status='等待管理者確認'");
+    await syncProjectRepos(db, {
+      locateRepo: async (repo) => ({ id: 17, full_name: repo }),
+    });
+    await db.query(
+      "UPDATE projects SET enabled=false,setup_status='等待管理者確認'",
+    );
     return new Blob(["archive"]).stream();
   };
-  await expect(s.execution.validate(original)).rejects.toMatchObject({ statusCode: 409 });
-  expect(await db.one("SELECT enabled,setup_status,repo_revision FROM projects"))
-    .toEqual({enabled:false,setup_status:"等待管理者確認",repo_revision:3});
+  await expect(s.execution.validate(original)).rejects.toMatchObject({
+    statusCode: 409,
+  });
+  expect(
+    await db.one("SELECT enabled,setup_status,repo_revision FROM projects"),
+  ).toEqual({
+    enabled: false,
+    setup_status: "等待管理者確認",
+    repo_revision: 3,
+  });
 });
 
-it.each(["載入前停用","載入後啟用"])("驗證期間啟停兩次，%s也能保存通過結果並維持停用", async start => {
-  const s = await scenario();
-  await db.query("UPDATE projects SET enabled=false");
-  const original = await db.one<Project>("SELECT * FROM projects");
-  if (start === "載入後啟用") await db.query("UPDATE projects SET enabled=true");
-  s.github.archive = async () => {
-    if (start === "載入前停用") await db.query("UPDATE projects SET enabled=true");
+it.each(["載入前停用", "載入後啟用"])(
+  "驗證期間啟停兩次，%s也能保存通過結果並維持停用",
+  async (start) => {
+    const s = await scenario();
     await db.query("UPDATE projects SET enabled=false");
-    return new Blob(["archive"]).stream();
-  };
-  await expect(s.execution.validate(original)).resolves.toMatchObject({ ok: true });
-  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid,setup_status FROM projects"))
-    .toMatchObject({enabled:false,valid:true,setup_status:expect.stringContaining("執行完成")});
-});
+    const original = await db.one<Project>("SELECT * FROM projects");
+    if (start === "載入後啟用")
+      await db.query("UPDATE projects SET enabled=true");
+    s.github.archive = async () => {
+      if (start === "載入前停用")
+        await db.query("UPDATE projects SET enabled=true");
+      await db.query("UPDATE projects SET enabled=false");
+      return new Blob(["archive"]).stream();
+    };
+    await expect(s.execution.validate(original)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(
+      await db.one(
+        "SELECT enabled,validated_at IS NOT NULL AS valid,setup_status FROM projects",
+      ),
+    ).toMatchObject({
+      enabled: false,
+      valid: true,
+      setup_status: expect.stringContaining("執行完成"),
+    });
+  },
+);
 
 it("載入後才遺失，暫時連線錯誤保留遺失原因並交還佇列重試", async () => {
   const s = await scenario();
   const p = await db.one<Project>("SELECT * FROM projects");
   await syncProjectRepos(db, { locateRepo: async () => null });
   const before = await db.one("SELECT validation_error FROM projects");
-  s.github.archive = async () => { throw Object.assign(new Error("範例連線中斷"), { status: 503 }); };
-  const failure = await s.execution.validate(p).catch(error => error);
+  s.github.archive = async () => {
+    throw Object.assign(new Error("範例連線中斷"), { status: 503 });
+  };
+  const failure = await s.execution.validate(p).catch((error) => error);
   expect(isTransientValidationFailure(failure)).toBe(true);
   expect(await db.one("SELECT validation_error FROM projects")).toEqual(before);
 });
@@ -1431,36 +1616,70 @@ it("驗證結果遇到搬家時保留新原因，另行通知管理者重新驗�
   const s = await scenario();
   const original = await db.one<Project>("SELECT * FROM projects");
   s.github.archive = async () => {
-    await db.query("UPDATE projects SET repo='example/moved',validation_error='請核對新位置'");
+    await db.query(
+      "UPDATE projects SET repo='example/moved',validation_error='請核對新位置'",
+    );
     throw new Error("範例測試未通過");
   };
-  await expect(s.execution.validate(original)).rejects.toMatchObject({ statusCode: 409 });
-  expect(await db.one("SELECT validation_error FROM projects")).toEqual({ validation_error: "請核對新位置" });
+  await expect(s.execution.validate(original)).rejects.toMatchObject({
+    statusCode: 409,
+  });
+  expect(await db.one("SELECT validation_error FROM projects")).toEqual({
+    validation_error: "請核對新位置",
+  });
   const { dashboardAlerts } = await import("../server/dashboard-alerts.js");
   const { notificationPath } = await import("../shared/notifications.js");
-  const alert=(await dashboardAlerts(db,true)).find(row=>row.text?.toString().includes("本次結果已略過"));
-  expect(alert).toMatchObject({project_id:original.id,text:expect.stringContaining("重新驗證")});
-  expect(notificationPath({kind:String(alert!.kind),task_id:null,project_id:original.id})).toContain(original.id);
+  const alert = (await dashboardAlerts(db, true)).find((row) =>
+    row.text?.toString().includes("本次結果已略過"),
+  );
+  expect(alert).toMatchObject({
+    project_id: original.id,
+    text: expect.stringContaining("重新驗證"),
+  });
+  expect(
+    notificationPath({
+      kind: String(alert!.kind),
+      task_id: null,
+      project_id: original.id,
+    }),
+  ).toContain(original.id);
 });
-it.each(["40P01","08006"])("驗證遇到暫時資料庫錯誤 %s 時不作廢專案，保留原錯誤供佇列重試", async code => {
-  const s = await scenario();
-  const p = await db.one<Project>("SELECT * FROM projects");
-  const failure = Object.assign(new Error("虛構的資料庫交易失敗"), { code });
-  s.github.archive = async () => { throw failure; };
-  await expect(s.execution.validate(p)).rejects.toBe(failure);
-  expect(isTransientValidationFailure(failure)).toBe(true);
-  expect(await db.one("SELECT enabled,validated_at,validation_error FROM projects"))
-    .toEqual({ enabled: p.enabled, validated_at: p.validated_at, validation_error: p.validation_error });
-});
+it.each(["40P01", "08006"])(
+  "驗證遇到暫時資料庫錯誤 %s 時不作廢專案，保留原錯誤供佇列重試",
+  async (code) => {
+    const s = await scenario();
+    const p = await db.one<Project>("SELECT * FROM projects");
+    const failure = Object.assign(new Error("虛構的資料庫交易失敗"), { code });
+    s.github.archive = async () => {
+      throw failure;
+    };
+    await expect(s.execution.validate(p)).rejects.toBe(failure);
+    expect(isTransientValidationFailure(failure)).toBe(true);
+    expect(
+      await db.one(
+        "SELECT enabled,validated_at,validation_error FROM projects",
+      ),
+    ).toEqual({
+      enabled: p.enabled,
+      validated_at: p.validated_at,
+      validation_error: p.validation_error,
+    });
+  },
+);
 it("資料庫用戶端未附錯誤代碼的斷線仍交還佇列重試", async () => {
-  const s=await scenario();
-  const original=await db.one<Project>("SELECT * FROM projects");
-  const failure=new Error("Connection terminated unexpectedly");
-  vi.spyOn(db,"transaction").mockRejectedValueOnce(failure);
+  const s = await scenario();
+  const original = await db.one<Project>("SELECT * FROM projects");
+  const failure = new Error("Connection terminated unexpectedly");
+  vi.spyOn(db, "transaction").mockRejectedValueOnce(failure);
   await expect(s.execution.validate(original)).rejects.toBe(failure);
   expect(isTransientValidationFailure(failure)).toBe(true);
-  expect(await db.one("SELECT enabled,validated_at,validation_error FROM projects"))
-    .toEqual({enabled:original.enabled,validated_at:original.validated_at,validation_error:original.validation_error});
+  expect(
+    await db.one("SELECT enabled,validated_at,validation_error FROM projects"),
+  ).toEqual({
+    enabled: original.enabled,
+    validated_at: original.validated_at,
+    validation_error: original.validation_error,
+  });
 });
 
 it("驗證成功可啟用專案，但全域暫停仍會阻擋派工", async () => {

@@ -1253,141 +1253,377 @@ async function deletedRepoEvent(repo = "test/repo") {
   return response.statusCode;
 }
 
-it.each(["批次結束","遺失"])("兩群組的批次結束與儲存庫遺失交錯，%s先開始", async first => {
-  const a = await ready("change",0);
-  await db.query("INSERT INTO groups(id,name) VALUES('group-b','第二範例群組')");
-  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)",[projectId]);
-  const b = await db.one<Task>(`INSERT INTO tasks(group_id,project_id,title,summary,status,dedupe_key)
-    VALUES('group-b',$1,'第二範例任務','整理範例資料','awaiting_approval','Batch329') RETURNING *`,[projectId]);
-  const end = () => app.inject({method:"POST",url:"/api/tasks/batch-end",headers,payload:{
-    tasks:[b,a].map(({id,status,version})=>({id,status,version})),end_reason:"duplicate",notify:false,
-  }}).then(r=>{expect(r.statusCode).toBe(200);return r.json();});
-  const pair = first === "批次結束" ? [end,deletedRepoEvent] as const : [deletedRepoEvent,end] as const;
-  const result = await queuedAt(groupGate,"group-a",pair[0],pair[1]);
-  expect(result[first === "批次結束" ? 0 : 1]).toEqual(first === "批次結束" ? {ended:2,skipped:0} : {ended:0,skipped:2});
-  for (const old of [a,b]) {
-    const saved = (await detail(old.id)).task;
-    expect(saved.status).toBe(first === "批次結束" ? "rejected" : "awaiting_approval");
-    expect(saved.approved_version).toBeNull();
-    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='reject'",[old.id])).toHaveLength(first === "批次結束" ? 1 : 0);
-  }
-  expect(await db.query("SELECT id FROM projects WHERE id=$1 AND repo_missing_at IS NOT NULL AND NOT enabled",[projectId])).toHaveLength(1);
-  expect(await db.query("SELECT id FROM notifications WHERE kind='repo_missing'")).toHaveLength(1);
-});
+it.each(["批次結束", "遺失"])(
+  "兩群組的批次結束與儲存庫遺失交錯，%s先開始",
+  async (first) => {
+    const a = await ready("change", 0);
+    await db.query(
+      "INSERT INTO groups(id,name) VALUES('group-b','第二範例群組')",
+    );
+    await db.query(
+      "INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)",
+      [projectId],
+    );
+    const b = await db.one<Task>(
+      `INSERT INTO tasks(group_id,project_id,title,summary,status,dedupe_key)
+    VALUES('group-b',$1,'第二範例任務','整理範例資料','awaiting_approval','Batch329') RETURNING *`,
+      [projectId],
+    );
+    const end = () =>
+      app
+        .inject({
+          method: "POST",
+          url: "/api/tasks/batch-end",
+          headers,
+          payload: {
+            tasks: [b, a].map(({ id, status, version }) => ({
+              id,
+              status,
+              version,
+            })),
+            end_reason: "duplicate",
+            notify: false,
+          },
+        })
+        .then((r) => {
+          expect(r.statusCode).toBe(200);
+          return r.json();
+        });
+    const pair =
+      first === "批次結束"
+        ? ([end, deletedRepoEvent] as const)
+        : ([deletedRepoEvent, end] as const);
+    const result = await queuedAt(groupGate, "group-a", pair[0], pair[1]);
+    expect(result[first === "批次結束" ? 0 : 1]).toEqual(
+      first === "批次結束"
+        ? { ended: 2, skipped: 0 }
+        : { ended: 0, skipped: 2 },
+    );
+    for (const old of [a, b]) {
+      const saved = (await detail(old.id)).task;
+      expect(saved.status).toBe(
+        first === "批次結束" ? "rejected" : "awaiting_approval",
+      );
+      expect(saved.approved_version).toBeNull();
+      expect(
+        await db.query(
+          "SELECT id FROM audit WHERE task_id=$1 AND kind='reject'",
+          [old.id],
+        ),
+      ).toHaveLength(first === "批次結束" ? 1 : 0);
+    }
+    expect(
+      await db.query(
+        "SELECT id FROM projects WHERE id=$1 AND repo_missing_at IS NOT NULL AND NOT enabled",
+        [projectId],
+      ),
+    ).toHaveLength(1);
+    expect(
+      await db.query("SELECT id FROM notifications WHERE kind='repo_missing'"),
+    ).toHaveLength(1);
+  },
+);
 
 describe("專案資訊和同群組任務同時更新", () => {
-  const cases = (["解除綁定","撤回"] as const).flatMap(change =>
-    (["設定","群組"] as const).map(first => ({change, first})));
-  it.each(cases)("$change遇到儲存專案資訊，$first先開始，兩筆任務都需重新確認",async ({change, first}) => {
-    if (change === "撤回") await start("discord");
-    const task = await ready("change", 0);
-    const twin = await db.one<Task>(`INSERT INTO tasks(project_id,group_id,title,summary,source_ids,status,mode,dedupe_key)
-      SELECT project_id,group_id,'範例第二題',summary,source_ids,status,mode,'Twin329' FROM tasks WHERE id=$1 RETURNING *`, [task.id]);
-    const p = await db.one<{config_version:number}>("SELECT config_version FROM projects WHERE id=$1",[projectId]);
-    const source = task.source_ids[0];
-    const save = () => app.inject({method:"PUT",url:`/api/projects/${projectId}/context`,headers,
-      payload:{configVersion:p.config_version,context:{...emptyContext,notes:"範例盤點說明"}}}).then(r => expect(r.statusCode).toBe(200));
-    const update = async () => {
-      if (change === "撤回") await ingestDiscord(db, {type:"delete",id:source.replace(/^discord:/,""),channel});
-      else expect((await app.inject({method:"PUT",url:`/api/groups/${group}`,headers,
-        payload:{name:"範例群組",project_ids:[],enabled:false}})).statusCode).toBe(200);
-    };
-    const pair = first === "設定" ? [save,update] as const : [update,save] as const;
-    await queuedAt(groupGate,group, pair[0], pair[1]);
-    expect(await db.one("SELECT project_context->>'notes' AS notes,config_version FROM projects WHERE id=$1",[projectId]))
-      .toEqual({notes:"範例盤點說明",config_version:p.config_version+1});
-    for (const prior of [task,twin]) {
-      const after = (await detail(prior.id)).task;
-      expect(after).toMatchObject({status:"awaiting_approval",approved_version:null,source_ids:[source],
-        project_id:change === "撤回" ? projectId : null, version:prior.version+(change === "解除綁定" && first === "群組" ? 1 : 2)});
-      if (change === "撤回") {
-        expect(await db.query("SELECT id FROM notifications WHERE task_id=$1 AND kind='unsend'",[prior.id])).toHaveLength(1);
-        expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='unsend'",[prior.id])).toHaveLength(1);
+  const cases = (["解除綁定", "撤回"] as const).flatMap((change) =>
+    (["設定", "群組"] as const).map((first) => ({ change, first })),
+  );
+  it.each(cases)(
+    "$change遇到儲存專案資訊，$first先開始，兩筆任務都需重新確認",
+    async ({ change, first }) => {
+      if (change === "撤回") await start("discord");
+      const task = await ready("change", 0);
+      const twin = await db.one<Task>(
+        `INSERT INTO tasks(project_id,group_id,title,summary,source_ids,status,mode,dedupe_key)
+      SELECT project_id,group_id,'範例第二題',summary,source_ids,status,mode,'Twin329' FROM tasks WHERE id=$1 RETURNING *`,
+        [task.id],
+      );
+      const p = await db.one<{ config_version: number }>(
+        "SELECT config_version FROM projects WHERE id=$1",
+        [projectId],
+      );
+      const source = task.source_ids[0];
+      const save = () =>
+        app
+          .inject({
+            method: "PUT",
+            url: `/api/projects/${projectId}/context`,
+            headers,
+            payload: {
+              configVersion: p.config_version,
+              context: { ...emptyContext, notes: "範例盤點說明" },
+            },
+          })
+          .then((r) => expect(r.statusCode).toBe(200));
+      const update = async () => {
+        if (change === "撤回")
+          await ingestDiscord(db, {
+            type: "delete",
+            id: source.replace(/^discord:/, ""),
+            channel,
+          });
+        else
+          expect(
+            (
+              await app.inject({
+                method: "PUT",
+                url: `/api/groups/${group}`,
+                headers,
+                payload: { name: "範例群組", project_ids: [], enabled: false },
+              })
+            ).statusCode,
+          ).toBe(200);
+      };
+      const pair =
+        first === "設定"
+          ? ([save, update] as const)
+          : ([update, save] as const);
+      await queuedAt(groupGate, group, pair[0], pair[1]);
+      expect(
+        await db.one(
+          "SELECT project_context->>'notes' AS notes,config_version FROM projects WHERE id=$1",
+          [projectId],
+        ),
+      ).toEqual({
+        notes: "範例盤點說明",
+        config_version: p.config_version + 1,
+      });
+      for (const prior of [task, twin]) {
+        const after = (await detail(prior.id)).task;
+        expect(after).toMatchObject({
+          status: "awaiting_approval",
+          approved_version: null,
+          source_ids: [source],
+          project_id: change === "撤回" ? projectId : null,
+          version:
+            prior.version + (change === "解除綁定" && first === "群組" ? 1 : 2),
+        });
+        if (change === "撤回") {
+          expect(
+            await db.query(
+              "SELECT id FROM notifications WHERE task_id=$1 AND kind='unsend'",
+              [prior.id],
+            ),
+          ).toHaveLength(1);
+          expect(
+            await db.query(
+              "SELECT id FROM audit WHERE task_id=$1 AND kind='unsend'",
+              [prior.id],
+            ),
+          ).toHaveLength(1);
+        }
       }
-    }
-    if (change === "撤回") expect(await db.one("SELECT revoked,text FROM messages WHERE id=$1",[source])).toEqual({revoked:true,text:null});
-    else expect(await db.query("SELECT 1 FROM group_projects WHERE group_id=$1",[group])).toEqual([]);
-  });
+      if (change === "撤回")
+        expect(
+          await db.one("SELECT revoked,text FROM messages WHERE id=$1", [
+            source,
+          ]),
+        ).toEqual({ revoked: true, text: null });
+      else
+        expect(
+          await db.query("SELECT 1 FROM group_projects WHERE group_id=$1", [
+            group,
+          ]),
+        ).toEqual([]);
+    },
+  );
 });
 
 describe("背景索引與同群組操作", () => {
-  const index = () => new Retrieval(db, { embed: async texts => texts.map(() => Array<number>(1024).fill(1)) }).indexBatch();
+  const index = () =>
+    new Retrieval(db, {
+      embed: async (texts) => texts.map(() => Array<number>(1024).fill(1)),
+    }).indexBatch();
   async function startIndex() {
-    await db.query("UPDATE settings SET value=jsonb_set(value,'{rag_enabled}','true')");
+    await db.query(
+      "UPDATE settings SET value=jsonb_set(value,'{rag_enabled}','true')",
+    );
     await requestBackfill(db);
   }
-  it.each(["追問","撤回","遺失"])("兩個共用群組的專案同時遺失，六個入口由%s先開始", async first => {
-    await start("discord");
-    const parent = await answeredParent();
-    const task = await ready("change",0);
-    const second = await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id");
-    await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2),('group-a',$2)",[group,second.id]);
-    const source = task.source_ids[0];
-    await startIndex();
-    const follow = () => post(parent,"followup",{text:"範例追問"}).then(r=>r.statusCode);
-    const loss = () => deletedRepoEvent();
-    const withdraw = () => ingestDiscord(db,{type:"delete",id:source.replace(/^discord:/,""),channel});
-    const lead = first === "追問" ? [follow,withdraw,loss] as const : first === "撤回" ? [withdraw,follow,loss] as const : [loss,withdraw,follow] as const;
-    const results = await queuedOperations(groupGate,group,[...lead,() => deletedRepoEvent("example/second"),
-      () => send({text:"範例成員補充"}),index]);
-    const followStatus = results[lead.indexOf(follow)];
-    const children = await db.query("SELECT summary,approved_version,status FROM tasks WHERE parent_id=$1",[parent.id]);
-    if (followStatus === 409) {
-      expect(first).toBe("遺失");
-      expect(children).toEqual([]);
-    } else {
-      expect(followStatus).toBe(200);
-      expect(children).toEqual([{summary:"範例追問",approved_version:null,status:"awaiting_approval"}]);
-    }
-    expect(await db.query("SELECT id FROM projects WHERE repo_missing_at IS NOT NULL AND NOT enabled")).toHaveLength(2);
-    expect(await db.query("SELECT project_id FROM group_projects")).toEqual([]);
-    expect(await db.one("SELECT revoked,text FROM messages WHERE id=$1",[source])).toEqual({revoked:true,text:null});
-    expect(await db.query("SELECT id FROM messages WHERE text='範例成員補充'")).toHaveLength(1);
-    expect(await db.query("SELECT id FROM tasks WHERE status='queued'")).toEqual([]);
-    expect(await db.query("SELECT id FROM notifications WHERE kind='repo_missing'")).toHaveLength(2);
-    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='unsend'",[task.id])).toHaveLength(1);
-    await index();
-    expect(await index()).toBe(0);
-  });
-  const cases = (["Discord 刪除","儲存庫遺失","改接"] as const).flatMap(change =>
-    (["索引","成員操作"] as const).map(first => ({change,first})));
-  it.each(cases)("任務及跨群組訊息索引遇到$change，$first先開始，工作最後都能完成", async ({change,first}) => {
-    await send({text:"另一群組的範例報表"});
-    await start("discord");
-    const parent = change === "改接" ? await answeredParent() : undefined;
-    const task = await ready("query", 0);
-    const id = task.source_ids[0];
-    await startIndex();
-    const operate = async () => {
-      if (change === "儲存庫遺失") { await deletedRepoEvent(); return; }
-      if (change === "改接") {
-        expect((await post(task,"relink",{parent_id:parent!.id})).statusCode).toBe(200);
-        return;
+  it.each(["追問", "撤回", "遺失"])(
+    "兩個共用群組的專案同時遺失，六個入口由%s先開始",
+    async (first) => {
+      await start("discord");
+      const parent = await answeredParent();
+      const task = await ready("change", 0);
+      const second = await db.one<{ id: string }>(
+        "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id",
+      );
+      await db.query(
+        "INSERT INTO group_projects(group_id,project_id) VALUES($1,$2),('group-a',$2)",
+        [group, second.id],
+      );
+      const source = task.source_ids[0];
+      await startIndex();
+      const follow = () =>
+        post(parent, "followup", { text: "範例追問" }).then(
+          (r) => r.statusCode,
+        );
+      const loss = () => deletedRepoEvent();
+      const withdraw = () =>
+        ingestDiscord(db, {
+          type: "delete",
+          id: source.replace(/^discord:/, ""),
+          channel,
+        });
+      const lead =
+        first === "追問"
+          ? ([follow, withdraw, loss] as const)
+          : first === "撤回"
+            ? ([withdraw, follow, loss] as const)
+            : ([loss, withdraw, follow] as const);
+      const results = await queuedOperations(groupGate, group, [
+        ...lead,
+        () => deletedRepoEvent("example/second"),
+        () => send({ text: "範例成員補充" }),
+        index,
+      ]);
+      const followStatus = results[lead.indexOf(follow)];
+      const children = await db.query(
+        "SELECT summary,approved_version,status FROM tasks WHERE parent_id=$1",
+        [parent.id],
+      );
+      if (followStatus === 409) {
+        expect(first).toBe("遺失");
+        expect(children).toEqual([]);
+      } else {
+        expect(followStatus).toBe(200);
+        expect(children).toEqual([
+          {
+            summary: "範例追問",
+            approved_version: null,
+            status: "awaiting_approval",
+          },
+        ]);
       }
-      await ingestDiscord(db, {type:"delete",id:id.replace(/^discord:/,""),channel});
-    };
-    const pair = first === "索引" ? [index, operate] as const : [operate, index] as const;
-    await queuedAt(groupGate, group, pair[0], pair[1]);
-    await index();
-    expect(await index()).toBe(0);
-    const saved = (await detail(task.id)).task;
-    if (change === "儲存庫遺失") {
-      expect(saved).toMatchObject({status:"awaiting_approval",project_id:null,approved_version:null});
-      expect(await db.query("SELECT id FROM notifications WHERE kind='repo_missing'")).toHaveLength(1);
-      expect(await db.query("SELECT id FROM projects WHERE repo_missing_at IS NOT NULL")).toEqual([{id:projectId}]);
-    } else if (change === "改接") {
-      expect(saved).toMatchObject({parent_id:parent!.id,version:task.version+1});
-      expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='relinked'",[task.id])).toHaveLength(1);
-    } else {
-      expect(await db.one("SELECT revoked,text FROM messages WHERE id=$1",[id])).toEqual({revoked:true,text:null});
-      expect(saved.approved_version).toBeNull();
-      expect(await db.query("SELECT id FROM embeddings WHERE kind='message' AND ref_id=$1",[id])).toEqual([]);
-      expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='unsend'",[task.id])).toHaveLength(1);
-    }
-    expect(await db.query("SELECT group_id,project_id FROM embeddings WHERE kind='task' AND ref_id=$1",[task.id]))
-      .toEqual([{group_id:group,project_id:saved.project_id}]);
-    expect(await db.query("SELECT group_id FROM embeddings WHERE kind='message' AND group_id='group-a'")).toHaveLength(1);
-  });
+      expect(
+        await db.query(
+          "SELECT id FROM projects WHERE repo_missing_at IS NOT NULL AND NOT enabled",
+        ),
+      ).toHaveLength(2);
+      expect(await db.query("SELECT project_id FROM group_projects")).toEqual(
+        [],
+      );
+      expect(
+        await db.one("SELECT revoked,text FROM messages WHERE id=$1", [source]),
+      ).toEqual({ revoked: true, text: null });
+      expect(
+        await db.query("SELECT id FROM messages WHERE text='範例成員補充'"),
+      ).toHaveLength(1);
+      expect(
+        await db.query("SELECT id FROM tasks WHERE status='queued'"),
+      ).toEqual([]);
+      expect(
+        await db.query(
+          "SELECT id FROM notifications WHERE kind='repo_missing'",
+        ),
+      ).toHaveLength(2);
+      expect(
+        await db.query(
+          "SELECT id FROM audit WHERE task_id=$1 AND kind='unsend'",
+          [task.id],
+        ),
+      ).toHaveLength(1);
+      await index();
+      expect(await index()).toBe(0);
+    },
+  );
+  const cases = (["Discord 刪除", "儲存庫遺失", "改接"] as const).flatMap(
+    (change) =>
+      (["索引", "成員操作"] as const).map((first) => ({ change, first })),
+  );
+  it.each(cases)(
+    "任務及跨群組訊息索引遇到$change，$first先開始，工作最後都能完成",
+    async ({ change, first }) => {
+      await send({ text: "另一群組的範例報表" });
+      await start("discord");
+      const parent = change === "改接" ? await answeredParent() : undefined;
+      const task = await ready("query", 0);
+      const id = task.source_ids[0];
+      await startIndex();
+      const operate = async () => {
+        if (change === "儲存庫遺失") {
+          await deletedRepoEvent();
+          return;
+        }
+        if (change === "改接") {
+          expect(
+            (await post(task, "relink", { parent_id: parent!.id })).statusCode,
+          ).toBe(200);
+          return;
+        }
+        await ingestDiscord(db, {
+          type: "delete",
+          id: id.replace(/^discord:/, ""),
+          channel,
+        });
+      };
+      const pair =
+        first === "索引"
+          ? ([index, operate] as const)
+          : ([operate, index] as const);
+      await queuedAt(groupGate, group, pair[0], pair[1]);
+      await index();
+      expect(await index()).toBe(0);
+      const saved = (await detail(task.id)).task;
+      if (change === "儲存庫遺失") {
+        expect(saved).toMatchObject({
+          status: "awaiting_approval",
+          project_id: null,
+          approved_version: null,
+        });
+        expect(
+          await db.query(
+            "SELECT id FROM notifications WHERE kind='repo_missing'",
+          ),
+        ).toHaveLength(1);
+        expect(
+          await db.query(
+            "SELECT id FROM projects WHERE repo_missing_at IS NOT NULL",
+          ),
+        ).toEqual([{ id: projectId }]);
+      } else if (change === "改接") {
+        expect(saved).toMatchObject({
+          parent_id: parent!.id,
+          version: task.version + 1,
+        });
+        expect(
+          await db.query(
+            "SELECT id FROM audit WHERE task_id=$1 AND kind='relinked'",
+            [task.id],
+          ),
+        ).toHaveLength(1);
+      } else {
+        expect(
+          await db.one("SELECT revoked,text FROM messages WHERE id=$1", [id]),
+        ).toEqual({ revoked: true, text: null });
+        expect(saved.approved_version).toBeNull();
+        expect(
+          await db.query(
+            "SELECT id FROM embeddings WHERE kind='message' AND ref_id=$1",
+            [id],
+          ),
+        ).toEqual([]);
+        expect(
+          await db.query(
+            "SELECT id FROM audit WHERE task_id=$1 AND kind='unsend'",
+            [task.id],
+          ),
+        ).toHaveLength(1);
+      }
+      expect(
+        await db.query(
+          "SELECT group_id,project_id FROM embeddings WHERE kind='task' AND ref_id=$1",
+          [task.id],
+        ),
+      ).toEqual([{ group_id: group, project_id: saved.project_id }]);
+      expect(
+        await db.query(
+          "SELECT group_id FROM embeddings WHERE kind='message' AND group_id='group-a'",
+        ),
+      ).toHaveLength(1);
+    },
+  );
 });
 
 it("LINE 引用回答在提交前失敗，重送相同事件只記錄一次回答", async () => {

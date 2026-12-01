@@ -1,4 +1,8 @@
-import { groupGate, queuedAt, withTransactionOrder } from "./transaction-order.js";
+import {
+  groupGate,
+  queuedAt,
+  withTransactionOrder,
+} from "./transaction-order.js";
 import {
   afterAll,
   afterEach,
@@ -23,7 +27,11 @@ import { CodexClassifier, Triage } from "../server/triage.js";
 import type { Runner } from "../server/execution.js";
 import { GitHub } from "../server/github.js";
 import { Budget } from "../server/budget.js";
-import { createFollowup, keyPointsOf, threadHistory } from "../server/followup.js";
+import {
+  createFollowup,
+  keyPointsOf,
+  threadHistory,
+} from "../server/followup.js";
 import type {
   Group,
   Message,
@@ -299,7 +307,11 @@ describe("接錯題時改正", () => {
   it("改接到另一題：沿用它的專案與分支並重新排程", async () => {
     const right = await answered("查詢 PLC 欄位", "PLC 的回答");
     const t = await wrong();
-    const r = await withTransactionOrder(() => relink(t, right.id), /FOR NO KEY UPDATE OF g/i, /FROM tasks WHERE id=\$1 FOR UPDATE/i);
+    const r = await withTransactionOrder(
+      () => relink(t, right.id),
+      /FOR NO KEY UPDATE OF g/i,
+      /FROM tasks WHERE id=\$1 FOR UPDATE/i,
+    );
     expect(r.statusCode).toBe(200);
     expect(r.json().status).toBe("queued");
     const after = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [t.id]);
@@ -310,15 +322,24 @@ describe("接錯題時改正", () => {
   it("兩題同時互相改接，只有一題變更，另一題收到不能接到後續追問的原因", async () => {
     const left = await wrong();
     const right = await wrong();
-    const result = (child: Task, other: Task) => relink(child, other.id).then(response => {
-      if (response.statusCode === 422) expect(response.body).toContain("不能改接到這一題後面的追問");
-      return response.statusCode;
-    });
-    const results = await queuedAt(groupGate, "group-a",
-      () => result(left, right), () => result(right, left));
+    const result = (child: Task, other: Task) =>
+      relink(child, other.id).then((response) => {
+        if (response.statusCode === 422)
+          expect(response.body).toContain("不能改接到這一題後面的追問");
+        return response.statusCode;
+      });
+    const results = await queuedAt(
+      groupGate,
+      "group-a",
+      () => result(left, right),
+      () => result(right, left),
+    );
     expect(results.toSorted()).toEqual([200, 422]);
     const [changed, kept] = results[0] === 200 ? [left, right] : [right, left];
-    const after = await db.query("SELECT id,parent_id,version FROM tasks WHERE id=ANY($1::uuid[]) ORDER BY version DESC", [[left.id, right.id]]);
+    const after = await db.query(
+      "SELECT id,parent_id,version FROM tasks WHERE id=ANY($1::uuid[]) ORDER BY version DESC",
+      [[left.id, right.id]],
+    );
     expect(after).toEqual([
       { id: changed.id, parent_id: kept.id, version: changed.version + 1 },
       { id: kept.id, parent_id: parent.id, version: kept.version },
@@ -365,7 +386,11 @@ describe("在看板追問", () => {
     });
 
   it("建立新的一題、自動排程，原回答保留，兩題的詳情都看得到對話串", async () => {
-    const r = await withTransactionOrder(() => ask(parent.id, "那 ch3 呢？"), /FOR SHARE OF g/i, /FROM tasks WHERE id=\$1 FOR UPDATE/i);
+    const r = await withTransactionOrder(
+      () => ask(parent.id, "那 ch3 呢？"),
+      /FOR SHARE OF g/i,
+      /FROM tasks WHERE id=\$1 FOR UPDATE/i,
+    );
     expect(r.statusCode).toBe(200);
     const child = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [
       r.json().id,
@@ -396,13 +421,33 @@ describe("在看板追問", () => {
     expect(r.json().status).toBe("awaiting_approval");
   });
   it("不同成員使用同一送出識別碼，分別保留自己的追問與稽核", async () => {
-    const key=randomUUID();
-    const first=await createFollowup(db,parent.id,"請說明範例欄位","小林",key);
-    const second=await createFollowup(db,parent.id,"請說明範例欄位","小周",key);
+    const key = randomUUID();
+    const first = await createFollowup(
+      db,
+      parent.id,
+      "請說明範例欄位",
+      "小林",
+      key,
+    );
+    const second = await createFollowup(
+      db,
+      parent.id,
+      "請說明範例欄位",
+      "小周",
+      key,
+    );
     expect(first.id).not.toBe(second.id);
-    expect(await createFollowup(db,parent.id,"請說明範例欄位","小林",key)).toEqual(first);
-    expect(await db.query("SELECT task_id FROM audit WHERE kind='followup'")).toEqual(expect.arrayContaining([{task_id:first.id},{task_id:second.id}]));
-    expect(await db.query("SELECT id FROM tasks WHERE parent_id=$1",[parent.id])).toHaveLength(2);
+    expect(
+      await createFollowup(db, parent.id, "請說明範例欄位", "小林", key),
+    ).toEqual(first);
+    expect(
+      await db.query("SELECT task_id FROM audit WHERE kind='followup'"),
+    ).toEqual(
+      expect.arrayContaining([{ task_id: first.id }, { task_id: second.id }]),
+    );
+    expect(
+      await db.query("SELECT id FROM tasks WHERE parent_id=$1", [parent.id]),
+    ).toHaveLength(2);
   });
   it("只有已回答的查詢可以追問", async () => {
     await db.query("UPDATE tasks SET status='queued' WHERE id=$1", [parent.id]);

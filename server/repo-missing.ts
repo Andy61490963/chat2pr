@@ -6,7 +6,9 @@ import { repoNotice } from "../shared/project-setup.js";
 
 export type RepoGoneReason = "deleted" | "access" | "missing";
 export type RepoLocation = { id: number; full_name: string };
-export type CheckedRepo = Pick<Project, "id" | "repo" | "config_version"> & { repo_revision: number };
+export type CheckedRepo = Pick<Project, "id" | "repo" | "config_version"> & {
+  repo_revision: number;
+};
 const reasons: Record<RepoGoneReason, string> = {
   deleted: "已在 GitHub 上刪除",
   access: "已移除 GitHub App 的存取權",
@@ -81,15 +83,28 @@ export async function markRepoMissing(
         `專案「${project.name}」的儲存庫找不到了，請重新指定專案、拒絕，或等儲存庫接回`,
       ],
     )
-  ).rows as { id: string; branch: string | null; target_branch: string | null }[];
-  const publishing = waiting.filter(task => task.branch && task.target_branch);
+  ).rows as {
+    id: string;
+    branch: string | null;
+    target_branch: string | null;
+  }[];
+  const publishing = waiting.filter(
+    (task) => task.branch && task.target_branch,
+  );
   if (publishing.length) {
     // 遺失會清空任務分支。保留已開始發布的來源與目標，供管理者重新核准後核對遠端。
-    await c.query(`UPDATE runs r SET result=coalesce(r.result,'{}') || jsonb_build_object('lostPublication',
+    await c.query(
+      `UPDATE runs r SET result=coalesce(r.result,'{}') || jsonb_build_object('lostPublication',
         jsonb_build_object('branch',p.branch,'base',p.target_branch,'repo',$3::text,'repoId',$4::text))
       FROM jsonb_to_recordset($1::jsonb) p(id uuid,branch text,target_branch text)
       WHERE r.task_id=p.id AND r.change_project_id=$2 AND r.completed_at IS NULL AND r.status='publish'`,
-      [JSON.stringify(publishing), project.id, project.repo, project.repo_id ?? null]);
+      [
+        JSON.stringify(publishing),
+        project.id,
+        project.repo,
+        project.repo_id ?? null,
+      ],
+    );
   }
   const deleted = reason === "deleted";
   const ready = (
@@ -251,9 +266,16 @@ export async function repoFound(
 ) {
   await lockRepoGroups(c, [projectId]);
   const p = (
-    await c.query(`SELECT * FROM projects WHERE id=$1 AND ($2::integer IS NULL OR
+    await c.query(
+      `SELECT * FROM projects WHERE id=$1 AND ($2::integer IS NULL OR
       (repo_revision=$2 AND repo=$3 AND config_version=$4)) FOR UPDATE`,
-      [projectId, checked?.repo_revision, checked?.repo, checked?.config_version])
+      [
+        projectId,
+        checked?.repo_revision,
+        checked?.repo,
+        checked?.config_version,
+      ],
+    )
   ).rows[0] as (Project & CheckedRepo) | undefined;
   if (!p) return;
   const moved = found.full_name.toLowerCase() !== p.repo.toLowerCase();

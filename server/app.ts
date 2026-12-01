@@ -381,15 +381,23 @@ export async function buildApp(
         : event === "installation" && body.action === "deleted"
           ? (body.repositories ?? [])
           : [];
-    const deletedRepo = event === "repository" && body.action === "deleted" ? body.repository : undefined;
-    const checkedRepos = new Map<string, { project: CheckedRepo; at?: RepoLocation }>();
+    const deletedRepo =
+      event === "repository" && body.action === "deleted"
+        ? body.repository
+        : undefined;
+    const checkedRepos = new Map<
+      string,
+      { project: CheckedRepo; at?: RepoLocation }
+    >();
     for (const r of deletedRepo ? [deletedRepo] : removed) {
       const p = await db.one<Project & CheckedRepo>(
         "SELECT p.* FROM projects p WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL AND ($2::bigint IS NULL OR repo_id IS NULL OR repo_id=$2)",
         [r.full_name, r.id],
       );
       if (!p) continue;
-      const checked: { project: CheckedRepo; at?: RepoLocation } = { project: p };
+      const checked: { project: CheckedRepo; at?: RepoLocation } = {
+        project: p,
+      };
       checkedRepos.set(p.id, checked);
       if (deletedRepo) continue;
       try {
@@ -414,7 +422,13 @@ export async function buildApp(
       for (const id of [...checkedRepos.keys()].sort()) {
         const checked = checkedRepos.get(id)!;
         if (checked.at) await repoFound(c, id, checked.at, checked.project);
-        else await markRepoMissing(c, checked.project.repo, deletedRepo ? "deleted" : "access", checked.project);
+        else
+          await markRepoMissing(
+            c,
+            checked.project.repo,
+            deletedRepo ? "deleted" : "access",
+            checked.project,
+          );
       }
       // 改名或轉移：GitHub 直接告訴我們新位置，專案跟過去就好。
       if (
@@ -1204,7 +1218,10 @@ export async function buildApp(
         .uuid()
         .parse((req.params as { id: string }).id),
       p = ProjectInput.parse(req.body),
-      old = await db.one<Project & CheckedRepo>("SELECT p.* FROM projects p WHERE id=$1", [id]);
+      old = await db.one<Project & CheckedRepo>(
+        "SELECT p.* FROM projects p WHERE id=$1",
+        [id],
+      );
     if (!old) throw new AppError(404, "找不到專案");
     // 儲存庫找得到時不能換；找不到的專案才可以改指到現在的位置或另一個儲存庫。
     let repointed: RepoLocation | null = null;
@@ -1265,7 +1282,8 @@ export async function buildApp(
             p.setup_mode,
             p.collect_excludes,
             p.sql_server,
-            old.repo_revision, old.repo,
+            old.repo_revision,
+            old.repo,
           ],
         )
       ).rows[0] as Project | undefined;
@@ -1318,7 +1336,8 @@ export async function buildApp(
           missing.repo,
           missing.repo_id ? Number(missing.repo_id) : null,
         );
-        if (found) await db.transaction((c) => repoFound(c, id, found, missing));
+        if (found)
+          await db.transaction((c) => repoFound(c, id, found, missing));
       } catch {
         // 查不到就照常驗證，由驗證結果說明原因。
       }

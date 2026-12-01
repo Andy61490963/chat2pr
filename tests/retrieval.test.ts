@@ -124,92 +124,168 @@ it("管理者補建對話、任務、記憶與結果索引可重跑；版本變�
     await api.close();
   }
 });
-it.each(["群組","專案"])("任務索引等候%s外鍵時，工作票仍可由其他交易讀取與鎖定", async parent => {
-  const project=await fixture();
-  await turnOn();
-  const id=await task(project);
-  // 只觀察任務來源，移除同一筆虛構任務另外產生的結果索引工作。
-  await db.query("DELETE FROM rag_pending WHERE kind<>'task'");
-  const gate=await db.pool.connect();
-  let indexing: Promise<number> | undefined;
-  try {
-    await gate.query("BEGIN");
-    const owner=(await gate.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-    await gate.query(parent==="群組" ? "SELECT id FROM groups WHERE id=$1 FOR UPDATE" :
-      "SELECT id FROM projects WHERE id=$1 FOR UPDATE", [parent==="群組"?"group-a":project]);
-    indexing=new Retrieval(db,model()).indexBatch();
-    const waiting = await vi.waitFor(async () => {
-      const rows=await db.query<{query:string;mode:string}>(`SELECT a.query,l.mode FROM pg_stat_activity a
+it.each(["群組", "專案"])(
+  "任務索引等候%s外鍵時，工作票仍可由其他交易讀取與鎖定",
+  async (parent) => {
+    const project = await fixture();
+    await turnOn();
+    const id = await task(project);
+    // 只觀察任務來源，移除同一筆虛構任務另外產生的結果索引工作。
+    await db.query("DELETE FROM rag_pending WHERE kind<>'task'");
+    const gate = await db.pool.connect();
+    let indexing: Promise<number> | undefined;
+    try {
+      await gate.query("BEGIN");
+      const owner = (await gate.query("SELECT pg_backend_pid() AS pid")).rows[0]
+        .pid;
+      await gate.query(
+        parent === "群組"
+          ? "SELECT id FROM groups WHERE id=$1 FOR UPDATE"
+          : "SELECT id FROM projects WHERE id=$1 FOR UPDATE",
+        [parent === "群組" ? "group-a" : project],
+      );
+      indexing = new Retrieval(db, model()).indexBatch();
+      const waiting = await vi.waitFor(
+        async () => {
+          const rows = await db.query<{ query: string; mode: string }>(
+            `SELECT a.query,l.mode FROM pg_stat_activity a
         JOIN pg_locks l ON l.pid=a.pid AND NOT l.granted
-        WHERE a.datname=current_database() AND $1=ANY(pg_blocking_pids(a.pid))`,[owner]);
-      expect(rows).toHaveLength(1);
-      return rows[0];
-    },{timeout:5000});
-    const available = await db.query("SELECT ref_id FROM rag_pending WHERE kind='task' AND ref_id=$1 FOR UPDATE SKIP LOCKED",[id]);
-    expect({waiting, available}).toEqual({
-      waiting: {query:expect.stringContaining(parent==="群組"?"FROM groups":"FROM projects"),mode:"ShareLock"},
-      available:[{ref_id:id}],
-    });
-  } finally {
-    await gate.query("ROLLBACK");
-    gate.release();
-    await indexing;
-  }
-  expect(await db.query("SELECT ref_id,group_id,project_id FROM embeddings WHERE kind='task'")).toEqual([{ref_id:id,group_id:"group-a",project_id:project}]);
-  expect(await db.query("SELECT ticket FROM rag_pending")).toHaveLength(0);
-});
+        WHERE a.datname=current_database() AND $1=ANY(pg_blocking_pids(a.pid))`,
+            [owner],
+          );
+          expect(rows).toHaveLength(1);
+          return rows[0];
+        },
+        { timeout: 5000 },
+      );
+      const available = await db.query(
+        "SELECT ref_id FROM rag_pending WHERE kind='task' AND ref_id=$1 FOR UPDATE SKIP LOCKED",
+        [id],
+      );
+      expect({ waiting, available }).toEqual({
+        waiting: {
+          query: expect.stringContaining(
+            parent === "群組" ? "FROM groups" : "FROM projects",
+          ),
+          mode: "ShareLock",
+        },
+        available: [{ ref_id: id }],
+      });
+    } finally {
+      await gate.query("ROLLBACK");
+      gate.release();
+      await indexing;
+    }
+    expect(
+      await db.query(
+        "SELECT ref_id,group_id,project_id FROM embeddings WHERE kind='task'",
+      ),
+    ).toEqual([{ ref_id: id, group_id: "group-a", project_id: project }]);
+    expect(await db.query("SELECT ticket FROM rag_pending")).toHaveLength(0);
+  },
+);
 
 it("第二筆向量無法保存時，第一筆已完成，其餘工作可在下一批完成", async () => {
   await fixture();
   await turnOn();
   await msg("sample1", "第一筆");
   await msg("sample2", "第二筆");
-  const invalid = new Retrieval(db, { embed: async () => [Array(1024).fill(1), [1]] });
+  const invalid = new Retrieval(db, {
+    embed: async () => [Array(1024).fill(1), [1]],
+  });
   await expect(invalid.indexBatch()).rejects.toThrow();
-  expect(await db.query("SELECT ref_id FROM embeddings ORDER BY ref_id")).toEqual([{ ref_id: "sample1" }]);
-  expect(await db.query("SELECT ref_id FROM rag_pending")).toEqual([{ ref_id: "sample2" }]);
+  expect(
+    await db.query("SELECT ref_id FROM embeddings ORDER BY ref_id"),
+  ).toEqual([{ ref_id: "sample1" }]);
+  expect(await db.query("SELECT ref_id FROM rag_pending")).toEqual([
+    { ref_id: "sample2" },
+  ]);
   const valid = new Retrieval(db, model());
   expect(await valid.indexBatch()).toBe(1);
   expect(await valid.indexBatch()).toBe(0);
-  expect(await db.query("SELECT ref_id FROM embeddings ORDER BY ref_id")).toEqual([{ ref_id: "sample1" }, { ref_id: "sample2" }]);
+  expect(
+    await db.query("SELECT ref_id FROM embeddings ORDER BY ref_id"),
+  ).toEqual([{ ref_id: "sample1" }, { ref_id: "sample2" }]);
 });
 it("推論期間訊息換群組，即使票號相同也須重讀來源才建立索引", async () => {
   await fixture();
   await turnOn();
   await db.query("INSERT INTO groups(id,name) VALUES('sample-b','範例乙')");
   await msg("sample1", "範例摘要");
-  const moved = new Retrieval(db, { embed: async texts => {
-    await db.query("UPDATE messages SET group_id='sample-b' WHERE id='sample1'");
-    return model().embed(texts);
-  } });
+  const moved = new Retrieval(db, {
+    embed: async (texts) => {
+      await db.query(
+        "UPDATE messages SET group_id='sample-b' WHERE id='sample1'",
+      );
+      return model().embed(texts);
+    },
+  });
   await moved.indexBatch();
   expect(await db.query("SELECT id FROM embeddings")).toHaveLength(0);
   expect(await new Retrieval(db, model()).indexBatch()).toBe(1);
-  expect(await db.query("SELECT group_id FROM embeddings")).toEqual([{ group_id: "sample-b" }]);
+  expect(await db.query("SELECT group_id FROM embeddings")).toEqual([
+    { group_id: "sample-b" },
+  ]);
 });
-it.each(["票號","內容","專案"])("推論後%s已變更，保留新工作並在下次只存最新向量", async change => {
-  const p=await fixture();
-  const q=await db.one<{id:string}>("INSERT INTO projects(name,repo) VALUES('範例乙','example/second') RETURNING id");
-  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-a',$1)",[q.id]);
-  await turnOn();
-  const id=await task(p);
-  await db.query("DELETE FROM rag_pending WHERE kind<>'task'");
-  const original=await db.one<{ticket:string}>("SELECT ticket FROM rag_pending WHERE kind='task' AND ref_id=$1",[id]);
-  const fake=model();
-  const embed=fake.embed.getMockImplementation()!;
-  fake.embed.mockImplementationOnce(async texts=>{
-    await db.query("UPDATE tasks SET title=$2,project_id=$3 WHERE id=$1",[id,change==="內容"?"新版範例":"營收報表",change==="專案"?q.id:p]);
-    if(change!=="票號") await db.query("UPDATE rag_pending SET ticket=$2 WHERE kind='task' AND ref_id=$1",[id,original.ticket]);
-    return embed(texts);
-  });
-  const index=new Retrieval(db,fake);
-  await index.indexBatch();
-  expect(await db.query("SELECT id FROM embeddings WHERE kind='task' AND ref_id=$1",[id])).toHaveLength(0);
-  expect(await db.query("SELECT ticket FROM rag_pending WHERE kind='task' AND ref_id=$1",[id])).toHaveLength(1);
-  await index.indexBatch();
-  expect(await db.query("SELECT project_id FROM embeddings WHERE kind='task' AND ref_id=$1",[id])).toEqual([{project_id:change==="專案"?q.id:p}]);
-  expect(fake.embed.mock.calls.at(-1)?.[0].join(" ")).toContain(change==="內容"?"新版範例":"營收報表");
-});
+it.each(["票號", "內容", "專案"])(
+  "推論後%s已變更，保留新工作並在下次只存最新向量",
+  async (change) => {
+    const p = await fixture();
+    const q = await db.one<{ id: string }>(
+      "INSERT INTO projects(name,repo) VALUES('範例乙','example/second') RETURNING id",
+    );
+    await db.query(
+      "INSERT INTO group_projects(group_id,project_id) VALUES('group-a',$1)",
+      [q.id],
+    );
+    await turnOn();
+    const id = await task(p);
+    await db.query("DELETE FROM rag_pending WHERE kind<>'task'");
+    const original = await db.one<{ ticket: string }>(
+      "SELECT ticket FROM rag_pending WHERE kind='task' AND ref_id=$1",
+      [id],
+    );
+    const fake = model();
+    const embed = fake.embed.getMockImplementation()!;
+    fake.embed.mockImplementationOnce(async (texts) => {
+      await db.query("UPDATE tasks SET title=$2,project_id=$3 WHERE id=$1", [
+        id,
+        change === "內容" ? "新版範例" : "營收報表",
+        change === "專案" ? q.id : p,
+      ]);
+      if (change !== "票號")
+        await db.query(
+          "UPDATE rag_pending SET ticket=$2 WHERE kind='task' AND ref_id=$1",
+          [id, original.ticket],
+        );
+      return embed(texts);
+    });
+    const index = new Retrieval(db, fake);
+    await index.indexBatch();
+    expect(
+      await db.query(
+        "SELECT id FROM embeddings WHERE kind='task' AND ref_id=$1",
+        [id],
+      ),
+    ).toHaveLength(0);
+    expect(
+      await db.query(
+        "SELECT ticket FROM rag_pending WHERE kind='task' AND ref_id=$1",
+        [id],
+      ),
+    ).toHaveLength(1);
+    await index.indexBatch();
+    expect(
+      await db.query(
+        "SELECT project_id FROM embeddings WHERE kind='task' AND ref_id=$1",
+        [id],
+      ),
+    ).toEqual([{ project_id: change === "專案" ? q.id : p }]);
+    expect(fake.embed.mock.calls.at(-1)?.[0].join(" ")).toContain(
+      change === "內容" ? "新版範例" : "營收報表",
+    );
+  },
+);
 
 it("撤回不會讓推論中的舊版本復活；保存期縮短時立即停止讀取，清理後刪除向量", async () => {
   const p = await fixture();
