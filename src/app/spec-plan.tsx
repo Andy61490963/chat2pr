@@ -348,6 +348,7 @@ export function PlanDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const id = plan?.id ?? ("id" in entry ? entry.id : null);
+  const discardVersion = plan?.version ?? state.specPlans?.find(item => item.id === id)?.version;
   async function send(url: string, body?: object) {
     setBusy(true);
     setError("");
@@ -504,19 +505,21 @@ export function PlanDialog({
                   >
                     重新規劃
                   </Button>
-                  <ConfirmButton
-                    variant="ghost"
-                    className={touch}
-                    dialogActionClassName={touch}
-                    disabled={busy}
-                    title="捨棄這份草稿？"
-                    description="原始清單與修改任務會保留，之後可以再次規劃。"
-                    confirm="確認捨棄"
-                    onConfirm={() => change({ action: "discard" })}
-                  >
-                    捨棄草稿
-                  </ConfirmButton>
                 </>
+              )}
+              {id && discardVersion !== undefined && (
+                <ConfirmButton
+                  variant="ghost"
+                  className={touch}
+                  dialogActionClassName={touch}
+                  disabled={busy}
+                  title="捨棄這份草稿？"
+                  description="原始清單與修改任務會保留，之後可以再次規劃。"
+                  confirm="確認捨棄"
+                  onConfirm={() => void send("/api/spec-plans/" + id, {action:"discard",version:discardVersion})}
+                >
+                  捨棄草稿
+                </ConfirmButton>
               )}
             </div>
           </>

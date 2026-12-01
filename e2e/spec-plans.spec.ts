@@ -298,3 +298,22 @@ test("從收件匣選取兩張未核准任務，核對版次與缺漏後可填�
   await expect(dialog.getByLabel("排除「"+items[1].title+"」的原因")).toBeVisible();
   await expect(restore).toHaveCount(0);
 });
+
+test('首次檢查遇到遠端暫時失敗時，仍可依清單版本捨棄草稿',async({page})=>{
+  const entry={id:'sampledraft',groupId:group.id,branch:'main',version:3,status:'planning' as const};
+  await mockDashboard(page,{state:{specPlans:[entry],tasks:[],pickLists:[]}});
+  let discarded=false;
+  await page.route('**/api/spec-plans/sampledraft',async route=>{
+    if(route.request().method()==='GET') return route.fulfill({status:503,json:{error:'遠端分支暫時無法確認'}});
+    expect(route.request().postDataJSON()).toEqual({action:'discard',version:3});
+    discarded=true;
+    await route.fulfill({json:{...entry,version:4,status:'discarded'}});
+  });
+  await page.goto('/');
+  await page.getByRole('button',{name:/檢查草稿/}).click();
+  await expect(page.getByRole('alert').filter({hasText:'遠端分支暫時無法確認'})).toBeVisible();
+  await page.getByRole('button',{name:'捨棄草稿'}).click({timeout:3000});
+  await page.getByRole('button',{name:'確認捨棄'}).click();
+  await expect(page.getByRole('dialog',{name:'規格計畫草稿'})).toBeHidden();
+  expect(discarded).toBe(true);
+});
