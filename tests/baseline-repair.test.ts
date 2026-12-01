@@ -211,6 +211,17 @@ it("只新增說明與一項測試，兩次完整命令成功而有三十四項�
   expect(task.review_note).toContain("略過的三十四項是否相同仍待人工確認");
 });
 
+it("只有命令比對時，即使審查漏寫備註也不能讓使用者誤認略過項目已逐項核對", async () => {
+  const run = await autoScenario([ok, ok, ok], {
+    additions: ["docs/example.md", "tests/ExampleTests.cs"],
+    review: { passed: true, blocker: "none", evidenceBasis: "commandPair", findings: [], notes: [] },
+  });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({ published: 1, coded: 1 });
+  const task = await db.one<{ review_note: string }>("SELECT review_note FROM tasks WHERE id=$1", [run.task.id]);
+  expect(task.review_note).toContain("未取得逐項報告，略過項目是否相同仍待人工確認");
+});
+
 it("設定快取不證明本次基底成功，兩次測試使用同名不同映像時不得宣稱未觀察到退步", async () => {
   const first = `sha256:${"1".repeat(64)}`;
   const second = `sha256:${"2".repeat(64)}`;
