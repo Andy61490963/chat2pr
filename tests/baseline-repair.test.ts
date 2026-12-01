@@ -280,11 +280,21 @@ it("核准條件要求提供逐項測試報告時，不可用兩次退出碼或�
   expect((await run.reload()).last_error).toContain("逐項報告");
 });
 
-it.each(["tests/ExampleTests.cs", "tests/vitest.config.ts", "Directory.Build.props", "scripts/test.sh"])("兩次命令成功也不能僅靠退出碼採信更動 %s 的候選", async path => {
-  const run = await autoScenario([ok,ok,ok], { additions:[path], previousContent:"既有內容", review:{passed:true,blocker:"none",evidenceBasis:"commandPair",findings:[],notes:[]} });
+it.each(["src/stock.ts", "tests/ExampleTests.cs", "tests/vitest.config.ts", "Directory.Build.props", "scripts/test.sh"])("更動既有 %s 時發布通過審查的候選，並說明證據限制", async path => {
+  const run = await autoScenario([ok,ok,ok], { additions:[path], previousContent:"既有內容", review:{passed:true,blocker:"none",evidenceBasis:"commandPair",evidenceRequest:"none",findings:[],notes:[]} });
   await run.execution.execute(run.task.id);
   expect(run.observations[0]).toMatchObject({conclusion:null});
-  expect(run.counts()).toMatchObject({published:0,coded:1});
+  expect(run.counts()).toMatchObject({published:1,coded:1});
+  const task = await run.reload();
+  expect(task.status).toBe("ready");
+  expect(task.review_note).toContain("不能證明既有測試未受影響");
+});
+
+it.each(["必須提供逐項報告，讓倉管核對庫存", "須提供逐項報告匯出檔", "需提供逐項報告畫面", "不需提供既有測試的逐項報告"])("業務或否定條件「%s」不會要求系統補測試報告", async acceptance => {
+  const run = await autoScenario([ok,ok,ok], { additions:["src/stock.ts"], acceptance, review:{passed:true,blocker:"none",evidenceBasis:"none",evidenceRequest:"none",findings:[],notes:[]} });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({published:1,coded:1});
+  expect((await run.reload()).status).toBe("ready");
 });
 
 it.each(["基底", "命令"])("設定指紋命中但%s不同時，先前的成功不能取代本次失敗", async change => {
