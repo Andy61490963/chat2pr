@@ -152,6 +152,7 @@ async function work(
   twice = false,
   diagnostics?: string,
   legacyRunner = false,
+  phaseTransport?: (path: string, value: unknown) => Promise<unknown>,
 ) {
   const { id } = await db.one<{ id: string }>(
     "SELECT id FROM tasks WHERE spec_plan_id=$1 ORDER BY created_at DESC LIMIT 1",
@@ -189,6 +190,7 @@ async function work(
           packages: false,
         });
         calls++;
+        if (phaseTransport) return await phaseTransport(path,value) as T;
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -1348,4 +1350,20 @@ it("排隊後圖片引用失效時顯示共同的圖片處理方式，不占用�
   expect(await work(plan,()=>{throw new Error("不應呼叫模型")})).toBe(0);
   expect((await get(plan.id)).detail).toContain("重新送出");
   expect(await db.query("SELECT id FROM runs")).toEqual([]);
+});
+it("完整存取專案的規劃經執行器送達容器建立邊界，只掛載唯讀工作區並隔離網路與日誌", async () => {
+  const { withPlanningRunner } = await import("./planning-runner-fixture.js");
+  await db.query("UPDATE projects SET full_access=true WHERE id=$1",[target.projectId]);
+  await db.query(`UPDATE settings SET value=value||'{"container_network":"open","code_downloads":true}'::jsonb`);
+  const plan=await start((await seed(1)).source);
+  await withPlanningRunner(async ({phase, options, extraNetworks}) => {
+    await work(plan,()=>{throw new Error("不應呼叫模型")},false,undefined,false,phase);
+    expect(options).toHaveLength(1);
+    const [container] = options;
+    expect(container.HostConfig?.Binds?.map(bind=>bind.slice(bind.indexOf(":")+1))).toEqual(["/workspace:ro","/baseline:ro"]);
+    expect(container.HostConfig?.NetworkMode).toBe("verify-plan303_workers");
+    expect(container.HostConfig?.LogConfig).toEqual({Type:"none",Config:{}});
+    expect(container.Env).toEqual(["HOME=/tmp/home","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null"]);
+    expect(extraNetworks).toEqual([]);
+  });
 });
