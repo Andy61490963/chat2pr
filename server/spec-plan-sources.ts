@@ -1,3 +1,4 @@
+import { maskCredentials } from "../shared/credentials.js";
 import { createHash } from "node:crypto";
 import type { PlanItem, PlanSelection } from "../shared/spec-plan.js";
 import type { Message, Task } from "../shared/types.js";
@@ -232,7 +233,7 @@ export async function planSources(
   const sources = messages.map((m) => ({
     id: m.id,
     name: m.document_name ? redact(m.document_name) : null,
-    text: m.text ? redact(m.text) : null,
+    text: m.text ? maskCredentials(m.text) : null,
     token: m.token,
   }));
   return {

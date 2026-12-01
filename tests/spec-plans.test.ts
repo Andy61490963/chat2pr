@@ -1214,3 +1214,19 @@ it("完整來源超過規劃文字上限會在排隊前拒絕且保留清單", a
   expect(await db.query("SELECT id FROM tasks")).toEqual([]);
   expect(await db.one("SELECT closed_at FROM pick_lists WHERE id=$1",[list.id])).toEqual({closed_at:null});
 });
+it.each(["清單","既有任務"])("%s的五份文件逐字送到規劃工作",async kind=>{
+  const list=await seed(1);
+  const docs=Array.from({length:5},(_,i)=>({id:"doc"+i,text:`開頭${i}${"a".repeat(5050)}中段${i}${"b".repeat(5050)}結尾${i}`}));
+  for(const doc of docs) await db.query("INSERT INTO messages(id,group_id,type,text,document_name) VALUES($1,'group-a','document',$2,'範例.txt')",[doc.id,doc.text]);
+  const items=list.items.map(i=>({...i,source_ids:docs.map(d=>d.id),evidence:docs.map(d=>({mechanism:"direct",source_kind:"message",source_id:d.id,source_hash:sha(d.text)}))}));
+  await db.query("UPDATE pick_lists SET items=$2 WHERE id=$1",[list.id,JSON.stringify(items)]);
+  let source:PlanSelection=list.source;
+  if(kind==="既有任務"){
+    expect((await post("/api/pick-lists/"+list.id+"/resolve",{version:1,itemIds:items.map(i=>i.id)})).statusCode).toBe(200);
+    source={kind:"tasks",tasks:await db.query("SELECT id,version FROM tasks WHERE mode='change'")};
+  }
+  const plan=await start(source);
+  let received:unknown;
+  await work(plan,input=>{received=input.sources.map(({id,text})=>({id,text}));return output(input.items)});
+  expect(received).toEqual(docs);
+});
