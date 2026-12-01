@@ -26,6 +26,8 @@ import {
 } from "../server/execution.js";
 import { GitHub, BranchUnavailable } from "../server/github.js";
 import { Line } from "../server/line.js";
+import { LineChatPlatform } from "../server/line-platform.js";
+import { flushLinePrivate } from "../server/line-private.js";
 import { Budget } from "../server/budget.js";
 import { Tasks } from "../server/tasks.js";
 import { recoverInterrupted, startJobs } from "../server/jobs.js";
@@ -39,6 +41,29 @@ import { subscriptionGateName } from "../server/subscription-gate.js";
 import { parseFailure, primaryFix } from "../shared/failure-text.js";
 beforeEach(reset);
 afterAll(() => db.close());
+
+it("同一需求重試後又失敗，節流期間不重送，期滿後能私訊仍需處理的新執行", async () => {
+  const run = await scenario();
+  await db.query("UPDATE settings SET value=value || $1::jsonb",[JSON.stringify({admin_line_id:"ExampleAdmin",admin_notify_platform:"line",line_private_mode:"all",line_group_reserve_percent:0})]);
+  const send = vi.spyOn(LineChatPlatform.prototype,"sendToAdmin").mockResolvedValue(undefined);
+  try {
+    run.change({failTests:true});
+    await run.execution.execute(run.task.id);
+    await flushLinePrivate(db,"ExampleToken305");
+    expect(send).toHaveBeenCalledTimes(1);
+    const first = await db.one<Task>("SELECT * FROM tasks WHERE id=$1",[run.task.id]);
+    expect(first.status).toBe("failed");
+    await dashboardAction(first.id,"retry",first.version);
+    await run.execution.execute(first.id);
+    expect(await db.one("SELECT status FROM tasks WHERE id=$1",[first.id])).toMatchObject({status:"failed"});
+    expect(await db.one("SELECT count(*)::int AS count FROM runs WHERE task_id=$1",[first.id])).toMatchObject({count:2});
+    await flushLinePrivate(db,"ExampleToken305");
+    expect(send).toHaveBeenCalledTimes(1);
+    await db.query("UPDATE notifications SET created_at=created_at-interval '31 minutes',sent_at=sent_at-interval '31 minutes' WHERE task_id=$1",[first.id]);
+    await flushLinePrivate(db,"ExampleToken305");
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally { send.mockRestore(); }
+});
 async function scenario() {
   const projectId = await fixture();
   const task = await db.one<Task>(
