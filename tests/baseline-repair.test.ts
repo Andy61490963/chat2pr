@@ -373,9 +373,21 @@ it.each(["缺少原因","只要求再次補測","仍須修正","無效後重試"
 it("只有候選成功的結論不能冒充逐檔比對，系統限制與十項審查意見分開",async()=>{
   const notes=Array.from({length:10},(_,index)=>"請人工核對示範項目"+(index+1));
   const run=await autoScenario([ok,ok],{keepSetup:true,review:{...reviewDecision(),evidenceBasis:"selectionReviewed",notes}});
+  const sha = "2".repeat(40);
+  const object = async () => ({data:{sha}});
+  const create = vi.fn(async (_request:{body:string}) => ({
+    data:{number:2,html_url:"https://github.com/test/repo/pull/2"},
+  }));
+  run.github.client = async () => ({
+    git:{getCommit:async()=>({data:{tree:{sha}}}),createBlob:object,createTree:object,createCommit:object,createRef:object},
+    pulls:{create},
+  } as unknown as Awaited<ReturnType<GitHub["client"]>>);
+  run.github.publish = GitHub.prototype.publish.bind(run.github);
   await run.execution.execute(run.task.id);
-  expect(run.counts().published).toBe(1);
-  const body=run.publishedReport();
+  expect((await run.reload()).status).toBe("ready");
+  expect(create).toHaveBeenCalledOnce();
+  const body = create.mock.calls[0][0].body;
+  expect(body).toContain("Closes #1");
   expect(body).toContain("系統觀測限制");
   expect(body).not.toContain("沒有觀察到既有測試由通過變成失敗");
   expect(body.split("\n").filter(line=>line.startsWith("- [ ] "))).toEqual(notes.map(item=>"- [ ] "+item));
