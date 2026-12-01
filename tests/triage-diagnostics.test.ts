@@ -107,10 +107,12 @@ it.each(["訂閱", "金鑰"])("%s判讀器的觀察清單與實際送出的非�
   let list: unknown;
   let images: string[] = [];
   let schema;
+  let prompt: string | undefined;
   if (mode === "訂閱") {
     const classifier = new CodexClassifier({ upload: async () => {}, async call<T>(_path: string, body: unknown) {
       const {job} = body as { job: { prompt: string; images: {id: string}[]; schema: unknown } };
       list = JSON.parse(job.prompt.split("（JSON）：\n").at(-1)!).observationSourceIds;
+      prompt = job.prompt.split("（JSON）：\n")[0];
       images = job.images.map(image => image.id);
       schema = job.schema;
       return {exitCode: 0, stdout: "", stderr: ""} as T;
@@ -119,6 +121,7 @@ it.each(["訂閱", "金鑰"])("%s判讀器的觀察清單與實際送出的非�
   } else {
     vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
+      prompt = body.instructions;
       const content = body.input[0].content as {type: string; text: string}[];
       list = JSON.parse(content[0].text).observationSourceIds;
       images = content.flatMap((part, index) => part.type === "input_image" ? [content[index-1].text.replace("以下圖片屬於訊息 ", "")] : []);
@@ -128,9 +131,38 @@ it.each(["訂閱", "金鑰"])("%s判讀器的觀察清單與實際送出的非�
     await expect(new OpenAIClassifier(budget).classify(input)).rejects.toThrow();
   }
   expect(images).toEqual(["新圖", "舊圖"]);
+  expect(prompt).toContain("missing[0]");
+  expect(prompt).toContain("question 請對方補傳那張圖片");
   expect(list).toEqual(images.filter(id => id !== "舊圖"));
   expect(schema).toMatchObject({ properties: { imageObservations: { minItems: 1, maxItems: 1,
     items: { properties: { sourceId: {enum: list} } } } } });
+});
+
+it.each(["直接引用與檢索", "只有檢索"])("%s圖片：解析實際送圖的觀察", async scenario => {
+  const direct = scenario === "直接引用與檢索";
+  const png = await sharp({create: {width: 1, height: 1, channels: 3, background: "white"}}).png().toBuffer();
+  const messages = (direct ? ["引用", "檢索"] : ["檢索"]).map(id => ({id, type: "image", image: png,
+    image_mime: "image/png", contextOnly: true, contextOrigin: id === "引用" ? "direct" : "rag"} as Message));
+  const expected = direct ? ["引用"] : [];
+  const classify = (ids: string[]) => new CodexClassifier({upload: async () => {}, async call<T>(_path: string, body: unknown) {
+    const {job} = body as {job: {prompt: string; images: {id: string}[]; schema: {properties: {
+      imageObservations: {minItems: number; maxItems: number; items: {properties: {sourceId: object}}}
+    }}}};
+    expect(job.images.map(image => image.id)).toEqual(messages.map(message => message.id));
+    expect(JSON.parse(job.prompt.split("（JSON）：\n").at(-1)!).observationSourceIds).toEqual(expected);
+    const schema = job.schema.properties.imageObservations;
+    if (!direct) {
+      expect(schema).toMatchObject({minItems: 0, maxItems: 0});
+      expect(schema.items.properties.sourceId).toEqual({type: "string"});
+    }
+    return {exitCode: 0, stderr: "", stdout: JSON.stringify({final: JSON.stringify({decisions: [], imageObservations:
+      ids.map(sourceId => ({sourceId, summary: output, text: "", uncertainties: [], intent: "reference"}))})})} as T;
+  }}).classify({messages, tasks: [], context: {}, model: "gpt-5.4-mini", reservation: null});
+  expect((await classify(expected)).observations?.map(item => item.sourceId)).toEqual(expected);
+  if (direct) {
+    await expect(classify(["引用", "檢索"])).rejects.toMatchObject({code: "image_observations", evidence: {observations: {extra: 1}}});
+    await expect(classify([])).rejects.toMatchObject({code: "image_observations", evidence: {observations: {missing: 1}}});
+  }
 });
 
 it.each([[6, 6], [7, 6], [11, 6], [3, 1]])("%i 張圖片實際送出 %i 張時只為送出的來源寫觀察", async (total, supplied) => {

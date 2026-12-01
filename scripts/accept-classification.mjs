@@ -29,6 +29,7 @@ const effort = arg("--effort", "high");
 assert.equal(effort, "high", "正式設定驗收必須使用 high 推論，不降級碰運氣");
 const selectedCases = arg("--cases", "").split(",").filter(Boolean);
 const onlyImageBatch = selectedCases.length === 1 && selectedCases[0] === "issue-313";
+assert(!selectedCases.includes("issue-313") || onlyImageBatch, "issue-313 只能單獨執行，請分開指定 --cases");
 const runtime = JSON.parse(await readFile(runtimePath, "utf8"));
 const fixtures = onlyImageBatch ? {} : JSON.parse(await readFile(fixturesPath, "utf8"));
 for (const name of onlyImageBatch ? [] : ["clear", "similar", "casual", "blurred", "injection"])
@@ -532,7 +533,8 @@ try {
     assert.deepEqual(new Set(active.decisions.flatMap(item => item.sourceIds)), new Set(ids));
     assert(active.decisions.every(item => item.imageSourceIds.every(id => ids.slice(0, 6).includes(id))));
     assert(active.decisions.some(item => item.kind === "clarification" && item.sourceIds.includes("txt9") &&
-      /img11|第\s*(?:11|十一)\s*張/.test(item.missing.join(" ")) && /補|重[新傳]|再.*傳/.test(item.missing.join(" "))));
+      item.sourceIds.includes("img11") && item.missing[0]?.trim() && item.question?.text.trim()),
+      "第九則文字與第十一張圖片必須在同一筆補問決定，且有缺項與問題");
     assert.equal((await db.query("SELECT id FROM messages WHERE processed")).length, 24);
   });
   for (let i = 1; i <= 3; i++)

@@ -49,17 +49,21 @@ console.log(await ledger.summary());
 
 ledger 只能放識別碼、已遮蔽摘要與證據檔的路徑／SHA-256；不得放 API 金鑰、Cookie、完整授權標頭或 Codex 登入 JSON。圖片和來源原文仍由應用程式保留期限管理。
 
-## 通過標準
-
-### 圖片超量的真實分類比較（#313）
+## 圖片超量的真實分類比較（#313）
 
 使用以上 `setup.ts` 已啟動、只含驗收憑證的專屬實例。沿用 `scripts/accept-classification.mjs` 的訂閱執行器、`high` 推論與隔離資料庫（15440）。這個工具會重設該實例的 `classification_matrix_test`，不可與別人共用。無須外部圖片集。先將 `$runtime` 設為這個實例的 `runtime.json` 路徑，`$report` 設為本輪獨立報告路徑。由審查者經主機排隊腳本執行：
 
 ```powershell
+$bash = (Get-Command bash.exe -ErrorAction Stop).Source
+$heavy = (Resolve-Path (Read-Host '請輸入主機提供的 heavy.sh 排隊工具路徑') -ErrorAction Stop).Path
 & $bash $heavy node --import tsx scripts/accept-classification.mjs --runtime $runtime --cases issue-313 --output $report --run
 ```
 
-不加 `--run` 不呼叫模型。有 `--run` 每輪一次分類、不重試；比較新舊版時，在兩份隔離的開發版本使用同一份案例腳本，分別載入各自的 `server/triage.ts`，各跑一次，共兩次。案例產生 11 張 PNG、4 份不支援的文件、9 則文字。第 9 則要求依第 11 張圖片修改。須有且只有前 6 張的觀察、全部 24 則有決定且已處理、沒有選用未送出的圖，而且針對第 11 張明確補問並要求補傳。人工另核對摘要未猜測未見內容。單輪結果不能推估正式模型失敗率；沒有發送群組訊息或執行修改。
+`issue-313` 須單獨指定。不加 `--run` 不呼叫模型；加上後每輪分類一次，不重試。比較新舊版時，在兩份隔離的開發版本使用同一份案例腳本，分別載入各自的 `server/triage.ts`，各跑一次，共兩次。案例產生 11 張 PNG、4 份不支援的文件、9 則文字。第 9 則要求依第 11 張圖片修改。
+
+腳本檢查只有前 6 張有觀察、全部 24 則有決定且已處理、沒有選用未送出的圖，以及 `txt9` 與 `img11` 同在一筆有 `missing` 和 `question` 的 `clarification`。**審查者須閱讀報告 `cases[].decisions` 的完整決定**：確認第一項缺件指出第 11 張沒看到（可用範圍表達），問題確實請對方補傳該圖，摘要也沒有猜測或聲稱看過。腳本不判斷這些文字的意思。單輪結果不能推估正式模型失敗率；沒有發送群組訊息或執行修改。
+
+## 通過標準
 
 - `tests/instance-isolation.test.ts` 用真 Docker 比對同 run ID 不同 instance 的工作卷、取消、清理與 heartbeat；無 instance 的舊哨兵也必須持續運作。
 - `tests/source-cache.test.ts` 驗證冷快取、命中、增量、逾時及取消後仍可使用。快取不隨單次工作 dispose 刪除。
