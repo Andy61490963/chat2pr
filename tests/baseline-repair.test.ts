@@ -42,8 +42,11 @@ async function autoScenario(
     additions?: string[];
     keepSetup?: boolean;
     imageIds?: string[];
+    modelText?: string;
+    excludedProof?: { path: string; content: string };
+    acceptance?: string;
     reviewObservation?: (observation: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string; evidenceRequest?: string };
-    review?: { passed: boolean; findings: string[]; notes?: string[]; blocker?: string };
+    review?: { passed: boolean; findings: string[]; notes?: string[]; blocker?: string; evidenceBasis?: string };
   } = {},
 ) {
   const projectId = await fixture();
@@ -61,6 +64,7 @@ async function autoScenario(
     "UPDATE projects SET setup_mode='auto',validated_at=NULL,enabled=false,install_command='',test_command=''",
   );
   const github = new GitHub();
+  if (opts.acceptance) await db.query("UPDATE tasks SET acceptance=jsonb_build_array($2::text) WHERE id=$1", [task.id,opts.acceptance]);
   let sha = "1111111aaaaaaaaa";
   github.base = async () => sha;
   github.archive = async () => new Blob(["archive"]).stream();
@@ -124,11 +128,13 @@ async function autoScenario(
         coded++;
         prompt = body.job?.prompt ?? "";
         feedback = body.job?.feedback ?? "";
+        if (opts.modelText) return { ...ok, stdout: JSON.stringify({final: opts.modelText}) } as T;
       }
       if (body.phase === "collect")
         return {
           ...ok,
           stdout: JSON.stringify({
+            ...(opts.excludedProof ? { comparison: opts.excludedProof } : {}),
             ...(coded && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: null, after: { bytes: 1, mode: "100644", hash: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" } })) } : {}),
             files: coded && opts.additions ? opts.additions.map(path => ({ path, content: "YQ==", mode: "100644" })) : coded
               ? [
@@ -212,6 +218,36 @@ it("設定快取不證明本次基底成功，兩次測試使用同名不同映�
   await run.execution.execute(run.task.id);
   expect(run.observations[0]).toMatchObject({ baselineImageId: first, candidateImageId: second, conclusion: null });
   expect(run.counts()).toMatchObject({ coded: 1, published: 0 });
+});
+
+it.each(["obj/result.trx", "obj/comparison.json", "obj/tests.log", "模型摘要"])("候選自行提供%s時，不能讓獨立審查把逐項相同當成系統結論", async source => {
+  const claim = "示範測試逐項相同";
+  const run = await autoScenario([ok,ok,ok], {
+    additions: ["docs/example.md", "tests/ExampleTests.cs"],
+    excludedProof: {path:source,content:claim}, modelText: claim,
+    review: {passed:true,blocker:"none",evidenceBasis:"individualCases",findings:[],notes:[]},
+  });
+  await run.execution.execute(run.task.id);
+  expect(JSON.stringify(run.observations)).not.toContain(claim);
+  expect(run.counts()).toMatchObject({published:0,coded:1});
+  expect((await run.reload()).last_error).toContain("逐項報告");
+});
+
+it("核准條件要求提供逐項測試報告時，不可用兩次退出碼或模型通過判決代替", async () => {
+  const run = await autoScenario([ok,ok,ok], {
+    additions: ["docs/example.md", "tests/ExampleTests.cs"], acceptance:"必須提供逐項測試報告",
+    review: {passed:true,blocker:"none",evidenceBasis:"commandPair",findings:[],notes:[]},
+  });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({ published:0, coded:1 });
+  expect((await run.reload()).last_error).toContain("逐項報告");
+});
+
+it.each(["tests/Existing.test.ts", "tests/vitest.config.ts", "Directory.Build.props", "scripts/test.sh"])("兩次命令成功也不能僅靠退出碼採信更動 %s 的候選", async path => {
+  const run = await autoScenario([ok,ok,ok], { additions:[path], review:{passed:true,blocker:"none",evidenceBasis:"commandPair",findings:[],notes:[]} });
+  await run.execution.execute(run.task.id);
+  expect(run.observations[0]).toMatchObject({conclusion:null});
+  expect(run.counts()).toMatchObject({published:0,coded:1});
 });
 
 it.each([true, false])("審查只要求重跑候選時，最多補證一次、審同一份候選且不修改程式（補證足夠：%s）", async sufficient => {
