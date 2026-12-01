@@ -1,5 +1,5 @@
 import { beforeEach, afterAll, it, expect, vi } from "vitest";
-import { groupGate, queuedAt } from "./transaction-order.js";
+import { groupGate, queuedAt, withTransactionOrder } from "./transaction-order.js";
 import { Retrieval } from "../server/retrieval.js";
 import { reviewVerdict } from "../server/pr-body.js";
 import { phaseEndEvents } from "../server/test-failures.js";
@@ -1280,6 +1280,18 @@ it.each(["驗證","索引"])("跨群組的訊息索引與環境驗證交錯，%s
   expect(await index()).toBe(0);
 });
 
+it("首次驗證遇到無關異動仍自動啟用專案", async () => {
+  const s = await scenario();
+  await db.query("UPDATE projects SET enabled=false,validated_at=NULL");
+  const p = await db.one<Project>("SELECT * FROM projects");
+  s.github.archive = async () => {
+    await db.query("UPDATE projects SET description='補充範例說明'");
+    return new Blob(["archive"]).stream();
+  };
+  expect(await s.execution.validate(p)).toMatchObject({ok:true});
+  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid FROM projects")).toEqual({enabled:true,valid:true});
+});
+
 it("已停用且驗證過的專案遇到無關變動，保存成功結果並保留停用", async () => {
   const s = await scenario();
   await db.query("UPDATE projects SET enabled=false");
@@ -1288,7 +1300,9 @@ it("已停用且驗證過的專案遇到無關變動，保存成功結果並保�
     await db.query("UPDATE projects SET description='新說明'");
     return new Blob(["archive"]).stream();
   };
-  await expect(s.execution.validate(p)).resolves.toMatchObject({ ok: true });
+  const result = await withTransactionOrder(() => s.execution.validate(p),
+    /FROM groups g .*FOR NO KEY UPDATE OF g/i, /UPDATE projects SET validated_at=now\(\)/i);
+  expect(result).toMatchObject({ok:true});
   expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid FROM projects")).toEqual({ enabled: false, valid: true });
 });
 

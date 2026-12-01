@@ -1,4 +1,4 @@
-import { queuedAt, queuedOperations, groupGate } from "./transaction-order.js";
+import { queuedAt, queuedOperations, groupGate, withTransactionOrder } from "./transaction-order.js";
 import { createHash, createHmac } from "node:crypto";
 import sharp from "sharp";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1253,6 +1253,28 @@ async function deletedRepoEvent(repo = "test/repo") {
   return response.statusCode;
 }
 
+it.each(["批次結束","遺失"])("兩群組的批次結束與儲存庫遺失交錯，%s先開始", async first => {
+  const a = await ready("change",0);
+  await db.query("INSERT INTO groups(id,name) VALUES('group-b','第二範例群組')");
+  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)",[projectId]);
+  const b = await db.one<Task>(`INSERT INTO tasks(group_id,project_id,title,summary,status,dedupe_key)
+    VALUES('group-b',$1,'第二範例任務','整理範例資料','awaiting_approval','Batch329') RETURNING *`,[projectId]);
+  const end = () => app.inject({method:"POST",url:"/api/tasks/batch-end",headers,payload:{
+    tasks:[b,a].map(({id,status,version})=>({id,status,version})),end_reason:"duplicate",notify:false,
+  }}).then(r=>{expect(r.statusCode).toBe(200);return r.json();});
+  const pair = first === "批次結束" ? [end,deletedRepoEvent] as const : [deletedRepoEvent,end] as const;
+  const result = await queuedAt(groupGate,"group-a",pair[0],pair[1]);
+  expect(result[first === "批次結束" ? 0 : 1]).toEqual(first === "批次結束" ? {ended:2,skipped:0} : {ended:0,skipped:2});
+  for (const old of [a,b]) {
+    const saved = (await detail(old.id)).task;
+    expect(saved.status).toBe(first === "批次結束" ? "rejected" : "awaiting_approval");
+    expect(saved.approved_version).toBeNull();
+    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='reject'",[old.id])).toHaveLength(first === "批次結束" ? 1 : 0);
+  }
+  expect(await db.query("SELECT id FROM projects WHERE id=$1 AND repo_missing_at IS NOT NULL AND NOT enabled",[projectId])).toHaveLength(1);
+  expect(await db.query("SELECT id FROM notifications WHERE kind='repo_missing'")).toHaveLength(1);
+});
+
 describe("專案資訊和同群組任務同時更新", () => {
   const cases = (["解除綁定","撤回"] as const).flatMap(change =>
     (["設定","群組"] as const).map(first => ({change, first})));
@@ -1594,8 +1616,10 @@ it("綁定並指定先等綁定表，同版本只會一次更改群組並保留�
   await db.query("UPDATE tasks SET project_id=NULL,project_routing=$2 WHERE id=$1", [task.id,
     JSON.stringify({ unboundSuggestions: [{ projectId: other.id, configVersion: other.config_version }] })]);
   const bind = () => post(task, "actions", { action: "bind_assign", project_id: other.id }).then(r => r.statusCode);
-  const results = await queuedAt("LOCK TABLE group_projects IN SHARE MODE", null, bind, bind,
-    () => db.query("SELECT id FROM groups WHERE id=$1 FOR UPDATE NOWAIT", [group]));
+  const results = await withTransactionOrder(() =>
+    queuedAt("LOCK TABLE group_projects IN SHARE MODE", null, bind, bind,
+      () => db.query("SELECT id FROM groups WHERE id=$1 FOR UPDATE NOWAIT", [group])),
+    /LOCK TABLE group_projects IN ROW EXCLUSIVE MODE/i, /FROM groups g .*FOR UPDATE OF g/i, /FROM tasks WHERE id=\$1 FOR UPDATE/i);
   // 兩個綁定寫入者的表鎖相容，放行後由先取得群組列的請求完成指定。
   expect(results.toSorted()).toEqual([200, 409]);
   expect(await db.query("SELECT group_id FROM group_projects WHERE project_id=$1", [other.id])).toEqual([{ group_id: group }]);

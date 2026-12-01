@@ -112,6 +112,30 @@ describe("儲存庫找不到時先停用並記下原狀", () => {
     await db.migrate();
     expect(await version()).toEqual({ repo_revision: 5 });
   });
+  it("建立與編輯專案時表單無法指定儲存庫版本", async () => {
+    const template=await project(await fixture());
+    const app=await buildApp(db);
+    const headers=await session();
+    vi.spyOn(GitHub.prototype,"installation").mockResolvedValue(17);
+    const payload={...template,repo:"example/version",enabled:false,repo_revision:34};
+    try {
+      const created=await app.inject({method:"POST",url:"/api/projects",headers,payload});
+      expect(created.statusCode).toBe(200);
+      const id=created.json().id;
+      expect(created.json().repo_revision).toBe(1);
+      const edited=await app.inject({method:"PUT",url:`/api/projects/${id}`,headers,payload:{...payload,repo_revision:-2}});
+      expect(edited.statusCode).toBe(200);
+      expect(edited.json().repo_revision).toBe(1);
+      const changed = await withTransactionOrder(() => app.inject({method:"PUT",url:`/api/projects/${id}`,headers,
+        payload:{...payload,base_branch:"example",repo_revision:-2}}),
+        /FROM groups g .*FOR NO KEY UPDATE OF g/i, /UPDATE projects SET name=/i);
+      expect(changed.statusCode).toBe(200);
+      expect(changed.json().repo_revision).toBe(1);
+      const deleted = await withTransactionOrder(() => app.inject({method:"DELETE",url:`/api/projects/${id}`,headers}),
+        /FROM groups g .*FOR NO KEY UPDATE OF g/i, /FROM projects .*FOR UPDATE/i);
+      expect(deleted.statusCode).toBe(200);
+    } finally { await app.close(); }
+  });
   it("舊專案第一次遷移取得預設版本，重新遷移保留已增加的版本", async () => {
     const id = await fixture();
     const sql=await readFile(new URL("../server/schema.sql", import.meta.url),"utf8");
@@ -477,6 +501,34 @@ describe("GitHub Webhook", () => {
     } finally { await app.close(); }
   });
 
+  it.each(["單一","批次"])("%s事件等候最後一個群組時，專案仍可由別的交易鎖定", async size => {
+    const a = await fixture();
+    const b = (await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id")).id;
+    await db.query("INSERT INTO groups(id,name) VALUES('group-z','第二範例群組')");
+    await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-z',$1)", [b]);
+    const ordered = size === "批次" ? [a,b].sort() : [a];
+    const lastGroup = ordered.at(-1) === b ? "group-z" : "group-a";
+    const app = await buildApp(db);
+    const gate = await db.pool.connect();
+    const remove = () => webhook(app)("installation_repositories",{action:"removed",repositories_removed:
+      (size === "批次" ? ["example/second","test/repo"] : ["test/repo"]).map(full_name => ({full_name}))}).then(r=>r.statusCode);
+    locate(null);
+    let result: Promise<number> | undefined;
+    try {
+      await gate.query("BEGIN");
+      const {rows:[owner]} = await gate.query("SELECT pg_backend_pid() AS pid FROM groups WHERE id=$1 FOR UPDATE",[lastGroup]);
+      result = remove();
+      await waitForBlockedStatement(owner.pid,/FROM groups g/);
+      expect(await db.query("SELECT id FROM projects WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE SKIP LOCKED",[ordered]))
+        .toEqual(ordered.map(id=>({id})));
+    } finally {
+      try { await gate.query("ROLLBACK"); } finally {gate.release();}
+      try {await result;} finally {await app.close();}
+    }
+    expect(await result).toBe(200);
+    expect(await db.query("SELECT id FROM projects WHERE NOT enabled AND repo_missing_at IS NOT NULL ORDER BY id")).toEqual(ordered.map(id=>({id})));
+    expect(await notices()).toHaveLength(ordered.length);
+  });
   it("整批查詢後舊名稱由另一個專案使用，只處理當初查到的專案", async () => {
     const first=await fixture();
     const second=await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id");
@@ -628,6 +680,10 @@ describe("管理 API", () => {
     const remove = () =>
       app.inject({ method: "DELETE", url: `/api/projects/${id}`, headers });
     expect((await remove()).statusCode).toBe(409);
+    const allowed = await withTransactionOrder(() => app.inject({
+      method:"PUT",url:"/api/groups/group-a",headers,payload:{name:"範例群組",enabled:true,project_ids:[id]},
+    }), /LOCK TABLE group_projects IN ROW EXCLUSIVE MODE/i, /FROM groups WHERE id=\$1 FOR UPDATE/i);
+    expect(allowed.statusCode).toBe(200);
 
     await syncProjectRepos(db, gone);
     const state = (await app.inject({ url: "/api/state", headers })).json();
