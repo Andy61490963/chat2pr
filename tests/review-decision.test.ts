@@ -334,7 +334,7 @@ it.each<[string, { findings: string[] }]>([
   ["通過卻要求修改", { ...reviewDecision([defect]), passed: true }],
   ["退回卻填沒有阻擋", { ...reviewDecision([defect]), blocker: "none" }],
   ["通過卻列出真正的缺陷", passing([defect])],
-  ["通過，結論後面另有缺陷", passing(["未發現其他缺陷。", defect])],
+  ["通過，結論後面另有缺陷", passing(["未發現缺陷。", defect])],
   ["通過，缺陷的開頭像結論", passing(["未發現錯誤處理，扣帳失敗仍顯示成功"])],
   ["通過，缺陷使用頓號", passing(["沒有錯誤、逾時的處理"])],
   ["通過，英文缺陷的開頭像結論", passing(["No issues handling for timeouts"])],
