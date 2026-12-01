@@ -198,7 +198,7 @@ test("從收件匣選取兩張未核准任務，核對版次與缺漏後可填�
     summary: t.summary,
     sourceIds: t.source_ids,
     risks: t.title === tasks[1].title ? ["核對舊單格式"] : [],
-    missing: [],
+    missing: t.id === tasks[1].id ? ["虛構單據缺少日期"] : [],
     acceptance: [],
   }));
   const source = {
@@ -248,6 +248,12 @@ test("從收件匣選取兩張未核准任務，核對版次與缺漏後可填�
   });
   await page.route("**/api/spec-plans/taskplan", async (r) => {
     const body = r.request().postDataJSON();
+    if (body.restoreExcluded) {
+      expect(body).toMatchObject({action:"edit", version:3, restoreExcluded:[items[1].id]});
+      plan = {...plan,status:"incomplete",version:4,gaps:["未安排項目："+items[1].title,"虛構單據缺少日期"],exclusions:{}};
+      await r.fulfill({json:plan});
+      return;
+    }
     expect(body).toMatchObject({
       action: "edit",
       version: 2,
@@ -282,4 +288,11 @@ test("從收件匣選取兩張未核准任務，核對版次與缺漏後可填�
   await expect(
     dialog.getByText("已排除「" + items[1].title + "」：已另行核對"),
   ).toBeVisible();
+  await expect(dialog.getByText("虛構單據缺少日期",{exact:true})).toBeVisible();
+  const restore = dialog.getByRole("button",{name:"取消排除「"+items[1].title+"」"});
+  await restore.focus();
+  await restore.press("Enter");
+  await expect(dialog.getByText("不完整",{exact:true})).toBeVisible();
+  await expect(dialog.getByLabel("排除「"+items[1].title+"」的原因")).toBeVisible();
+  await expect(restore).toHaveCount(0);
 });
