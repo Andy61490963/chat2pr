@@ -3,7 +3,7 @@ import type { Database, DbClient } from "./db.js";
 import { AppError, classifyRisk, queryRisk, redact } from "./policy.js";
 import { approvalNotice, saveProjectConfirmation } from "./project-routing.js";
 import { imageBlockersFor } from "./image-context.js";
-import { changedSourceHashes } from "./task-context.js";
+import { sourcesUnchanged } from "./task-context.js";
 import { assertContextText } from "./project-context.js";
 import type { Task } from "../shared/types.js";
 import { shortFollowupTitle } from "../shared/task-title.js";
@@ -424,18 +424,26 @@ export async function relinkTask(
     let auto = blockers?.length === 0 && t.auto_continue_version === t.version;
     if (auto) {
       const review = await c.query("SELECT 1 FROM messages WHERE group_id=$1 AND id=ANY($2::text[]) AND needs_source_review LIMIT 1", [t.group_id, t.source_ids]);
-      try {
-        auto = !review.rowCount && !(await changedSourceHashes(c, t, false)).size;
-      } catch (error) {
-        if (!(error instanceof AppError && error.statusCode === 409)) throw error;
-        auto = false;
+      auto = !review.rowCount && await sourcesUnchanged(c, t);
+    }
+    let reason = "改成新話題，請到看板確認這次要處理的專案與分支。";
+    if (parent) {
+      reason = `已改接到「${parent.title}」。`;
+      if (auto) reason += "沿用已確認的專案與分支，已重新排程。";
+      else {
+        if (!t.project_id) reason += "原任務尚未指定專案。";
+        else if (!usable?.confirmed) reason += "父題的專案或分支尚未確認。";
+        else if (t.project_id !== parent.project_id) reason += "專案不同，須重新核對此題的目標分支。";
+        else if (t.auto_continue_version !== t.version) reason += "這個需求版本沒有自動繼續許可。";
+        else reason += "改接不能代替這一題的需求與來源確認。";
+        reason += "請到看板檢視這一題的需求、來源與目標分支後確認。";
       }
     }
     const routing = parent
       ? {
           status: "clear",
           basis: "followup",
-          reason: `改接到「${parent.title}」，沿用同一個專案與分支`,
+          reason,
           evidence: [],
           bindingVersion: usable!.binding_version,
           followupOf: { id: parent.id, title: parent.title },
@@ -443,7 +451,7 @@ export async function relinkTask(
       : {
           status: "uncertain",
           basis: "none",
-          reason: "改成新話題，請確認這次要處理的專案",
+          reason,
           evidence: [],
           bindingVersion: 0,
         };

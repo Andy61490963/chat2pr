@@ -15,7 +15,7 @@ vi.mock("../server/config.js", async (original) => ({
     lineToken: "fictional-line-token",
   }),
 }));
-import { db, reset, fixture, session } from "./helpers.js";
+import { db, reset, fixture, session, confirmTask } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { Line } from "../server/line.js";
 import { CodexClassifier, Triage } from "../server/triage.js";
@@ -328,6 +328,32 @@ describe("接錯題時改正", () => {
     expect(after.parent_id).toBeNull();
     expect(after.project_routing?.status).toBe("uncertain");
   });
+  it.each(["父題未確認", "專案不同且父題不在預設分支", "原題沒有專案", "看板追問沒有許可"] as const)(
+    "%s：改接保存原因並通知管理者下一步", async reason => {
+      const right = await answered("範例報表", "範例答案");
+      let child = await wrong();
+      if (reason === "看板追問沒有許可") {
+        const response = await app.inject({ method: "POST", url: `/api/tasks/${parent.id}/followup`, headers, payload: { text: "請查下一月" } });
+        child = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [response.json().id]);
+      }
+      if (reason === "父題未確認" || reason === "專案不同且父題不在預設分支")
+        await db.query("UPDATE tasks SET auto_continue_version=version WHERE id=$1", [child.id]);
+      if (reason === "專案不同且父題不在預設分支") {
+        const second = await db.one<{id: string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例倉庫','example/second',true,now()) RETURNING id");
+        await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-a',$1)", [second.id]);
+        await db.query("UPDATE tasks SET project_id=$2 WHERE id=$1", [right.id, second.id]);
+        await db.query("UPDATE tasks SET target_branch='release' WHERE id=$1", [right.id]);
+      }
+      if (reason === "原題沒有專案") await db.query("UPDATE tasks SET project_id=NULL WHERE id=$1", [child.id]);
+      if (reason !== "父題未確認") await confirmTask(right.id);
+      const response = await relink(child, right.id);
+      expect(response.json()).toMatchObject({ status: "awaiting_approval" });
+      const expected = { 父題未確認: "父題的專案或分支尚未確認", 專案不同且父題不在預設分支: "專案不同", 原題沒有專案: "原任務尚未指定專案", 看板追問沒有許可: "這個需求版本沒有自動繼續許可" }[reason];
+      const notice = await db.one<{text: string}>("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${child.id}:${child.version+1}`]);
+      expect(notice.text).toContain(expected);
+      expect(notice.text).toContain("請到看板");
+      expect(await db.one("SELECT project_routing->>'reason' AS reason FROM tasks WHERE id=$1", [child.id])).toEqual({ reason: expect.stringContaining(expected) });
+    });
   it("不能接到自己後面的追問、處理中不能改、版本過期拒絕", async () => {
     const t = await wrong();
     const child = await db.one<Task>(
