@@ -1149,6 +1149,42 @@ describe("按鈕回答後的純文字任務", () => {
     expect((await latestTask()).status).toBe("awaiting_approval");
     expect(await db.query("SELECT kind FROM task_project_confirmations WHERE task_id=$1", [task.id])).toEqual([]);
   });
+  it.each(entries)("群組停用後%s仍沿用該入口原有的作答限制", async entry => {
+    await start(entry.startsWith("Discord") ? "discord" : "line");
+    await db.query("UPDATE groups SET reply_mode='all' WHERE id=$1", [group]);
+    await send({ text: "測試專案：請修改範例報表" });
+    await triage(fresh => [explicitQuery(fresh, { taskType: "change", question })]);
+    const task = await latestTask();
+    await deliverQuestion(task);
+    await db.query("UPDATE groups SET enabled=false WHERE id=$1", [group]);
+    await memberAnswer(task, entry);
+    const after = await latestTask();
+    expect(after.status).toBe("awaiting_approval");
+    expect(after.approved_version).toBeNull();
+    if (entry === "看板回答") {
+      expect(after.question).toBeNull();
+      expect(after.summary).toContain("回答：六月");
+    } else {
+      expect(after.question).toEqual(question);
+      expect(after.version).toBe(task.version);
+    }
+  });
+  it("明確指名兩個專案的查詢，在看板移除參考專案後作答仍須確認", async () => {
+    const other = await db.one<{id: string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('示範專案','sample/example',true,now()) RETURNING id");
+    await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)", [group, other.id]);
+    await send({ text: "測試專案和示範專案的報表欄位是否相同？" });
+    await triage(fresh => [explicitQuery(fresh, { question })]);
+    const task = await latestTask();
+    expect(task.project_id).toBe(projectId);
+    expect(task.project_routing?.relatedProjects).toMatchObject([{ id: other.id }]);
+    expect(task.auto_continue_version).toBe(task.version);
+    await must(task.id, "assign", { related_project_ids: [] });
+    const updated = await latestTask();
+    expect(updated.project_routing?.relatedProjects ?? []).toEqual([]);
+    expect(updated.auto_continue_version).toBeNull();
+    await memberAnswer(updated, "看板回答");
+    expect(await approvals(task.id)).toEqual(held);
+  });
   it.each([true, false])("指定同一專案只能延續原有許可（%s）", async valid => {
     const task = await waitingQuery("可用", 0);
     await db.query("UPDATE tasks SET auto_continue_version=CASE WHEN $2 THEN version END WHERE id=$1", [task.id, valid]);
@@ -1159,7 +1195,7 @@ describe("按鈕回答後的純文字任務", () => {
     expect((await latestTask()).status).toBe(valid ? "queued" : "awaiting_approval");
   });
 
-  it.each(["換分支", "換類型", "改假設", "重新開啟", "修改需求", "指定其他專案", "加入參考專案", "清空參考專案"] as const)("%s升版後不能沿用先前許可", async action => {
+  it.each(["換分支", "換類型", "改假設", "重新開啟", "修改需求", "指定其他專案", "加入參考專案"] as const)("%s升版後不能沿用先前許可", async action => {
     const [other] = await db.query<{ id: string }>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('示範專案','sample/example',true,now()) RETURNING id");
     await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)", [group, other.id]);
     const task = await waitingQuery("可用", 0);
@@ -1180,9 +1216,6 @@ describe("按鈕回答後的純文字任務", () => {
       case "修改需求": await must(task.id, "amend", amendment); break;
       case "指定其他專案": await must(task.id, "assign", { project_id: other.id }); break;
       case "加入參考專案": await must(task.id, "assign", { related_project_ids: [other.id] }); break;
-      case "清空參考專案":
-        await db.query("UPDATE tasks SET project_routing=jsonb_set(project_routing,'{relatedProjects}',$2) WHERE id=$1", [task.id, JSON.stringify([{ id: other.id, name: "示範專案", repo: "sample/example" }])]);
-        await must(task.id, "assign", { related_project_ids: [] }); break;
     }
     const updated = await latestTask();
     expect(updated.version).toBeGreaterThan(task.version);
