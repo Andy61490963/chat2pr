@@ -21,9 +21,12 @@ const quoted = (names: string[]) => names.map((n) => `「${n}」`).join("");
 export const beginBindingChange = (c: DbClient) =>
   c.query("LOCK TABLE group_projects IN ROW EXCLUSIVE MODE");
 
+const lockRepoBindings = (c: DbClient) =>
+  c.query("LOCK TABLE group_projects IN SHARE ROW EXCLUSIVE MODE");
+
 // 固定綁定清單後再依序鎖群組。接回時的綁定已暫時移除，須包含遺失時記下的群組。
 export async function lockRepoGroups(c: DbClient, ids: string[], repos: string[] = []) {
-  await c.query("LOCK TABLE group_projects IN SHARE ROW EXCLUSIVE MODE");
+  await lockRepoBindings(c);
   await c.query(
     `WITH affected AS (
        SELECT id,repo_missing_state FROM projects WHERE id=ANY($1::uuid[]) OR lower(repo)=ANY($2::text[])
@@ -201,6 +204,41 @@ async function relocate(
       `UPDATE ${table} SET ${column}=$3::text||substr(${column},length($2::text)+1) WHERE project_id=$1 AND lower(left(${column},length($2::text)))=lower($2::text)`,
       [p.id, from, to],
     );
+}
+
+// 找出改名或轉移事件對應的專案。等表鎖時其他操作可能先完成，所以取得表鎖後要重查。
+// 這裡只鎖表，確定專案後才由 repoFound 依序鎖群組。
+export async function findMovedProject(
+  c: DbClient,
+  repoId: number,
+  oldRepo: string,
+) {
+  const first = (
+    await c.query<CheckedRepo & Pick<Project, "repo_id" | "repo_missing_at">>(
+      "SELECT id,repo,repo_revision,repo_id,repo_missing_at FROM projects WHERE repo_id=$1 OR (repo_id IS NULL AND lower(repo)=lower($2)) ORDER BY repo_id NULLS LAST LIMIT 1",
+      [repoId, oldRepo],
+    )
+  ).rows[0];
+  if (!first) return;
+  await lockRepoBindings(c);
+  // 編號相同就用最新資料。驗證接回會清空編號，同名的也可能是另一個儲存庫，
+  // 所以只有第一次就以舊名稱找到、仍是同一個專案，且版本不變或剛好被標成遺失，才再用舊名稱。
+  return (
+    await c.query<CheckedRepo>(
+      `SELECT id,repo,repo_revision FROM projects WHERE repo_id=$1 OR
+         ($3::boolean AND id=$4 AND repo_id IS NULL AND lower(repo)=lower($2) AND
+          (repo_revision=$5::integer OR ($6::boolean AND repo_missing_at IS NOT NULL AND repo_revision=$5::integer+1)))
+       ORDER BY repo_id NULLS LAST LIMIT 1`,
+      [
+        repoId,
+        oldRepo,
+        first.repo_id === null,
+        first.id,
+        first.repo_revision,
+        first.repo_missing_at === null,
+      ],
+    )
+  ).rows[0];
 }
 
 // GitHub 確認儲存庫在 found 這個位置：路徑變了就跟過去；先前標成找不到的，照記下的原狀復原。

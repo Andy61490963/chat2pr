@@ -22,7 +22,8 @@ const version =
   "COALESCE(j.data->>'version',NULLIF(split_part(j.singleton_key,':',2),''))";
 
 // 只用於比對佇列等待期間的驗證結果，工作資料不複製計畫、補問或錯誤內容。
-const validationState = "md5(jsonb_build_array(enabled,validated_at,setup_status,setup_input,setup_plan)::text)";
+// 等待額度只會改 setup_status，不是新的驗證結果，所以不列入比對。
+const validationState = "md5(jsonb_build_array(enabled,validated_at,setup_input,setup_plan)::text)";
 
 function queueDb(client: DbClient) {
   return {
@@ -97,7 +98,8 @@ export class ValidationQueue {
       if (transientDatabaseError(error) && Number.isInteger(job.retryCount) &&
           job.retryCount === job.retryLimit && job.retryCount >= 0 && job.data.original) {
         const original = job.data.original;
-        // 和同步驗證使用同一把鎖；若有較新的工作或結果，不寫這次失敗原因。
+        // 和同步驗證使用同一把鎖；有較新的驗證正在執行或已有結果時，不寫這次失敗原因。
+        // 寫不進去也要丟回原本的錯誤。警告只用固定文字，避免記下連線資訊。
         await this.db.query(
           `WITH attempt AS MATERIALIZED (SELECT pg_try_advisory_xact_lock(hashtext('validate:'||$1::text)) AS locked)
            UPDATE projects SET validation_error='驗證期間資料庫暫時無法完成操作，自動重試次數已用完。',
@@ -105,7 +107,7 @@ export class ValidationQueue {
            FROM attempt WHERE attempt.locked AND projects.id=$1::uuid AND config_version=$2 AND repo=$3 AND repo_revision=$4
              AND repo_missing_at IS NULL AND validation_error IS NULL AND ${validationState}=$5`,
           [job.data.id, job.data.version, original.repo, original.revision, original.validation],
-        );
+        ).catch(() => console.warn("無法保存驗證重試用完的原因，請確認資料庫連線。"));
       }
       throw error;
     }

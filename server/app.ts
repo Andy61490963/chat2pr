@@ -88,6 +88,7 @@ import { registerProxy } from "./proxy.js";
 import {
   type CheckedRepo,
   beginBindingChange,
+  findMovedProject,
   lockRepoGroups,
   markRepoMissing,
   repoFound,
@@ -439,12 +440,7 @@ export async function buildApp(
         const [owner, name] = body.repository.full_name.split("/");
         const from = body.changes?.owner?.from;
         const before = `${from?.user?.login ?? from?.organization?.login ?? owner}/${body.changes?.repository?.name?.from ?? name}`;
-        const hit = (
-          await c.query(
-            "SELECT id,repo,repo_revision FROM projects WHERE repo_id=$1 OR (repo_id IS NULL AND lower(repo)=lower($2)) ORDER BY repo_id NULLS LAST LIMIT 1",
-            [body.repository.id, before],
-          )
-        ).rows[0] as CheckedRepo | undefined;
+        const hit = await findMovedProject(c, body.repository.id, before);
         if (hit)
           await repoFound(c, hit.id, {
             id: body.repository.id,

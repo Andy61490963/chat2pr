@@ -1406,7 +1406,7 @@ export class Triage {
         throw new AppError(409, "群組綁定已更新");
       const currentProjects = (
         await c.query(
-          "SELECT id,config_version FROM projects WHERE id=ANY($1) FOR SHARE",
+          "SELECT id,config_version FROM projects WHERE id=ANY($1) ORDER BY id FOR SHARE",
           [[...bound]],
         )
       ).rows;
