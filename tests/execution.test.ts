@@ -1368,6 +1368,17 @@ it.each(["40P01","08006"])("驗證遇到暫時資料庫錯誤 %s 時不作廢專
   expect(await db.one("SELECT enabled,validated_at,validation_error FROM projects"))
     .toEqual({ enabled: p.enabled, validated_at: p.validated_at, validation_error: p.validation_error });
 });
+it("資料庫用戶端未附錯誤代碼的斷線仍交還佇列重試", async () => {
+  const s=await scenario();
+  const original=await db.one<Project>("SELECT * FROM projects");
+  const failure=new Error("Connection terminated unexpectedly");
+  vi.spyOn(db,"transaction").mockRejectedValueOnce(failure);
+  await expect(s.execution.validate(original)).rejects.toBe(failure);
+  expect(isTransientValidationFailure(failure)).toBe(true);
+  expect(await db.one("SELECT enabled,validated_at,validation_error FROM projects"))
+    .toEqual({enabled:original.enabled,validated_at:original.validated_at,validation_error:original.validation_error});
+});
+
 it("驗證成功可啟用專案，但全域暫停仍會阻擋派工", async () => {
   const s = await scenario();
   await db.query("UPDATE projects SET enabled=false,validated_at=NULL");

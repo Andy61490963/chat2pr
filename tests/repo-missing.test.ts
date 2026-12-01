@@ -8,6 +8,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { readFile } from "node:fs/promises";
 import { createHmac } from "node:crypto";
 vi.mock("../server/config.js", async (original) => ({
   ...(await original<typeof import("../server/config.js")>()),
@@ -110,6 +111,18 @@ describe("儲存庫找不到時先停用並記下原狀", () => {
     await db.migrate();
     await db.migrate();
     expect(await version()).toEqual({ repo_revision: 5 });
+  });
+  it("舊專案第一次遷移取得預設版本，重新遷移保留已增加的版本", async () => {
+    const id = await fixture();
+    const sql=await readFile(new URL("../server/schema.sql", import.meta.url),"utf8");
+    await db.transaction(async c => {
+      await c.query("ALTER TABLE projects DROP COLUMN repo_revision");
+      await c.query(sql);
+      expect((await c.query("SELECT repo_revision FROM projects WHERE id=$1",[id])).rows).toEqual([{repo_revision:1}]);
+      await c.query("UPDATE projects SET repo='example/new' WHERE id=$1",[id]);
+      await c.query(sql);
+      expect((await c.query("SELECT repo_revision FROM projects WHERE id=$1",[id])).rows).toEqual([{repo_revision:2}]);
+    });
   });
   it.each(["遺失", "接回"])("更新說明不影響同時盤點的%s結果", async transition => {
     const id = await fixture();
