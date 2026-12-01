@@ -31,6 +31,8 @@ it("工作區新增三種自述測試產物，不改變可信收集器交付的�
     expect(comparisonConclusion(true,1,0,image,image,clean.files,clean.manifest)).toBeNull();
     expect(comparisonConclusion(true,0,0,image,image,clean.files,[...clean.manifest,...clean.manifest])).toBeNull();
     expect(comparisonConclusion(true,0,0,image,image,clean.files.map(file=>({...file,mode:"100755"})),clean.manifest)).toBeNull();
+    const executable = clean.manifest.map(entry=>({...entry,after:entry.after ? {...entry.after,mode:"100755" as const} : null}));
+    expect(comparisonConclusion(true,0,0,image,image,clean.files.map(file=>({...file,mode:"100755"})),executable)).toBeNull();
     for (const [name, contents] of reports) {
       await writeFile(path.join(workspace,"obj",name), contents);
       const current = await collect();

@@ -81,3 +81,19 @@ for (const width of [1280, 375]) {
     expect(repaired.violations).toEqual([]);
   });
 }
+
+test("缺少既有測試逐項報告時可以從詳情補充需求", async ({page}) => {
+  const evidence = {...failed, last_error:[
+    "系統問題（獨立審查階段）：缺少可信測試證據或逐項確認，未發布。",
+    "錯誤重點：目前沒有逐項報告",
+    "建議：請補充需求並調整這項驗收條件，或自行驗收。",
+  ].join("\n")};
+  await mockDashboard(page, {state:{tasks:[evidence]},routes:{
+    [`/api/tasks/${evidence.id}`]:{...detail,task:evidence,queue:null},
+  }});
+  await page.goto(`/tasks?task=${evidence.id}`);
+  const drawer=page.getByRole("dialog",{name:evidence.title});
+  await expect(drawer.getByRole("button",{name:"重試",exact:true})).toHaveCount(0);
+  await drawer.getByRole("button",{name:"補充需求",exact:true}).click();
+  await expect(drawer.locator("#amend-summary")).toBeVisible();
+});

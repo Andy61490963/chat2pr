@@ -297,7 +297,7 @@ it.each(["已排除","仍有缺陷","未確認","漏項","重複","多餘","格�
 });
 
 it("證據原因在備註或包含逾時，仍指向補充需求而不是接續或最久階段",async()=>{
-  const run=await autoScenario([ok,ok,ok],{acceptance:"提供既有測試的 個別結果",review:{passed:false,blocker:"evidence",evidenceBasis:"individualCases",evidenceRequest:"unavailable",findings:["需要報告", "驗收條件：提供既有測試的\n個別結果（尚缺報告）"],notes:["需要報告","外部驗證逾時","postgresql://admin:ExamplePassword@localhost/demo"]}});
+  const run=await autoScenario([ok,ok,ok],{resumable:true,acceptance:"提供既有測試的 個別結果",review:{passed:false,blocker:"evidence",evidenceBasis:"individualCases",evidenceRequest:"unavailable",findings:["需要報告", "驗收條件：提供既有測試的\n個別結果（尚缺報告）"],notes:["需要報告","外部驗證逾時（已超過期限）","postgresql://admin:ExamplePassword@localhost/demo"]}});
   await run.execution.execute(run.task.id);
   const error=(await run.reload()).last_error;
   const parsed=parseFailure(error);
@@ -323,6 +323,36 @@ it.each(["命令失敗","映像不同","找不到測試"])("補測%s，不能再
   expect(run.counts()).toMatchObject({coded:1,published:0,testCalls:4});
   expect(run.observations).toHaveLength(1);
   expect(parseFailure((await run.reload()).last_error)?.headline).toContain("測試階段");
+});
+
+it.each(["缺少原因","只要求再次補測","仍須修正","無效後重試"])("快取且沒有基底時保留審查退回的理由與有效操作：%s", async reason=>{
+  let retry=false;
+  const run=await autoScenario(Array(6).fill(ok),{keepSetup:true,resumable:true,reviewObservation:(_obs,items)=>{
+    if(retry)return reviewDecision();
+    if(reason==="無效後重試")return {passed:true,blocker:"格式錯誤",notes:[],findings:[]};
+    if(reason==="仍須修正")return {passed:false,blocker:"change",findings:["庫存更新順序錯誤"],notes:[]};
+    if(reason==="缺少原因")return {passed:false,blocker:"evidence",findings:[" "],notes:[]};
+    return {passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["缺少候選測試"],notes:[],
+      ...(items?{checks:[{id:1,status:"unknown",reason:"無法確認"}]}:{})};
+  }});
+  await run.execution.execute(run.task.id);
+  const task=await run.reload();
+  expect(run.observations[0]).toMatchObject({baselineStatus:"not_run",conclusion:null});
+  expect(run.counts()).toMatchObject({published:0,coded:reason==="仍須修正"?2:1});
+  const failure=parseFailure(task.last_error);
+  if(reason==="缺少原因")expect(failure?.detail).toContain("審查未說明");
+  if(reason==="只要求再次補測"){
+    expect(run.observations).toHaveLength(2);
+    expect(failure?.detail).toContain("已完成一次補測");
+    expect(primaryFix(failure).kind).toBe("amend");
+  }
+  if(reason==="無效後重試"){
+    expect(primaryFix(failure).kind).toBe("retry");
+    retry=true;
+    await dashboardAction(task.id,"retry",task.version);
+    await run.restart().execute(task.id);
+    expect(run.counts()).toMatchObject({published:1,coded:1});
+  }
 });
 
 it("只有候選成功的結論不能冒充逐檔比對，系統限制與十項審查意見分開",async()=>{
@@ -495,7 +525,8 @@ it("已領取的候選補證在重新派工與兩個執行器競爭時仍只執�
 
 it.each(["已登記","未派送","命令已改","設定已改","只有映像重建","登記後中斷"])("升級或重啟後依候選、命令與設定辨認補測：%s",async history=>{
   const decision={passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["需要複驗"],notes:[]};
-  const run=await autoScenario(Array(5).fill(ok),{keepSetup:true,resumable:true,reviewObservation:(_obs,previous)=>previous
+  const run=await autoScenario(Array(5).fill(ok),{keepSetup:true,resumable:true,
+    imageIds:history==="只有映像重建"?Array(5).fill("sha256:"+"2".repeat(64)):undefined,reviewObservation:(_obs,previous)=>previous
     ? {...reviewDecision(),checks:[{id:1,status:"resolved",reason:"候選已複驗"}]} : decision});
   const project=await db.one<Project>("SELECT * FROM projects WHERE id=$1",[run.task.project_id]);
   const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
