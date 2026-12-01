@@ -57,6 +57,7 @@ test("列上核准先重讀未選取的任務，只送一次確認過的目標�
 const changes: Record<string, (detail: Detail) => Detail> = {
   專案確認失效: (detail) => ({ ...detail, task: { ...detail.task, last_error: expiredProjectConfirmation } }),
   新增風險: (detail) => ({ ...detail, task: { ...detail.task, risk_reasons: cancelledTask.risk_reasons } }),
+  新增等待原因: (detail) => ({ ...detail, task: { ...detail.task, review_holds: { attachment: 1 } } }),
   需求版本變更: (detail) => ({ ...detail, task: { ...detail.task, version: detail.task.version + 1 } }),
   專案不符: (detail) => ({ ...detail, task: { ...detail.task, project_id: projectSectionsState.projects[0].id } }),
   分支不符: (detail) => ({ ...detail, task: { ...detail.task, target_branch: `${project.base_branch}/${detail.task.id}` } }),
