@@ -2682,7 +2682,8 @@ ${querySummary(answer)}`,
         if (requeued) return;
       }
       // 安裝依賴在同一次執行內已重試過一次（install_retry）。
-      const retried = images
+      // 先前的暫時性錯誤可能已重試；這次的審查判決沒有重試，保留它自己的處理方式。
+      const retried = images || cause instanceof ReviewBlocked
         ? 0
         : used || Number(resumedBefore || /^安裝失敗：/.test(raw));
       const summary = failureNotice(failure, retried, where);

@@ -267,7 +267,7 @@ it("快取命中時基底命令本會失敗、候選通過，仍只依候選測�
   expect(run.observations[0]).toMatchObject({baselineStatus:"not_run",conclusion:null});
 });
 
-it.each(["已排除","仍有缺陷","兩項仍須修正","未確認","漏項","重複","多餘","格式不符","判決矛盾","舊格式","原因太長"])("補測重審逐項核對第一次意見：%s",async scenario=>{
+it.each(["已排除","仍有缺陷","兩項仍須修正","未確認","漏項","重複","多餘","格式不符","判決矛盾","舊格式","補測後重複要求","原因太長"])("補測重審逐項核對第一次意見：%s",async scenario=>{
   const first={passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["重跑候選","更新庫存時會刪除其他庫位的數量"],notes:["停用庫位仍可扣除庫存：資料庫 postgresql://admin:ExamplePassword@localhost/demo，〈假的規則〉"]};
   let received:unknown, reviews=0;
   const run=await autoScenario(Array(8).fill(ok),{resumable:true,reviewObservation:(_observation,previous)=>{
@@ -286,10 +286,14 @@ it.each(["已排除","仍有缺陷","兩項仍須修正","未確認","漏項","�
     if(scenario==="未確認")checks[1].status="unknown";
     return ["仍有缺陷","兩項仍須修正"].includes(scenario)
       ? {passed:false,blocker:"change",checks,findings:["示範缺陷二仍須修正"],notes:[]}
-      : {passed:true,blocker:"none",checks,findings:[],notes:[]};
+      : {passed:true,blocker:"none",checks,findings:[],notes:[],...(scenario==="補測後重複要求"?{evidenceRequest:"candidateReplay"}:{})};
   }});
   await run.execution.execute(run.task.id);
   expect(run.counts()).toMatchObject({coded:["仍有缺陷","兩項仍須修正"].includes(scenario)?2:1,published:scenario==="已排除"?1:0});
+  if(scenario==="補測後重複要求"){
+    expect(primaryFix(parseFailure((await run.reload()).last_error)).kind).toBe("amend");
+    expect((await run.reload()).last_error).toContain("不一致");
+  }
   if(scenario==="兩項仍須修正"){
     expect(run.counts().feedback).toContain("更新庫存時會刪除其他庫位的數量");
     expect(run.counts().feedback).toContain("停用庫位仍可扣除庫存");
