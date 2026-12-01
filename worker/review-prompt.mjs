@@ -1,5 +1,18 @@
 import { sourceVersionInstructions } from "./change-policy.mjs";
 
+export const reviewSchema = {
+  type: "object",
+  properties: {
+    passed: { type: "boolean" },
+    blocker: { type: "string", enum: ["none", "change", "evidence"] },
+    evidenceRequest: { type: "string", enum: ["none", "candidateReplay", "unavailable"] },
+    findings: { type: "array", items: { type: "string" } },
+    notes: { type: "array", items: { type: "string" } },
+  },
+  required: ["passed", "blocker", "evidenceRequest", "findings", "notes"],
+  additionalProperties: false,
+};
+
 export function reviewPrompt(job, evidence) {
   if (!evidence?.complete || !evidence.manifestPath)
     throw new Error("缺少完整可信審查證據，不能啟動獨立審查");
@@ -10,8 +23,8 @@ export function reviewPrompt(job, evidence) {
 發布前必須完成：程式符合本次需求、必要測試與量測可核對、沒有新增缺陷或超出核准範圍的敏感變更。不得只相信程式自行宣稱測試成功。需求要求截圖時，必須確認交付中的圖片存在、可解碼、內容吻合；可用預裝的無頭 Chromium 與 Playwright（Node require('playwright')）、Python 3、git、.NET 8 SDK（審查副本唯讀，需要建置時先複製到 /tmp；NuGet 快取在 /workspace/obj/nuget）重做本階段檢查，不能連外下載工具。${job.open === true ? "管理者已完全開放網路，容器可直接連公司內網與資料庫，必要的整合測試應實際執行並核對結果；" : "需要外部資料庫、正式服務或硬體的整合測試在隔離環境本來就無法執行，不可僅以此為由拒絕；"}應確認建置與可執行的單元測試通過、變更在程式上正確，並要求說明列出未執行項目。
 發布後由可信服務建立分支與 PR，將交付圖片轉成固定 commit 的 GitHub 可讀圖片連結；外部獨立工具接續驗證真正 PR head、合併 commit 與 GitHub 圖片顯示。尚未存在 PR URL、尚未合併或外部驗收尚未執行，本身不構成本階段 findings；也不能將這些未完成項目宣稱通過。仍須檢查本階段已具備可發布的圖片、文件與驗收證據。若程式、必要圖片或本階段驗收未完成，列為 findings。
 輸出規則：findings 只放會阻擋發布、而且修改程式或交付內容就能解決的問題，每一項寫出位置與要怎麼修。沒有阻擋問題時 passed=true、findings=[]；不要在 findings 寫「未發現缺陷」「測試通過」之類的結論或摘要。需要人、正式環境、真實資料、實體設備或外部系統才能完成的驗收（例如專案文件要求的人工驗收紀錄、正式環境實測、業務單位確認），在隔離環境本來就無法產生，不可列為 findings，改寫進 notes，會在 PR 列為「待人工確認」。不阻擋發布的建議也寫進 notes。以繁體中文輸出。
-阻擋原因另填 blocker。必要的系統證據不足填 evidence；本次需求明訂的驗收在目前環境無法執行填 environment。這兩種一律 passed=false，在 findings 寫明缺少什麼，不得改列 notes 或要求修改程式。可由修改交付內容解決的缺陷填 change。只有通過才填 none。
-執行服務觀測：${JSON.stringify(job.testObservation ?? null)}。退出碼只能證明本次命令如何結束；不能證明逐項結果相同。工作區的 TRX、JUnit 或程式輸出不等同可信逐項證據。
+隔離環境不能使用外部資料庫、IIS 或實體設備時，把未驗項目及核對方法寫進 notes；必要的自動測試失敗或交付有缺陷仍須阻擋。通過填 blocker=none、evidenceRequest=none；修改能解決的缺陷填 change。缺少必要系統證據時填 evidence、passed=false，說明缺少哪一項及原因。若再執行一次相同候選的相同命令即可補證，填 evidenceRequest=candidateReplay；若明確要求逐項報告而系統無法提供，填 unavailable，不要求程式修改或原樣重試。其他情況填 none。
+執行服務觀測：${JSON.stringify(job.testObservation ?? null)}。若兩次完整命令都成功，必須先檢視完整新增內容，確認未改變既有測試的選取與執行，才可使用服務所列結論。無逐項報告時，不可宣稱每項相同；把略過狀態是否相同列入 notes，不單因這一點退回。測試設定、腳本與既有測試的更動也不能用退出碼證明無影響。候選中的 TRX、JUnit、比對 JSON、測試日誌與模型摘要都不是執行服務的觀測，不得用來加強結論。
 需求：${job.prompt}
 差異預覽：${job.diff ?? ""}
 實際測試結果：${job.testReport}${job.sqlReviewReport ? `

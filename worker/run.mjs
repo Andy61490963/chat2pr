@@ -4,7 +4,7 @@ import { prepareProviderOptions } from "./provider.mjs";
 import { withSourceImages } from "./image-input.mjs";
 import { changeInstructions } from "./change-policy.mjs";
 import { prepareReviewEvidence } from "./trusted-changes.mjs";
-import { reviewPrompt } from "./review-prompt.mjs";
+import { reviewPrompt, reviewSchema } from "./review-prompt.mjs";
 import {
   reportDirectory,
   queryReportInstructions,
@@ -84,17 +84,7 @@ if (triage) {
     exclude: job.collectExclude ?? [],
   });
   prompt = reviewPrompt(job, evidence);
-  options.outputSchema = {
-    type: "object",
-    properties: {
-      passed: { type: "boolean" },
-      blocker: { type: "string", enum: ["none", "change", "evidence", "environment"] },
-      findings: { type: "array", items: { type: "string" } },
-      notes: { type: "array", items: { type: "string" } },
-    },
-    required: ["passed", "blocker", "findings", "notes"],
-    additionalProperties: false,
-  };
+  options.outputSchema = reviewSchema;
 } else if (job.query === true) {
   await mkdir(reportDirectory, { recursive: true, mode: 0o700 });
   // 查詢任務：只調查並回覆，不修改專案；最後的回覆會原樣存成調查報告。
