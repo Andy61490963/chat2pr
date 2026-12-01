@@ -6,6 +6,7 @@ import { RunnerResponseError } from "../server/observation.js";
 import { AppError } from "../server/policy.js";
 import type { TaskImage } from "../server/image-context.js";
 import { GitHub, BranchUnavailable } from "../server/github.js";
+import { Triage } from "../server/triage.js";
 import { frictionMetrics } from "../server/friction.js";
 import { progressTasks } from "../server/group-replies.js";
 import { Execution, PausedStop, type Runner } from "../server/execution.js";
@@ -167,9 +168,13 @@ async function work(
     .spyOn(github, "ensureIssue")
     .mockRejectedValue(new Error("不應建立遠端需求"));
   let calls = 0;
+  const snapshotUpload=vi.fn();
+  const relatedUpload=vi.fn(async()=>{});
   const runner: Runner = {
+    uploadEnvironment:relatedUpload,
     async upload() {},
     async call<T>(path: string, value: unknown): Promise<T> {
+      if(path === "environment-files") snapshotUpload();
       const b = value as {
         phase: string;
         open?: boolean;
@@ -224,6 +229,8 @@ async function work(
     new Execution(db, github, new Line(db), new Budget(db), runner).execute(id);
   await Promise.all(twice ? [run(), run()] : [run()]);
   if (twice) await run();
+  expect(snapshotUpload).not.toHaveBeenCalled();
+  expect(relatedUpload).not.toHaveBeenCalled();
   expect(lookup).not.toHaveBeenCalled();
   expect(issue).not.toHaveBeenCalled();
   return calls;
@@ -1359,7 +1366,13 @@ it("完整存取專案的規劃經執行器送達容器建立邊界，只掛載�
   const { withPlanningRunner } = await import("./planning-runner-fixture.js");
   await db.query("UPDATE projects SET full_access=true WHERE id=$1",[target.projectId]);
   await db.query(`UPDATE settings SET value=value||'{"container_network":"open","code_downloads":true}'::jsonb`);
+  await db.query(`INSERT INTO project_schema_snapshots(project_id,version,engine,hash,objects,tables,files,bytes)
+    VALUES($1,1,'postgres','sample303','[]','[]','{"sample.txt":"虛構資料結構"}',20)`,[target.projectId]);
+  const related=await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例索引','fixture/reference',true,now()) RETURNING id");
+  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-a',$1)",[related.id]);
+  target.bindingVersion=(await db.one<{binding_version:number}>("SELECT binding_version FROM groups WHERE id='group-a'")).binding_version;
   const plan=await start((await seed(1)).source);
+  await db.query("UPDATE tasks SET project_routing=COALESCE(project_routing,'{}') || $2::jsonb WHERE spec_plan_id=$1",[plan.id,JSON.stringify({relatedProjects:[{id:related.id}]})]);
   await withPlanningRunner(async ({phase, options, extraNetworks,workerInputs}) => {
     await work(plan,()=>{throw new Error("不應呼叫模型")},false,undefined,false,phase);
     expect(workerInputs).toHaveLength(1);
@@ -1414,4 +1427,27 @@ it("人工調整拒絕跳號批次，排除原因在呈現與調整歷史都已�
   expect(result.statusCode).toBe(200);
   expect(result.body).not.toContain("fictional303");
   expect(JSON.stringify(await db.one("SELECT exclusions,adjustments FROM spec_plans WHERE id=$1",[plan.id]))).not.toContain("fictional303");
+});
+it("清單項目的來源版本證據不符時在建立前拒絕", async () => {
+  const list=await seed(1);
+  await db.query("UPDATE pick_lists SET items=jsonb_set(items,'{0,evidence,0,source_hash}',to_jsonb($1::text)) WHERE id=$2",[sha("虛構舊文"),list.id]);
+  const response=await create(list.source);
+  expect(response.statusCode).toBe(409);
+  expect(response.json().error).toContain("正文已變更");
+  expect(await db.query("SELECT id FROM spec_plans")).toEqual([]);
+});
+
+it("群組判讀收到一般任務清單，規劃工作不會成為可選的既有任務", async () => {
+  const plan=await start((await seed(1)).source);
+  const privateTask=await db.one<{id:string}>("SELECT work_id AS id FROM spec_plans WHERE id=$1",[plan.id]);
+  const other=await db.one<{id:string}>("INSERT INTO tasks(group_id,project_id,title,summary,acceptance,dedupe_key) VALUES('group-a',$1,'虛構普通工作','說明','[]','sampleordinary') RETURNING id",[target.projectId]);
+  await db.query("UPDATE messages SET processed=true");
+  await db.query("INSERT INTO messages(id,group_id,type,text,trigger_mode,received_at) VALUES('instruction303','group-a','text','請調整虛構頁面','command',now()-interval '3 minutes')");
+  const github=new GitHub();
+  github.context=async()=>({sha:head,paths:[],files:{},truncated:false,branches:{names:["main"],defaultBranch:"main",truncated:false},branchError:null});
+  const seen:string[][]=[];
+  const triage=new Triage(db,{classify:async({tasks})=>{seen.push(tasks.map(t=>t.id));return [{kind:"ignore",projectId:null,title:"虛構說明",summary:"已記錄",acceptance:[],sourceIds:["instruction303"],risks:[],missing:[],relatedTaskId:null,suggestions:[]}];}},github,new Line(db),new Budget(db));
+  await triage.process("group-a");
+  expect(seen).toEqual([[other.id]]);
+  expect(seen.flat()).not.toContain(privateTask.id);
 });
