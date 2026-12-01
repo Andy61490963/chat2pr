@@ -323,32 +323,80 @@ it("只有缺證的判決才核對逐項報告的驗收條件；引用完整條�
 });
 
 const defect = "沒有錯誤處理，會刪除其他庫位的數量";
+const passing = (findings: string[], notes: string[] = []) => ({
+  ...reviewDecision(findings),
+  passed: true,
+  blocker: "none",
+  notes,
+});
+
+it.each<[string, { findings: string[] }]>([
+  ["通過卻要求修改", { ...reviewDecision([defect]), passed: true }],
+  ["退回卻填沒有阻擋", { ...reviewDecision([defect]), blocker: "none" }],
+  ["通過卻列出真正的缺陷", passing([defect])],
+  ["通過，結論後面另有缺陷", passing(["未發現其他缺陷。", defect])],
+  ["通過，缺陷的開頭像結論", passing(["未發現錯誤處理，扣帳失敗仍顯示成功"])],
+  ["通過，缺陷使用頓號", passing(["沒有錯誤、逾時的處理"])],
+  ["通過，英文缺陷的開頭像結論", passing(["No issues handling for timeouts"])],
+  [
+    "通過卻使用逐項報告，又列出缺陷",
+    { ...passing([defect]), evidenceBasis: "individualCases" },
+  ],
+])("欄位矛盾但列出問題時，全部交給修復，修好並重新審查後才發布：%s", async (_name, decision) => {
+  const run = await reviewRun({
+    review: (nth) => (nth === 1 ? decision : reviewDecision()),
+  });
+  await run.execute();
+  expect((await run.reload()).status).toBe("ready");
+  expect(run.counts).toEqual({ coded: 2, tested: 2, reviewed: 2, published: 1 });
+  for (const finding of decision.findings)
+    expect(run.feedback[1]).toContain(finding);
+});
+
+it.each([
+  "未發現阻擋發布的缺陷。已核對全部 8 檔完整差異；建置與 412 項單元測試通過。",
+  "未發現缺陷",
+  "經檢查沒有發現任何問題，測試通過",
+  "無阻擋問題！",
+  "No blocking issues found in the diff.",
+  "No defects.",
+])("兩個欄位都通過，而且只寫沒有問題的結論：照常發布，原文留在待人工確認：%s", async (text) => {
+  const note = "請業務在正式環境確認報表格式";
+  const run = await reviewRun({ review: () => passing([text], [note]) });
+  await run.execute();
+  expect((await run.reload()).status).toBe("ready");
+  expect(run.counts).toEqual({ coded: 1, tested: 1, reviewed: 1, published: 1 });
+  expect(
+    run.report().split("\n").filter((line) => line.startsWith("- [ ] ")),
+  ).toEqual([`- [ ] ${note}`, `- [ ] ${text}`]);
+});
+
+it("沒有問題的結論不能讓退回或缺證的判決通過", async () => {
+  for (const decision of [
+    reviewDecision(["未發現缺陷"]),
+    { ...reviewDecision(["未發現缺陷"]), blocker: "none" },
+    evidence(["未發現缺陷"]),
+  ]) {
+    await reset();
+    const run = await reviewRun({ review: () => decision });
+    await run.execute();
+    expect((await run.reload()).status).toBe("failed");
+    expect(run.counts.published).toBe(0);
+  }
+});
+
 it.each<[string, unknown, string[]]>([
   ["通過卻缺證", { ...evidence([defect]), passed: true }, ["不一致", defect]],
-  [
-    "通過卻要求修改",
-    { ...reviewDecision([defect]), passed: true },
-    ["不一致", defect],
-  ],
   ["退回卻沒有阻擋", { ...reviewDecision(), passed: false }, ["不一致"]],
+  [
+    "通過卻要求修改，而且沒有項目",
+    { ...reviewDecision(), blocker: "change" },
+    ["不一致"],
+  ],
   [
     "要求修改卻沒有項目",
     { ...reviewDecision([" "]), notes: ["原因在備註"] },
     ["沒有列出", "原因在備註"],
-  ],
-  [
-    "通過卻列出真正的缺陷",
-    { ...reviewDecision([defect]), passed: true, blocker: "none" },
-    ["仍列出", defect],
-  ],
-  [
-    "通過卻把檢查結論寫進 findings",
-    {
-      ...reviewDecision(["未發現阻擋發布的缺陷"]),
-      passed: true,
-      blocker: "none",
-    },
-    ["仍列出", "未發現阻擋發布的缺陷"],
   ],
   [
     "通過卻使用逐項報告",
