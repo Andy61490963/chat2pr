@@ -1,0 +1,33 @@
+import { afterAll, beforeEach, expect, it } from "vitest";
+import { db, reset } from "./helpers.js";
+import { reviewDecision } from "./review-fixture.js";
+import { reviewRun } from "./review-run.js";
+beforeEach(reset);
+afterAll(() => db.close());
+
+it.each([false, true])("bca1d95：補測後審查連線中斷、接續後審查通過（已登記補測：%s）", async (registered) => {
+  const run = await reviewRun({
+    review: (nth) => nth === 1 && registered
+      ? { ...reviewDecision(), passed: false, blocker: "evidence", evidenceRequest: "candidateReplay", findings: ["請再測一次"] }
+      : reviewDecision(),
+    atReview: (nth) => {
+      if (nth === (registered ? 2 : 1)) throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+    },
+  });
+  // 補測需要測試階段回報映像身分。
+  const call = run.runner.call.bind(run.runner);
+  run.runner.call = async <T>(path: string, raw: unknown): Promise<T> => {
+    const result = await call<T>(path, raw);
+    return path === "phase" && (raw as { phase?: string }).phase === "test"
+      ? { ...(result as object), imageId: `sha256:${"1".repeat(64)}` } as T : result;
+  };
+  await run.execute();
+  const first = (await run.reload()).status;
+  await db.query("UPDATE tasks SET retry_at=NULL");
+  await run.execute();
+  const task = await run.reload();
+  const rows = await db.query("SELECT kind FROM audit WHERE kind LIKE 'candidate_replay%'");
+  process.stderr.write(`實測 bca1d95 ${JSON.stringify({ registered, first, status: task.status, counts: run.counts, rows: rows.length, error: task.last_error?.split("\n")[0] })}\n`);
+  expect({ status: task.status, published: run.counts.published, rows: rows.length })
+    .toEqual(registered ? { status: "failed", published: 0, rows: 1 } : { status: "ready", published: 1, rows: 0 });
+});
