@@ -1249,11 +1249,9 @@ export async function buildApp(
       throw new AppError(409, "請先儲存設定並重新驗證環境");
     const saved = await db.transaction(async (c) => {
       if (changed) await lockRepoGroups(c, [id]);
-      if (repointed && !(await c.query("SELECT id FROM projects WHERE id=$1 AND xmin::text=$2 FOR UPDATE", [id, old.revision])).rowCount)
-        throw new AppError(409, "專案設定已更新，請重新整理");
       const row = (
         await c.query(
-          "UPDATE projects SET name=$2,base_branch=$3,image=$4,install_command=$5,test_command=$6,sensitive_paths=$7,enabled=$8,validated_at=CASE WHEN $9 THEN NULL ELSE validated_at END,config_version=config_version+CASE WHEN $9 THEN 1 ELSE 0 END,description=$11,index_paths=$12,setup_mode=$13,setup_plan=CASE WHEN $9 THEN NULL ELSE setup_plan END,setup_status=CASE WHEN $9 THEN NULL ELSE setup_status END,setup_input=CASE WHEN $9 THEN NULL ELSE setup_input END,collect_excludes=$14,sql_server=$15 WHERE id=$1 AND config_version=$10 RETURNING *",
+          "UPDATE projects SET name=$2,base_branch=$3,image=$4,install_command=$5,test_command=$6,sensitive_paths=$7,enabled=$8,validated_at=CASE WHEN $9 THEN NULL ELSE validated_at END,config_version=config_version+CASE WHEN $9 THEN 1 ELSE 0 END,description=$11,index_paths=$12,setup_mode=$13,setup_plan=CASE WHEN $9 THEN NULL ELSE setup_plan END,setup_status=CASE WHEN $9 THEN NULL ELSE setup_status END,setup_input=CASE WHEN $9 THEN NULL ELSE setup_input END,collect_excludes=$14,sql_server=$15 WHERE id=$1 AND config_version=$10 AND xmin::text=$16 RETURNING *",
           [
             id,
             p.name,
@@ -1270,6 +1268,7 @@ export async function buildApp(
             p.setup_mode,
             p.collect_excludes,
             p.sql_server,
+            old.revision,
           ],
         )
       ).rows[0] as Project | undefined;
