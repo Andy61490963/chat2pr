@@ -223,13 +223,13 @@ describe("在群組點常見答案作答", () => {
     expect(after.status).toBe("queued");
     // 以任務上的選項原文作答，不是按鈕的截短標籤。
     expect(after.summary).toContain(`回答：${longChoice}`);
-    expect(after.source_ids).toContain(`postback:${eventId}`);
+    expect(after.source_ids).toEqual(t.source_ids);
     expect(lastReply()).toEqual([answerAck]);
     const audit = await db.one<{ detail: string }>(
       "SELECT detail FROM audit WHERE task_id=$1 AND kind='question_answered'",
       [t.id],
     );
-    expect(audit!.detail).toContain("群組成員（LINE）");
+    expect(audit!.detail).toMatch(/群組成員（LINE）成員 [a-f0-9]{6} 按鈕作答/);
 
     await postback(`answer:${t.id}:${t.version}:1`, { eventId });
     expect((await reload(t.id)).version).toBe(t.version + 1);

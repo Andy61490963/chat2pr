@@ -718,9 +718,9 @@ describe("人工操作：圖片不能用時回覆原因，資料與執行紀錄�
 
 const questionMessage = "300000000000000001";
 /** 查詢已具備自動繼續的條件，只差一個回答。 */
-async function waitingQuery(image: "沒有送出" | "可用", images = 1) {
+async function waitingQuery(image: "沒有送出" | "可用", images = 1, mode: Mode = "query") {
   let id: string;
-  if (image === "可用") ({ id } = await ready("query", images));
+  if (image === "可用") ({ id } = await ready(mode, images));
   else {
     ({ task: { id } } = await shapeB("query"));
     await must(id, "assign");
@@ -738,11 +738,11 @@ async function waitingQuery(image: "沒有送出" | "可用", images = 1) {
 }
 
 /** 每個入口都經過真正的收訊函式；同一組重複呼叫就是重複送達。 */
-function answering(task: Task, replies: string[] = []) {
+function answering(task: Task, replies: string[] = [], memberId = "100000000000000003") {
   const data = answerPostbackData(task, 0);
   const common = { id: nextId(), channel, name: "範例伺服器／#需求", botId };
-  const author = { id: "100000000000000003", name: "小林" };
-  const lineEvent = { webhookEventId: nextId(), replyToken: "fictionalreply" };
+  const author = { id: memberId, name: "小林" };
+  const lineEvent = { webhookEventId: nextId(), replyToken: "fictionalreply", source: { type: "group", groupId: group, userId: memberId } };
   const lineMessage = { id: nextId(), type: "text", text: "六月", quotedMessageId: discordId(questionMessage) };
   const rest = {
     get: async () => ({}), put: async () => null, post: async () => null,
@@ -771,6 +771,48 @@ async function answeredParent() {
   expect(await approveAndRun(parent.id)).toMatchObject({ status: "answered" });
   return parent;
 }
+
+describe("按鈕回答後的純文字任務", () => {
+  it.each(combinations)("%s：回答後按任務類型執行，修改須先編輯與人工確認（%s）", async (where, mode) => {
+      await start(where);
+      const way = where === "line" ? "LINE 按鈕" : "Discord 按鈕";
+      const task = await waitingQuery("可用", 0, mode);
+      await memberAnswer(task, way);
+      if (mode === "change") {
+        expect((await detail(task.id)).task).toMatchObject({ status: "awaiting_approval", approved_version: null });
+        await must(task.id, "amend", amendment);
+        await must(task.id, "approve");
+      }
+      expect(await run(task.id)).toMatchObject({ status: mode === "query" ? "answered" : "ready", error: null, code: 1 });
+      const member = "100000000000000003";
+      const alias = createHash("md5").update(`${group}:${where === "line" ? member : discordId(member)}`).digest("hex").slice(0, 6);
+      expect(await db.query("SELECT detail FROM audit WHERE task_id=$1 AND kind='question_answered' AND created_at IS NOT NULL", [task.id]))
+        .toEqual([{ detail: expect.stringContaining(`成員 ${alias} 按鈕作答`) }]);
+  });
+
+  it.each(combinations)("%s：兩位成員同時按或引用，只收下一個回答（%s）", async (where, mode) => {
+    await start(where);
+    const task = await waitingQuery("可用", 0);
+    const button = where === "line" ? "LINE 按鈕" : "Discord 按鈕";
+    const quote = where === "line" ? "LINE 引用回答" : "Discord 引用回答";
+    await Promise.all([answering(task)[button](), answering(task, [], "100000000000000004")[mode === "query" ? button : quote]()]);
+    const after = (await detail(task.id)).task;
+    expect(after.version).toBe(task.version + 1);
+    expect(after.summary.match(/回答：六月/g)).toHaveLength(1);
+    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='question_answered'", [task.id])).toHaveLength(1);
+    expect(await run(task.id)).toMatchObject({ status: "answered", error: null });
+  });
+
+  it("舊任務的按鈕來源仍擋下修改與執行，不自動刪除", async () => {
+    const task = await waitingQuery("可用", 0);
+    const sources = [...task.source_ids, "postback:ExampleEvent320"];
+    await db.query("UPDATE tasks SET source_ids=$2 WHERE id=$1", [task.id, sources]);
+    expect((await act(task.id, "amend", amendment)).statusCode).toBe(409);
+    await memberAnswer(task, "LINE 按鈕");
+    expect(await run(task.id)).toMatchObject({ code: 0, status: "failed", error: expect.stringContaining("來源訊息不存在") });
+    expect((await detail(task.id)).task.source_ids).toEqual(sources);
+  });
+});
 
 describe("自動排程：先存內容與圖片引用，可用才排程", () => {
   const answers = ["看板回答", "LINE 引用回答", "LINE 按鈕", "Discord 引用回答", "Discord 按鈕"] as const;
@@ -1074,8 +1116,7 @@ describe("群組停用：圖片可用的任務照常排程，啟用後自動開�
       await enable();
       await memberAnswer(task, way);
       expect(await approvals(task.id)).toMatchObject([{ confirmed: 1, status: "queued" }]);
-      // 按鈕回答在 main 就會因來源沒有訊息列而無法執行，與圖片無關，不在這裡驗證執行。
-      if (way.endsWith("引用回答")) expect(await run(task.id)).toMatchObject({ status: "answered", error: null });
+      expect(await run(task.id)).toMatchObject({ status: "answered", error: null });
     });
 
   it.each(["停用群組", "解除綁定"] as const)("判讀途中%s時，建立與併入都不會存檔，訊息留待下次判讀", async (change) => {
@@ -1392,6 +1433,14 @@ describe("撤回與編輯不能穿過檢查和狀態變更", () => {
       editedAt: "2026-12-01T01:00:00.000Z", images: [] }),
   };
   const changes = Object.keys(revokes) as (keyof typeof revokes)[];
+  it.each(changes)("按鈕回答後原始圖片遇到 %s，已取得的核准失效", async (change) => {
+    await start(change.startsWith("Discord") ? "discord" : "line");
+    const task = await waitingQuery("可用");
+    await memberAnswer(task, platform === "line" ? "LINE 按鈕" : "Discord 按鈕");
+    expect((await detail(task.id)).task.status).toBe("queued");
+    await revokes[change]((await detail(task.id)).images[0].id);
+    await voided(task.id);
+  });
   /** 最後一定回到待確認：沒有有效核准，也不會開始執行。 */
   async function voided(id: string) {
     expect(await approvals(id)).toMatchObject([{ confirmed: 0, status: "awaiting_approval", approved_version: null }]);
