@@ -39,7 +39,7 @@ import {
 } from "./image-context.js";
 import { recordContextEvidence } from "./task-context.js";
 import { scheduleRepoIndex } from "./repo-index.js";
-import { validatedWhileMissing } from "./repo-missing.js";
+import { lockRepoGroups, validatedWhileMissing } from "./repo-missing.js";
 import { GitHub, BranchUnavailable } from "./github.js";
 import { Line } from "./line.js";
 import { config, secrets, token } from "./config.js";
@@ -885,6 +885,7 @@ export class Execution {
       await current();
       // 驗證得過就代表儲存庫讀得到；原本標成找不到的專案在同一個交易裡接回。
       const validated = await this.db.transaction(async (c) => {
+        await lockRepoGroups(c, [project.id]);
         const row = (
           await c.query(
             // 驗證通過後自動啟用，但保留驗證期間管理者較新的停用選擇。

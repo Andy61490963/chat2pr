@@ -11,7 +11,7 @@ import { ingestDiscord } from "../server/discord.js";
 import { Execution, type PhaseResult, type Runner } from "../server/execution.js";
 import { classifyFailure } from "../server/failure.js";
 import { GitHub } from "../server/github.js";
-import { answerAck, answerHeldAck } from "../server/group-replies.js";
+import { answerAck, answerHeldAck, staleAnswerAck } from "../server/group-replies.js";
 import {
   getTaskImages, imageLimits, ImagesBlocked, validateTaskImages, type ImageObservationDraft,
 } from "../server/image-context.js";
@@ -1228,8 +1228,6 @@ const stops = {
   download: "LOCK TABLE image_observations IN SHARE MODE",
   /** 檢查與狀態變更之後、提交之前。 */
   commit: "LOCK TABLE audit IN SHARE ROW EXCLUSIVE MODE",
-  /** 儲存庫遺失已改完任務，還沒更新群組。 */
-  repoMissing: "LOCK TABLE group_projects IN SHARE MODE",
   /** 清理或撤回已鎖住訊息列，還沒更新 chat_revision（搭配 messageStop 建立的執行紀錄）。 */
   message: "SELECT id FROM runs WHERE result='{\"candidate\":{}}' FOR UPDATE",
 };
@@ -1315,7 +1313,7 @@ describe("儲存庫遺失與成員操作的先後順序", () => {
           expect(messages).toMatchObject([{ processed: !missingFirst }]);
           expect(saved.source_ids.includes(String(messages[0].id))).toBe(!missingFirst);
         }
-        if (way === "Discord 按鈕") expect(replies[0]).toContain(missingFirst ? "更新" : "查詢");
+        if (way === "Discord 按鈕") expect(replies[0]).toBe(missingFirst ? staleAnswerAck : answerAck);
       }
       if (isTriage) {
         expect(await db.query("SELECT processed FROM messages WHERE text='測試專案：請補上範例寬度'")).toEqual([{ processed: !missingFirst }]);
@@ -1472,7 +1470,7 @@ describe("鎖順序：真正的交易同時進行，不會互相卡死或遺失�
     const parent = way === "改接" ? await answeredParent() : null;
     const task = way === "看板回答" ? await waitingQuery("可用") : await ready("query");
     let response: Awaited<ReturnType<typeof post>> | undefined;
-    const results = await hold(stops.repoMissing, [], async (release) => {
+    const results = await hold(stops.commit, [], async (release) => {
       const missing = settle(db.transaction((c) => markRepoMissing(c, "test/repo", "deleted")));
       await reach(1);
       const action = settle((way === "改接" ? post(task, "relink", { parent_id: parent!.id })

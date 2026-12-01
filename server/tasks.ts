@@ -22,6 +22,7 @@ import {
   saveProjectConfirmation,
 } from "./project-routing.js";
 import { Database, type DbClient } from "./db.js";
+import { beginBindingChange } from "./repo-missing.js";
 import { GitHub } from "./github.js";
 import { TargetBranch } from "./task-branch.js";
 import { AppError, assertTransition, canEndTask, containsCredential } from "./policy.js";
@@ -246,6 +247,7 @@ export class Tasks {
         : null;
     return this.db.transaction(async (c) => {
       // 與綁定、專案設定異動採相同鎖定順序，避免核准舊畫面。
+      if (binding) await beginBindingChange(c);
       await c.query(
         `SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 ${binding ? "FOR UPDATE" : "FOR SHARE"} OF g`,
         [id],
