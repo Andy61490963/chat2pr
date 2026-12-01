@@ -2648,7 +2648,7 @@ it("審查員把「未發現缺陷」寫進 findings 也不擋發布；人工驗
         ...(result as object),
         stdout: JSON.stringify({
           final: JSON.stringify({
-            passed: false,
+            passed: true,
             findings: [
               "未發現阻擋發布的缺陷。已核對全部 8 檔完整差異；建置與 412 項單元測試通過。",
             ],
@@ -2677,7 +2677,7 @@ it("審查員把「未發現缺陷」寫進 findings 也不擋發布；人工驗
   expect(notice?.text).toContain("https://github.com/test/repo/pull/2");
 });
 
-it("審查判定只看阻擋問題", () => {
+it("審查須明確通過且沒有阻擋問題", () => {
   expect(reviewVerdict({ passed: true, findings: [], notes: [] })).toEqual({
     passed: true,
     findings: [],
@@ -2685,7 +2685,7 @@ it("審查判定只看阻擋問題", () => {
   });
   expect(
     reviewVerdict({ passed: false, findings: ["沒有發現任何問題"] }),
-  ).toMatchObject({ passed: true, findings: [] });
+  ).toMatchObject({ passed: false, findings: [] });
   expect(
     reviewVerdict({
       passed: true,

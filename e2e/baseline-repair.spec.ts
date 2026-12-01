@@ -65,6 +65,7 @@ for (const width of [1280, 375]) {
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),
     ).toBeLessThanOrEqual(width);
+    await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished)));
     const { violations } = await new AxeBuilder({ page })
       .include('[role="dialog"]')
       .analyze();
@@ -75,6 +76,7 @@ for (const width of [1280, 375]) {
     await expect(
       opened.getByText("修復目標分支", { exact: true }),
     ).toBeVisible();
+    await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished)));
     const repaired = await new AxeBuilder({ page })
       .include('[role="dialog"]')
       .analyze();

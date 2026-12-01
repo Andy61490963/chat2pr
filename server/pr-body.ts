@@ -196,7 +196,7 @@ const noDefect =
 /**
  * 解讀審查結果：只有阻擋問題會讓驗證失敗。
  * 審查員把「未發現缺陷」之類的結論寫進 findings 時不算阻擋；
- * passed=false 卻沒有任何阻擋問題時也視為通過，否則自動修復沒有東西可以修。
+ * 判決明確退回時仍然退回；沒有可修項目的矛盾判決由執行服務停止。
  */
 export function reviewVerdict(result: unknown): {
   passed: boolean;
@@ -214,5 +214,5 @@ export function reviewVerdict(result: unknown): {
   if (!Array.isArray(r.findings))
     return { passed: false, findings: ["審查結果格式不符"], notes: [] };
   const findings = list(r.findings).filter((f) => !noDefect.test(f));
-  return { passed: findings.length === 0, findings, notes: list(r.notes) };
+  return { passed: r.passed === true && findings.length === 0, findings, notes: list(r.notes) };
 }

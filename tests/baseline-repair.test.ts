@@ -298,6 +298,7 @@ it.each(["已排除","仍有缺陷","未確認","漏項","重複","多餘","格�
 
 it("證據原因在備註或包含逾時，仍指向補充需求而不是接續或最久階段",async()=>{
   const run=await autoScenario([ok,ok,ok],{resumable:true,acceptance:"提供既有測試的 個別結果",review:{passed:false,blocker:"evidence",evidenceBasis:"individualCases",evidenceRequest:"unavailable",findings:["需要報告", "驗收條件：提供既有測試的\n個別結果（尚缺報告）"],notes:["需要報告","外部驗證逾時（已超過期限）","postgresql://admin:ExamplePassword@localhost/demo"]}});
+  await db.audit(run.task.id,"auto_retry",`先前因暫時性錯誤重試（需求版本 ${run.task.version}，第 1 次）`);
   await run.execution.execute(run.task.id);
   const error=(await run.reload()).last_error;
   const parsed=parseFailure(error);
@@ -533,7 +534,8 @@ it.each(["已登記","未派送","命令已改","設定已改","只有映像重�
   const candidate=JSON.stringify([["src/stock.ts","YQ==","100644"]]);
   const legacy=digest([run.task.version,"1111111aaaaaaaaa",candidate]);
   const old=["已登記","未派送"].includes(history);
-  const command=history==="命令已改"?"npm run old":project.test_command;
+  expect(run.commands).toEqual(["npm test"]);
+  const command=history==="命令已改"?"npm run old":run.commands[0];
   const config=project.config_version+(history==="設定已改"?1:0);
   const receipt=old?legacy:digest([legacy,command,config]);
   await db.audit(run.task.id,history==="未派送"?"candidate_replay_not_started":"candidate_replay",receipt);
