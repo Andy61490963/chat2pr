@@ -9,7 +9,12 @@ import {
   linePrivateQuotaHold,
 } from "../shared/line-private.js";
 import { linePushPanel } from "../shared/line-quota.js";
-import { db, reset } from "./helpers.js";
+import { db, reset, fixture } from "./helpers.js";
+import { discordId } from "../server/chat-platform.js";
+import { dashboardAlerts } from "../server/dashboard-alerts.js";
+import { flushDiscordNotifications } from "../server/discord-notifications.js";
+import { DiscordChatPlatform } from "../server/discord-platform.js";
+import { LineChatPlatform } from "../server/line-platform.js";
 
 describe("LINE 私訊摘要的送出時機", () => {
   const start = new Date("2026-11-21T01:00:00Z").getTime();
@@ -30,6 +35,57 @@ describe("LINE 私訊摘要的送出時機", () => {
     const body = JSON.parse(String(push.mock.calls[index][1]?.body));
     return body.messages[0].text;
   }
+
+  it.each(["LINE", "Discord"])("%s 摘要送出失敗後，排除已核准、拒絕、取消與改版的通知，保留紀錄並改用新重試鍵", async platform => {
+    const project = await fixture();
+    await db.query("UPDATE settings SET value=value || $1::jsonb", [JSON.stringify({ admin_notify_platform: platform.toLowerCase(), admin_line_id: "ExampleAdmin", admin_discord_id: discordId("305") })]);
+    const discord = new DiscordChatPlatform({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn() });
+    const send = vi.spyOn(platform === "LINE" ? LineChatPlatform.prototype : discord, "sendToAdmin").mockRejectedValueOnce(new Error("私訊暫時無法送達")).mockResolvedValue(undefined);
+    const flush = () => platform === "LINE" ? flushLinePrivate(db, "ExampleToken305") : flushDiscordNotifications(db, discord);
+    try {
+      const cases = [["已核准示範", "approval", "queued"], ["已拒絕示範", "risk", "rejected"], ["已取消補問", "input_required", "cancelled"], ["舊版示範", "approval", "awaiting_approval"], ["仍需處理", "approval", "awaiting_approval"]];
+      for (const [title, kind] of cases) {
+        const task = await db.one<{ id: string }>("INSERT INTO tasks(project_id,group_id,title,summary,dedupe_key,question) VALUES($1,'group-a',$2,$2,$2,'{}') RETURNING id", [project, title]);
+        await db.query("INSERT INTO notifications(task_id,kind,dedupe_key,text,created_at) VALUES($1,$2,$3,$4,$5)", [task.id, kind, `${kind === "input_required" ? "input" : kind}:${task.id}:1`, title, new Date()]);
+      }
+      await flush();
+      const [, initial, firstKey] = send.mock.calls[0];
+      for (const [title, , status] of cases) {
+        expect(initial).toContain(title);
+        await db.query("UPDATE tasks SET status=$2,version=$3 WHERE title=$1", [title, status, title === "舊版示範" ? 2 : 1]);
+      }
+      await flush();
+      expect(send).toHaveBeenCalledTimes(2);
+      const [, current, secondKey] = send.mock.calls[1];
+      expect(current).toContain("仍需處理");
+      const alerts = await dashboardAlerts(db, true);
+      for (const [title] of cases.slice(0, 4)) {
+        expect(current).not.toContain(title);
+        expect(alerts).toContainEqual(expect.objectContaining({ text: title, disposition: "resolved" }));
+      }
+      expect(secondKey).not.toEqual(firstKey);
+      await flush();
+      expect(send).toHaveBeenCalledTimes(2);
+    } finally { send.mockRestore(); }
+  });
+
+  it("等待額度期間任務已取消，恢復後只通知仍待核准的任務", async () => {
+    const project = await fixture();
+    for (const key of ["已取消示範", "仍待核准示範"]) {
+      const task = await db.one<{id: string}>("INSERT INTO tasks(project_id,group_id,title,summary,dedupe_key) VALUES($1,'group-a',$2,$2,$2) RETURNING id", [project, key]);
+      await db.query("INSERT INTO notifications(task_id,kind,dedupe_key,text,created_at) VALUES($1,'approval',$2,$2,$3)", [task.id,key,new Date()]);
+    }
+    await db.query("INSERT INTO service_health(name,ok,detail) VALUES('line_quota',true,'本月已用 200／上限 200 則') ON CONFLICT(name) DO UPDATE SET ok=true,detail=EXCLUDED.detail");
+    await flushLinePrivate(db, "ExampleToken305");
+    expect(push).not.toHaveBeenCalled();
+    await db.query("UPDATE tasks SET status='cancelled' WHERE title='已取消示範' AND status='awaiting_approval'");
+    await db.query("UPDATE service_health SET detail='本月已用 0／上限 200 則' WHERE name='line_quota'");
+    setMinute(60);
+    await flushLinePrivate(db, "ExampleToken305");
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(pushedText(0)).toContain("仍待核准示範");
+    expect(pushedText(0)).not.toContain("已取消示範");
+  });
 
   beforeEach(async () => {
     await reset();
