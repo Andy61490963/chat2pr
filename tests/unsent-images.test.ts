@@ -1459,6 +1459,20 @@ describe("按鈕回答後的純文字任務", () => {
     expect(notice.text).toContain(imageBlockerText.next);
     expect(notice.text).not.toMatch(/請到看板.*確認/);
   });
+  it.each(["圖片失效且有補問", "來源到期且無本版許可"] as const)(
+    "改接同時有多項阻礙，%s時只告知能採取的下一步", async reason => {
+      const parent = await answeredParent();
+      const task = await waitingQuery("可用", reason === "圖片失效且有補問" ? 1 : 0);
+      if (reason === "圖片失效且有補問") await expire();
+      else {
+        await db.query("UPDATE tasks SET auto_continue_version=NULL WHERE id=$1", [task.id]);
+        await db.query("UPDATE messages SET received_at=now()-interval '60 days' WHERE id=ANY($1::text[])", [task.source_ids]);
+      }
+      expect((await post(task, "relink", { parent_id: parent.id })).json().status).toBe("awaiting_approval");
+      const notice = await db.one<{ text: string }>("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${task.id}:${task.version + 1}`]);
+      expect(notice.text).toContain(reason === "圖片失效且有補問" ? imageBlockerText.next : "來源訊息已到期，請結束這題，從仍可查看的訊息重新提出");
+      expect(notice.text).not.toMatch(/請到看板.*(?:確認|回答補問)/);
+    });
   it("改接排程後又因兩題補問等待，新的回答通知不會說已重新排程", async () => {
     const parent = await answeredParent();
     const task = await ready("query", 0);

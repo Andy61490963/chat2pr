@@ -7,6 +7,7 @@ import { editedSourceStep, sourceReviewReason } from "./task-context.js";
 import { assertContextText } from "./project-context.js";
 import type { Task } from "../shared/types.js";
 import { shortFollowupTitle } from "../shared/task-title.js";
+import { imageBlockedText } from "../shared/status-glossary.js";
 
 /**
  * 對話串沒有使用者看得到的題數上限。內部只限制讀取深度，避免異常資料造成無窮迴圈；
@@ -420,14 +421,17 @@ export async function relinkTask(
       !t.missing.length &&
       !t.question;
     // 改接不會改變圖片來源；先檢查，再用一次更新同時存下改接結果與狀態。
-    const blockers = ready ? await imageBlockersFor(c, t) : undefined;
-    let auto = blockers?.length === 0 && t.auto_continue_version === t.version;
+    const blockers = await imageBlockersFor(c, t);
+    const eligible = !!ready && blockers.length === 0 && t.auto_continue_version === t.version;
+    const review = eligible && (await c.query("SELECT 1 FROM messages WHERE group_id=$1 AND id=ANY($2::text[]) AND needs_source_review LIMIT 1", [t.group_id, t.source_ids])).rowCount;
+    // 即使已有其他等待原因，失效的圖片與來源仍要給出可行的下一步。
+    const sourceReason = blockers.length ? null : await sourceReviewReason(c, { ...t, status: "awaiting_approval" });
+    const auto = eligible && !review && sourceReason === null;
     let nextStep: string | undefined;
-    if (auto) {
-      const review = await c.query("SELECT 1 FROM messages WHERE group_id=$1 AND id=ANY($2::text[]) AND needs_source_review LIMIT 1", [t.group_id, t.source_ids]);
-      const sourceReason = await sourceReviewReason(c, { ...t, status: "awaiting_approval" });
-      auto = !review.rowCount && sourceReason === null;
-      nextStep = sourceReason ?? (review.rowCount ? editedSourceStep : undefined);
+    if (blockers.length) {
+      nextStep = imageBlockedText(blockers);
+    } else if (sourceReason || review) {
+      nextStep = sourceReason ?? editedSourceStep;
     } else if (!parent) {
       nextStep = "請到看板確認這個新話題的專案與分支。";
     } else if (!usable?.confirmed) {
@@ -503,7 +507,7 @@ export async function relinkTask(
       c,
     );
     if (auto) await saveProjectConfirmation(c, updated, "manual", actor);
-    else await approvalNotice(c, updated, true, blockers?.length ? blockers : undefined, false, nextStep);
+    else await approvalNotice(c, updated, true, ready && blockers.length ? blockers : undefined, false, nextStep);
     return { id: updated.id, status: updated.status };
   });
 }
