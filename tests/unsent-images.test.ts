@@ -797,6 +797,35 @@ describe("按鈕回答後的純文字任務", () => {
   async function deliverQuestion(task: Task) {
     await db.query("UPDATE notifications SET sent_at=now(),sent_message_id=$2 WHERE task_id=$1 AND kind='group_question'", [task.id, discordId(questionMessage)]);
   }
+  it.each((["分支不明", "引用不到", "舊圖未提供", "圖片不唯一", "缺少驗收", "其他缺漏", "修改需求"] as const).flatMap(reason =>
+    (["無補問", ...entries] as const).map(entry => [reason, entry] as const)))(
+    "%s：%s 不能解除其他保留原因", async (reason, entry) => {
+      await start(entry.startsWith("Discord") ? "discord" : "line");
+      await db.query("UPDATE groups SET reply_mode='all' WHERE id=$1", [group]);
+      await send({ text: reason === "舊圖未提供" ? "測試專案：請查昨天的圖片" : "測試專案：請查報表設定",
+        quote: reason === "引用不到" ? nextId() : undefined });
+      await triage(fresh => [explicitQuery(fresh, {
+        ...(entry !== "無補問" && { question }),
+        ...(reason === "分支不明" && { targetBranch: { name: "main", basis: "uncertain", reason: "待選擇", evidence: [] } }),
+        ...(reason === "圖片不唯一" && { imageReferenceResolution: "ambiguous" }),
+        ...(reason === "缺少驗收" && { acceptance: [] }),
+        ...(reason === "其他缺漏" && { missing: ["還缺欄位名稱"] }),
+        ...(reason === "修改需求" && { taskType: "change" }),
+      })]);
+      const task = await latestTask();
+      expect(task.status).toBe("awaiting_approval");
+      if (entry !== "無補問") {
+        await deliverQuestion(task);
+        await memberAnswer(task, entry);
+        const updated = await latestTask();
+        expect(updated.question).toBeNull();
+        expect(updated.summary).toContain("回答：六月");
+      }
+      expect(await run(task.id)).toMatchObject({ status: "awaiting_approval", code: 0 });
+      expect((await latestTask()).approved_version).toBeNull();
+      expect(await db.query("SELECT * FROM task_project_confirmations WHERE task_id=$1", [task.id])).toEqual([]);
+      expect(await db.query("SELECT id FROM runs WHERE task_id=$1", [task.id])).toEqual([]);
+    });
   it.each((["編輯後重新判讀", "先前併入的來源需要確認", "修改併成查詢"] as const).flatMap(reason =>
     (["無補問", "Discord 按鈕", "Discord 引用回答", "看板回答"] as const).map(entry => [reason, entry] as const)))(
     "%s：%s 不取代人工確認", async (reason, entry) => {
