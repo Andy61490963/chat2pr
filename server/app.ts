@@ -1094,8 +1094,8 @@ export async function buildApp(
   // 對已回答的查詢追問：建立新的一題，原回答保留。
   app.post("/api/tasks/:id/followup", async (req) => {
     const actor = await requireUser(db, req);
-    const { text } = z
-      .object({ text: z.string().min(1).max(2000) })
+    const { text, request_id } = z
+      .object({ text: z.string().min(1).max(2000), request_id: z.string().uuid().optional() })
       .parse(req.body);
     return createFollowup(
       db,
@@ -1105,6 +1105,7 @@ export async function buildApp(
         .parse((req.params as { id: string }).id),
       text,
       actor.login,
+      request_id,
     );
   });
   app.get("/api/messages/:id/image", async (req, reply) => {

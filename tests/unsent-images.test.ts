@@ -1364,7 +1364,9 @@ describe("儲存庫遺失與成員操作的先後順序", () => {
       if (!isAnswer) expect(results[missingFirst ? 1 : 0]).toBe(missingFirst ? 409 : 200);
       const saved = (await detail(task.id)).task;
       expect(saved).toMatchObject({ project_id: null, status: "awaiting_approval", approved_version: null });
-      expect(saved.version).toBeGreaterThan(task.version);
+      const revised = !missingFirst && (isAnswer || way === "採用" || way === "判讀併入");
+      expect(saved.version).toBe(task.version + 2 + Number(revised));
+      expect(saved.source_ids).toEqual(expect.arrayContaining(task.source_ids));
       expect(await approvals(task.id)).toEqual(held);
       expect(await db.query("SELECT id FROM audit WHERE kind='repo_missing' AND task_id IS NULL")).toHaveLength(1);
       expect(await db.query("SELECT id FROM notifications WHERE kind='repo_missing'")).toHaveLength(1);
@@ -1438,6 +1440,52 @@ it("改接到另一個專案時，先到的儲存庫遺失使改接回到版本�
   expect(results[1]).toBe(409);
   expect((await detail(task.id)).task).toMatchObject({ parent_id: null, project_id: other.id, approved_version: null });
   expect(await db.query("SELECT id FROM audit WHERE kind='relinked' AND task_id=$1", [task.id])).toHaveLength(0);
+});
+
+it("盤點群組後才新增的綁定，會重新檢查看不到的儲存庫", async () => {
+  await db.query("INSERT INTO groups(id,name) VALUES('group-new','範例新群組')");
+  const missing = () => db.transaction(c => markRepoMissing(c, "test/repo", "missing"));
+  const bind = () => app.inject({
+    method: "PUT", url: "/api/groups/group-new", headers,
+    payload: { name: "範例新群組", project_ids: [projectId], enabled: true },
+  }).then(r => r.statusCode);
+  const results = await queuedAt("SELECT pg_backend_pid() AS pid FROM projects WHERE id=$1 FOR UPDATE", projectId, missing, bind);
+  expect(results[1]).toBe(409);
+  expect(await db.query("SELECT project_id FROM group_projects WHERE group_id='group-new'")).toEqual([]);
+  expect(await db.query("SELECT id FROM audit WHERE kind='group_settings'")).toHaveLength(0);
+});
+
+it("同時儲存舊的專案啟用選項，不能重新啟用已遺失的儲存庫", async () => {
+  const original = await db.one("SELECT * FROM projects WHERE id=$1", [projectId]);
+  const missing = () => db.transaction(c => markRepoMissing(c, "test/repo", "missing"));
+  const save = () => app.inject({ method: "PUT", url: `/api/projects/${projectId}`, headers,
+    payload: { ...original, name: "範例新名稱" } }).then(r => r.statusCode);
+  const results = await queuedAt("SELECT pg_backend_pid() AS pid FROM projects WHERE id=$1 FOR UPDATE", projectId, missing, save);
+  expect(results[1]).toBe(409);
+  expect(await db.one("SELECT enabled,validated_at FROM projects WHERE id=$1", [projectId]))
+    .toEqual({ enabled: false, validated_at: null });
+});
+
+it("兩個群組的任務在同一筆交易停下，接回時每筆都要重新核准", async () => {
+  await db.query("INSERT INTO groups(id,name,enabled) VALUES('group-b','範例乙群組',true)");
+  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)", [projectId]);
+  for (const groupId of [group, "group-b"]) {
+    await db.query(`INSERT INTO tasks(group_id,project_id,status,version,approved_version,title,summary,dedupe_key)
+      SELECT $1,$2,'queued',1,1,'範例需求','範例內容',$1||n::text FROM generate_series(1,2) AS n`, [groupId, projectId]);
+  }
+  const rows = () => db.query("SELECT group_id,project_id,status,version,approved_version FROM tasks ORDER BY group_id,id");
+  const before = await rows();
+  await expect(db.transaction(async c => {
+    await markRepoMissing(c, "test/repo", "access");
+    throw new Error("虛構的交易中斷");
+  })).rejects.toThrow("虛構的交易中斷");
+  expect(await rows()).toEqual(before);
+  expect(await db.query("SELECT id FROM notifications WHERE kind='repo_missing'")).toHaveLength(0);
+  await db.transaction(c => markRepoMissing(c, "test/repo", "access"));
+  expect(await rows()).toEqual(before.map(r => ({ ...r, project_id: null, status: "awaiting_approval", version: 3, approved_version: null })));
+  await db.transaction(c => repoFound(c, projectId, { id: 17, full_name: "test/repo" }));
+  expect(await rows()).toEqual(before.map(r => ({ ...r, status: "awaiting_approval", version: 5, approved_version: null })));
+  expect(await db.query("SELECT id FROM notifications WHERE kind IN ('repo_found','repo_missing')")).toHaveLength(2);
 });
 
 it("執行中儲存庫遺失，版本失效後不能發布，接回也不會繼續舊執行", async () => {

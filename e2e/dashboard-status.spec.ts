@@ -53,6 +53,32 @@ async function verifyTouchHeight(control: Locator) {
   expect(height).toBeGreaterThanOrEqual(44);
 }
 
+test("追問送出後回應中斷，重送草稿沿用同一個請求識別碼", async ({ page }) => {
+  const { task } = answeredDetail;
+  const child = { ...task, id: "20000000-0000-4000-8000-000000000001", title: "追問範例欄位" };
+  await mockDashboard(page, { state: { tasks: [task, child] }, routes: {
+    [`/api/tasks/${task.id}`]: answeredDetail,
+    [`/api/tasks/${child.id}`]: { ...answeredDetail, task: child },
+  } });
+  const payloads: { text: string; request_id: string }[] = [];
+  await page.route(`**/api/tasks/${task.id}/followup`, route => {
+    payloads.push(route.request().postDataJSON());
+    return payloads.length === 1 ? route.abort() : route.fulfill({ json: { id: child.id, status: "queued" } });
+  });
+  await page.goto(`/tasks?task=${task.id}`);
+  const dialog = page.getByRole("dialog");
+  const input = dialog.getByRole("textbox", { name: "後續問題" });
+  const send = dialog.getByRole("button", { name: "接著問", exact: true });
+  await input.fill("請補充欄位名稱");
+  await send.click();
+  await expect(send).toBeEnabled();
+  await expect(input).toHaveValue("請補充欄位名稱");
+  await send.click();
+  await expect(dialog.getByText(child.title, { exact: true }).first()).toBeVisible();
+  expect(payloads[0].request_id).toMatch(/^[0-9a-f-]{36}$/);
+  expect(payloads).toEqual([payloads[0], payloads[0]]);
+});
+
 for (const viewport of [
   { width: 375, height: 812 },
   { width: 1440, height: 900 },

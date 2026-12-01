@@ -642,15 +642,20 @@ export function App() {
       parent_id: parentId,
       version: task.version,
     });
+  const pendingFollowup = useRef<{ parent: string; text: string; key: string } | null>(null);
   const followupTask = (task: Task, text: string) =>
     run(
       async () => {
+        let draft = pendingFollowup.current;
+        if (draft?.parent !== task.id || draft.text !== text)
+          pendingFollowup.current = draft = { parent: task.id, text, key: crypto.randomUUID() };
         const created = await request<{ id: string; status: string }>(
           `/api/tasks/${task.id}/followup`,
           "POST",
-          { text },
+          { text, request_id: draft.key },
         );
         await openTask(created.id);
+        if (pendingFollowup.current === draft) pendingFollowup.current = null;
       },
       task.mode === "query" ? "已送出追問" : "已建立新的一題，等待你確認",
     );

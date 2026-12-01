@@ -156,6 +156,7 @@ export async function createFollowup(
   parentId: string,
   text: string,
   actor: string,
+  requestId?: string,
 ) {
   const question = text.trim();
   if (!question) throw new AppError(422, "請輸入要追問的內容");
@@ -174,10 +175,21 @@ export async function createFollowup(
       ])
     ).rows[0];
     if (!parent) throw new AppError(404, "找不到任務");
+    const key = requestId ? `followup:${parentId}:${actor}:${requestId}` : undefined;
+    if (key) {
+      const previous = (await c.query<Pick<Task, "id" | "status" | "summary">>(
+        `SELECT t.id,t.status,v.summary FROM tasks t JOIN task_versions v ON v.task_id=t.id AND v.version=1
+         WHERE t.dedupe_key=$1`, [key],
+      )).rows[0];
+      if (previous) {
+        if (previous.summary !== question) throw new AppError(409, "這份追問已送出，請重新開啟任務再提出不同的問題");
+        return { id: previous.id, status: previous.status };
+      }
+    }
     const t =
       parent.mode === "query"
-        ? await createFollowupInTransaction(db, c, parent, question, actor)
-        : await createChangeFollowup(db, c, parent, question, actor);
+        ? await createFollowupInTransaction(db, c, parent, question, actor, { dedupeKey: key })
+        : await createChangeFollowup(db, c, parent, question, actor, key);
     return { id: t.id, status: t.status };
   });
 }
@@ -192,6 +204,7 @@ async function createChangeFollowup(
   parent: Task,
   text: string,
   actor: string,
+  dedupeKey = `followup:${parent.id}:${randomUUID()}`,
 ) {
   if (!["ready", "merged", "closed"].includes(parent.status))
     throw new AppError(
@@ -223,7 +236,7 @@ async function createChangeFollowup(
         JSON.stringify([`完成追加：${text.slice(0, 500)}`]),
         JSON.stringify(risk ? [risk] : []),
         parent.id,
-        `followup:${parent.id}:${randomUUID()}`,
+        dedupeKey,
         parent.discord_thread_id ?? null,
       ],
     )
@@ -270,6 +283,7 @@ export async function createFollowupInTransaction(
   question: string,
   actor: string,
   options: {
+    dedupeKey?: string;
     assumptions?: string[];
     acceptance?: string[];
     riskText?: string;
@@ -307,7 +321,7 @@ export async function createFollowupInTransaction(
         risk ? "awaiting_approval" : "queued",
         risk ? null : 1,
         parent.id,
-        `followup:${parent.id}:${randomUUID()}`,
+        options.dedupeKey ?? `followup:${parent.id}:${randomUUID()}`,
         parent.discord_thread_id ?? null,
       ],
     )
@@ -373,6 +387,11 @@ export async function relinkTask(
   actor: string,
 ) {
   return db.transaction(async (c) => {
+    // 更換專案或上一題會檢查外鍵；同群組的改接也必須依序核對祖先。
+    await c.query(
+      "SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 FOR UPDATE OF g",
+      [taskId],
+    );
     const t = (
       await c.query<Task>("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", [
         taskId,

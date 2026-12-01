@@ -219,6 +219,18 @@ describe("儲存庫找不到時先停用並記下原狀", () => {
 });
 
 describe("儲存庫接回後照原狀復原", () => {
+  it("較早的接回結果不能蓋過查詢期間再次失去的存取權", async () => {
+    const id = await fixture();
+    await syncProjectRepos(db, gone);
+    await syncProjectRepos(db, { locateRepo: async () => {
+      await db.transaction(c => repoFound(c, id, { id: 17, full_name: "test/repo" }));
+      await db.transaction(c => markRepoMissing(c, "test/repo", "access"));
+      return { id: 17, full_name: "test/repo" };
+    } });
+    expect((await project(id)).repo_missing_at).not.toBeNull();
+    expect(await bindings()).toHaveLength(0);
+    expect(await notices("repo_found")).toHaveLength(1);
+  });
   it("又找得到：重新啟用、綁回群組、任務掛回專案等管理者重新核准", async () => {
     const id = await fixture();
     const queued = await task(id, "queued", "q");
