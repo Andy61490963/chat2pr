@@ -8,7 +8,7 @@ import { buildApp } from "../server/app.js";
 import { CodexClassifier, ModeClassifier, Triage } from "../server/triage.js";
 import { triageNextStep, triageReason } from "../shared/triage-diagnostic.js";
 import { modelFailure } from "../server/triage-diagnostic.js";
-import { WorkerImageError } from "../server/containers.js";
+import { ContainerDeadline, WorkerImageError } from "../server/containers.js";
 import { Budget } from "../server/budget.js";
 import { GitHub } from "../server/github.js";
 import { Line } from "../server/line.js";
@@ -28,6 +28,7 @@ const fixture = vi.hoisted(() => ({
   key: "SyntheticRunner123456789012345678901234",
   credentials: vi.fn<() => Promise<SubscriptionIdentity>>(),
   container: vi.fn(),
+  inspectImage: vi.fn(),
 }));
 vi.mock("fastify", async (load) => {
   const original = await load<typeof import("fastify")>();
@@ -44,7 +45,12 @@ vi.mock("fastify", async (load) => {
 });
 vi.mock("../server/containers.js", async (load) => ({
   ...await load<typeof import("../server/containers.js")>(),
-  Containers: class { cleanup = async () => {}; phase = fixture.container; },
+  Containers: class {
+    cleanup = async () => {};
+    phase = fixture.container;
+    begin = (_runId:string,timeout:number,error:AppError) => new ContainerDeadline(timeout,error);
+    docker = {getImage:(image:string) => ({inspect:() => fixture.inspectImage(image)})};
+  },
 }));
 vi.mock("../server/check-environments.js", () => ({
   CheckEnvironments: class { cleanupAll = async () => {}; },
@@ -91,6 +97,28 @@ const runner = new HttpRunner(() => fixture.key, async (address, options) => {
 function work(phase: string, job = { mode: "subscription" }) {
   return { runId: randomUUID(), image: "test-worker", phase, job, timeoutMs: 10000 };
 }
+
+it("可信執行器的測試介面接受映像識別碼，回傳實際測試身分", async () => {
+  const image = `sha256:${"a".repeat(64)}`;
+  fixture.container.mockResolvedValue({exitCode:0,stdout:"",stderr:"",imageId:image});
+  const result = await runner.call<PhaseResult>("phase",{runId:randomUUID(),phase:"test",timeoutMs:10000,image,command:"npm test"});
+  expect(result).toMatchObject({exitCode:0,imageId:image});
+  expect(fixture.container).toHaveBeenCalledOnce();
+  expect(fixture.container.mock.calls[0][1]).toBe(image);
+  expect(fixture.container.mock.calls[0][9]).toMatchObject({reportTestImage:true});
+});
+
+it.each([false,true])("可信執行器保留映像識別碼的資料庫複驗，失敗不進入模型審查（明訂資料庫：%s）", async required => {
+  const image = `sha256:${"b".repeat(64)}`;
+  fixture.inspectImage.mockResolvedValue({Id:image,Config:{Labels:required ? {} : {"io.agentflow.sqlserver-helper":"1"}}});
+  fixture.container.mockResolvedValue({exitCode:1,stdout:"",stderr:"示範必要測試失敗"});
+  const result = await runner.call<PhaseResult>("phase",{...work("review"),image,command:"npm test",requiresSqlServer:required});
+  expect(fixture.inspectImage).toHaveBeenCalledWith(image);
+  expect(fixture.container).toHaveBeenCalledOnce();
+  expect(fixture.container.mock.calls[0].slice(1,4)).toEqual([image,["node","/opt/agentflow/review-sql.mjs"],"none"]);
+  expect(result).toMatchObject({sqlReviewFailure:true,exitCode:1});
+  expect(fixture.credentials).not.toHaveBeenCalled();
+});
 
 const privateData = "SyntheticPrivate312";
 const eventStream = (event: unknown) => new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
