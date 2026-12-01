@@ -380,6 +380,23 @@ describe("在看板追問", () => {
     await db.query("UPDATE tasks SET status='queued' WHERE id=$1", [parent.id]);
     expect((await ask(parent.id, "那 ch3 呢？")).statusCode).toBe(409);
   });
+  it.each(["追問", "追加修改"])("%s 重送同一份草稿只建立一題，不同次送出仍能問相同內容", async (way) => {
+    if (way === "追加修改")
+      await db.query("UPDATE tasks SET mode='change',status='ready' WHERE id=$1", [parent.id]);
+    const send = (request_id: string, text = "補上範例欄位") => app.inject({
+      method: "POST", url: `/api/tasks/${parent.id}/followup`, headers, payload: { text, request_id },
+    });
+    const key = randomUUID();
+    const [first, repeat] = await Promise.all([send(key), send(key)]);
+    expect(first.statusCode).toBe(200);
+    expect(repeat.json()).toEqual(first.json());
+    expect((await send(key, "不同的問題")).statusCode).toBe(409);
+    const next = await send(randomUUID());
+    expect(next.statusCode).toBe(200);
+    expect(next.json().id).not.toBe(first.json().id);
+    expect(await db.query("SELECT id FROM tasks WHERE parent_id=$1", [parent.id])).toHaveLength(2);
+    expect(await db.query("SELECT id FROM audit WHERE kind='followup' AND task_id=$1", [first.json().id])).toHaveLength(1);
+  });
   it("專案已停用時不能追問", async () => {
     await db.query("UPDATE projects SET enabled=false WHERE id=$1", [project]);
     expect((await ask(parent.id, "那 ch3 呢？")).statusCode).toBe(409);

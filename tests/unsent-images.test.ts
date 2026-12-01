@@ -7,7 +7,7 @@ import { Budget } from "../server/budget.js";
 import { discordId } from "../server/chat-platform.js";
 import { handleDiscordInteraction } from "../server/discord-interactions.js";
 import { DiscordChatPlatform } from "../server/discord-platform.js";
-import { ingestDiscord } from "../server/discord.js";
+import { ingestDiscord, startDiscord, type DiscordGateway } from "../server/discord.js";
 import { Execution, type PhaseResult, type Runner } from "../server/execution.js";
 import { classifyFailure } from "../server/failure.js";
 import { GitHub } from "../server/github.js";
@@ -18,7 +18,7 @@ import {
 import { Line } from "../server/line.js";
 import { cleanup, downloadPendingImages } from "../server/maintenance.js";
 import { AppError } from "../server/policy.js";
-import { markRepoMissing } from "../server/repo-missing.js";
+import { markRepoMissing, repoFound } from "../server/repo-missing.js";
 import { Triage, type Classifier } from "../server/triage.js";
 import { parseFailure, primaryFix } from "../shared/failure-text.js";
 import { imageBlockerText } from "../shared/status-glossary.js";
@@ -1237,12 +1237,15 @@ const messageStop = (id: string) => db.query(
    VALUES(gen_random_uuid(),$1,0,'test',now(),'test',now(),'{"candidate":{}}')`, [id]);
 
 /** 讓兩個工作在同一個群組排隊，核對實際阻塞鏈才放行。探查列鎖不等待持有者。 */
-async function atGroup(first: () => Promise<unknown>, second: () => Promise<unknown>, probe: () => Promise<unknown>) {
+async function queuedAt(
+  sql: string, key: string, first: () => PromiseLike<unknown>, second: () => PromiseLike<unknown>,
+  probe?: () => Promise<unknown>,
+) {
   const gate = await db.pool.connect();
   const pending: Promise<unknown>[] = [];
   try {
     await gate.query("BEGIN");
-    const { rows: [owner] } = await gate.query("SELECT pg_backend_pid() AS pid FROM groups WHERE id=$1 FOR UPDATE", [group]);
+    const { rows: [owner] } = await gate.query(sql, [key]);
     for (const work of [first, second]) {
       pending.push(Promise.resolve(work()));
       void pending.at(-1)!.catch(() => {});
@@ -1254,7 +1257,7 @@ async function atGroup(first: () => Promise<unknown>, second: () => Promise<unkn
           ) SELECT DISTINCT l.pid FROM pg_locks l JOIN waiting w USING(pid) WHERE NOT l.granted`, [owner.pid]);
         expect(blocked).toHaveLength(pending.length);
       }, { timeout: 5000 });
-      await probe();
+      await probe?.();
     }
   } finally {
     await gate.query("ROLLBACK");
@@ -1263,6 +1266,67 @@ async function atGroup(first: () => Promise<unknown>, second: () => Promise<unkn
   }
   return Promise.all(pending);
 }
+
+const groupGate = "SELECT pg_backend_pid() AS pid FROM groups WHERE id=$1 FOR UPDATE";
+
+it("LINE 引用回答在提交前失敗，重送相同事件只記錄一次回答", async () => {
+  const task = await waitingQuery("可用", 0);
+  const answer = answering(task)["LINE 引用回答"];
+  const transaction = db.transaction.bind(db);
+  vi.spyOn(db, "transaction").mockImplementationOnce(work => transaction(async c => {
+    await work(c);
+    throw new Error("虛構的資料庫交易失敗");
+  }));
+  await expect(answer()).rejects.toThrow(/500/);
+  expect(await db.query("SELECT id FROM messages WHERE text='六月'")).toHaveLength(0);
+  await answer();
+  await answer();
+  expect((await detail(task.id)).task).toMatchObject({ version: task.version + 1, question: null, summary: expect.stringContaining("回答：六月") });
+  expect(await db.query("SELECT id FROM messages WHERE text='六月'")).toHaveLength(1);
+  expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='question_answered'", [task.id])).toHaveLength(1);
+});
+
+it("Discord 收訊交易回滾後，後續事件與重新連線都沒有補收先前的引用回答", async () => {
+  await start("discord");
+  const task = await waitingQuery("可用", 0);
+  let callbacks!: Parameters<DiscordGateway["start"]>[1];
+  const service = startDiscord(db, "Example321", () => ({
+    start: (_token, handlers) => { callbacks = handlers; }, stop: async () => {},
+  }));
+  try {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementationOnce(work => transaction(async c => {
+      await work(c);
+      throw new Error("虛構的資料庫交易失敗");
+    }));
+    const event = { type: "create" as const, id: nextId(), channel, botId, name: "範例頻道",
+      author: { id: "100000000000000003", name: "小林" }, images: [], text: "六月", quotedId: questionMessage };
+    await callbacks.event(event);
+    await callbacks.health("disconnected");
+    await callbacks.health("connected");
+    await callbacks.event({ ...event, id: nextId(), text: "另一則訊息", quotedId: undefined });
+    expect(warn).toHaveBeenCalledWith("無法保存 Discord 訊息，請確認資料庫連線。");
+    expect(await db.query("SELECT text FROM messages WHERE text IN ('六月','另一則訊息')")).toEqual([{ text: "另一則訊息" }]);
+    expect((await detail(task.id)).task.question).toEqual(task.question);
+    await callbacks.event(event);
+    await callbacks.event(event);
+    expect((await detail(task.id)).task).toMatchObject({ version: task.version + 1, question: null });
+    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='question_answered'", [task.id])).toHaveLength(1);
+  } finally {
+    await service.stop();
+  }
+});
+
+it("兩個成員同時核准同一版本，只有一筆核准與稽核", async () => {
+  const task = await ready("change", 0);
+  const body = { ...await actionBody(task.id), action: "approve" };
+  const approve = () => post(task, "actions", body).then(r => r.statusCode);
+  expect(await queuedAt("SELECT pg_backend_pid() AS pid FROM tasks WHERE id=$1 FOR UPDATE", task.id, approve, approve))
+    .toEqual([200, 409]);
+  expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='approve'", [task.id])).toHaveLength(1);
+  expect(await approvals(task.id)).toMatchObject([{ status: "queued", approved_version: task.version, confirmed: 1 }]);
+});
 
 describe("儲存庫遺失與成員操作的先後順序", () => {
   const ways = ["核准", "採用", "重試", "LINE 引用回答", "LINE 按鈕", "Discord 引用回答", "Discord 按鈕", "判讀建立", "判讀併入"] as const;
@@ -1295,7 +1359,8 @@ describe("儲存庫遺失與成員操作的先後順序", () => {
       }[way];
       const missing = () => db.transaction(c => markRepoMissing(c, "test/repo", "deleted"));
       const pair = missingFirst ? [missing, operate] as const : [operate, missing] as const;
-      const results = await atGroup(...pair, () => db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT", [projectId]));
+      const results = await queuedAt(groupGate, group, pair[0], pair[1],
+        () => db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT", [projectId]));
       if (!isAnswer) expect(results[missingFirst ? 1 : 0]).toBe(missingFirst ? 409 : 200);
       const saved = (await detail(task.id)).task;
       expect(saved).toMatchObject({ project_id: null, status: "awaiting_approval", approved_version: null });
@@ -1340,7 +1405,8 @@ describe("追問與追加修改遇到來源撤回或編輯", () => {
       }[change];
       const follow = () => post(parent, "followup", { text: "補充範例內容" }).then(r => r.statusCode);
       const pair = followFirst ? [follow, revoke] as const : [revoke, follow] as const;
-      const results = await atGroup(...pair, () => db.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE NOWAIT", [parent.id]));
+      const results = await queuedAt(groupGate, group, pair[0], pair[1],
+        () => db.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE NOWAIT", [parent.id]));
       expect(results[followFirst ? 0 : 1]).toBe(200);
       await revoke();
       const edited = change === "Discord 編輯";
@@ -1357,6 +1423,33 @@ describe("追問與追加修改遇到來源撤回或編輯", () => {
       expect(await db.query("SELECT id FROM audit WHERE kind='followup' AND task_id=$1", [children[0].id])).toHaveLength(1);
       expect((await detail(parent.id)).task).toMatchObject({ version: parent.version, answer: query ? "原回答" : null });
     });
+});
+
+it("改接到另一個專案時，先到的儲存庫遺失使改接回到版本確認", async () => {
+  const parent = await answeredParent();
+  const other = await db.one<{ id: string }>(
+    "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('另一個範例','example/other',true,now()) RETURNING id");
+  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)", [group, other.id]);
+  const task = await ready("query", 0);
+  await db.query("UPDATE tasks SET project_id=$2 WHERE id=$1", [task.id, other.id]);
+  const missing = () => db.transaction(c => markRepoMissing(c, "test/repo", "missing"));
+  const relink = () => post(task, "relink", { parent_id: parent.id }).then(r => r.statusCode);
+  const results = await queuedAt(groupGate, group, missing, relink);
+  expect(results[1]).toBe(409);
+  expect((await detail(task.id)).task).toMatchObject({ parent_id: null, project_id: other.id, approved_version: null });
+  expect(await db.query("SELECT id FROM audit WHERE kind='relinked' AND task_id=$1", [task.id])).toHaveLength(0);
+});
+
+it("執行中儲存庫遺失，版本失效後不能發布，接回也不會繼續舊執行", async () => {
+  const task = await ready("change", 0);
+  await must(task.id, "approve");
+  const result = await run(task.id, { code: () => db.transaction(c => markRepoMissing(c, "test/repo", "access")) });
+  expect(result).toMatchObject({ published: 0, status: "awaiting_approval" });
+  expect((await detail(task.id)).task).toMatchObject({ approved_version: null, project_id: null });
+  await db.transaction(c => repoFound(c, projectId, { id: 17, full_name: "test/repo" }));
+  expect((await detail(task.id)).task).toMatchObject({ status: "awaiting_approval", approved_version: null, project_id: projectId });
+  expect((await run(task.id)).code).toBe(0);
+  expect(await db.query("SELECT id FROM runs WHERE task_id=$1 AND completed_at IS NULL", [task.id])).toEqual([]);
 });
 
 describe("鎖順序：真正的交易同時進行，不會互相卡死或遺失回答", () => {
