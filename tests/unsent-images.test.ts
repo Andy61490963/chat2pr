@@ -10,7 +10,7 @@ import { DiscordChatPlatform } from "../server/discord-platform.js";
 import { ingestDiscord } from "../server/discord.js";
 import { Execution, type PhaseResult, type Runner } from "../server/execution.js";
 import { classifyFailure } from "../server/failure.js";
-import { GitHub } from "../server/github.js";
+import { BranchUnavailable, GitHub } from "../server/github.js";
 import { answerAck, answerHeldAck } from "../server/group-replies.js";
 import {
   getTaskImages, imageLimits, ImagesBlocked, validateTaskImages, type ImageObservationDraft,
@@ -18,7 +18,7 @@ import {
 import { Line } from "../server/line.js";
 import { cleanup, downloadPendingImages } from "../server/maintenance.js";
 import { AppError } from "../server/policy.js";
-import { markRepoMissing } from "../server/repo-missing.js";
+import { markRepoMissing, repoFound } from "../server/repo-missing.js";
 import { Triage, type Classifier } from "../server/triage.js";
 import { parseFailure, primaryFix } from "../shared/failure-text.js";
 import { imageBlockerText } from "../shared/status-glossary.js";
@@ -624,7 +624,11 @@ describe("人工操作：圖片不能用時回覆原因，資料與執行紀錄�
     const usable = await ready();
     await db.query("UPDATE tasks SET suggestions=$2 WHERE id=$1", [usable.id, suggestions]);
     await must(usable.id, "adopt", { index: 0 });
-    expect((await detail(usable.id)).task).toMatchObject({ status: "queued", approved_version: usable.version + 1 });
+    const adopted = (await detail(usable.id)).task;
+    expect(adopted).toMatchObject({ status: "queued", approved_version: usable.version + 1, question: null });
+    expect(usable.auto_continue_version).toBe(usable.version);
+    expect(adopted.auto_continue_version).not.toBe(adopted.version);
+    expect((await post(adopted, "answer", { text: "六月" })).statusCode).toBe(409);
   });
 
   it.each(["failed", "budget_wait"])("重試（%s）：圖片可用時照常排程", async (status) => {
@@ -918,6 +922,80 @@ describe("按鈕回答後的純文字任務", () => {
     expect(pending.auto_continue_version).toBeNull();
     await memberAnswer(pending, "看板回答");
     expect(await approvals(task.id)).toEqual(held);
+  });
+  it.each(["編輯", "撤回", "到期", "換分支", "換專案", "解除綁定", "新增風險"] as const)(
+    "查詢執行中補問後%s，保存看板回答但不再排程", async change => {
+      await start("discord");
+      const second = await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例工具','example/tools',true,now()) RETURNING id");
+      await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)", [group, second.id]);
+      await send({ text: "測試專案：請查報表設定" });
+      await triage(fresh => [explicitQuery(fresh)]);
+      const task = await latestTask();
+      expect(await run(task.id, {}, ["查哪一月？"])).toMatchObject({ status: "awaiting_approval", code: 1 });
+      const pending = await latestTask();
+      expect(pending.auto_continue_version).toBe(pending.version);
+      const source = task.source_ids[0];
+      if (change === "編輯") await ingestDiscord(db, { type: "update", channel, botId, id: source.replace(/^discord:/, ""), text: "修改範例報表", editedAt: new Date().toISOString() });
+      if (change === "撤回") await ingestDiscord(db, { type: "delete", channel, botId, id: source.replace(/^discord:/, "") });
+      if (change === "到期") await db.query("UPDATE messages SET received_at=now()-interval '32 days' WHERE id=$1", [source]);
+      if (change === "換分支") {
+        vi.spyOn(GitHub.prototype, "base").mockResolvedValue("base-sha");
+        await must(task.id, "target", { target_branch: "develop" });
+      }
+      if (change === "換專案") await must(task.id, "assign", { project_id: second.id });
+      if (change === "解除綁定") await db.query("DELETE FROM group_projects WHERE group_id=$1 AND project_id=$2", [group, projectId]);
+      const answer = change === "新增風險" ? "請提供金鑰的實際值" : "六月";
+      expect((await post(await latestTask(), "answer", { text: answer })).statusCode).toBe(200);
+      expect(await latestTask()).toMatchObject({ summary: expect.stringContaining(answer), status: "awaiting_approval", approved_version: null, question: null });
+      expect(await db.query("SELECT version FROM runs WHERE task_id=$1", [task.id])).toHaveLength(1);
+    });
+  it("執行中補問：群組停用不接受引用，啟用後兩位成員引用只保存第一份回答", async () => {
+    await db.query("UPDATE groups SET reply_mode='all' WHERE id=$1", [group]);
+    await send({ text: "測試專案：請查報表設定" });
+    await triage(fresh => [explicitQuery(fresh)]);
+    const task = await latestTask();
+    expect(await run(task.id, {}, ["查哪一月？"])).toMatchObject({ status: "awaiting_approval" });
+    const pending = await latestTask();
+    await deliverQuestion(pending);
+    await db.query("UPDATE groups SET enabled=false WHERE id=$1", [group]);
+    await memberAnswer(pending, "LINE 引用回答");
+    expect((await latestTask()).version).toBe(pending.version);
+    await db.query("UPDATE groups SET enabled=true WHERE id=$1", [group]);
+    const results = await hold(stops.commit, [], async release => {
+      const first = settle(answering(pending, [], "fictionalMemberA")["LINE 引用回答"]());
+      await reach(1, first);
+      const second = settle(answering(pending, [], "fictionalMemberB")["LINE 引用回答"]());
+      await reach(2, second);
+      await release();
+      return Promise.all([first, second]);
+    });
+    expect(results).toEqual(["完成", "完成"]);
+    expect((await latestTask()).version).toBe(pending.version + 1);
+    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='question_answered'", [task.id])).toHaveLength(1);
+    expect(await run(task.id)).toMatchObject({ status: "answered", code: 1 });
+  });
+  it.each(["遺失", "接回"] as const)("儲存庫%s後重新回答，不沿用原本有效的許可", async state => {
+    const task = await waitingQuery("可用", 0);
+    await db.transaction(c => markRepoMissing(c, "test/repo", "missing"));
+    if (state === "接回") await db.transaction(c => repoFound(c, projectId, { id: 10, full_name: "test/repo" }));
+    const updated = await latestTask();
+    expect(task.auto_continue_version).toBe(task.version);
+    expect(updated.version).toBeGreaterThan(task.version);
+    expect(updated.project_id).toBe(state === "接回" ? projectId : null);
+    expect(updated.auto_continue_version).not.toBe(updated.version);
+    expect((await post(updated, "answer", { text: "六月" })).statusCode).toBe(200);
+    expect(await approvals(task.id)).toEqual(held);
+  });
+  it("執行發現目標分支無法存取，退回後沒有補問也不能作答", async () => {
+    await send({ text: "測試專案：請查報表設定" });
+    await triage(fresh => [explicitQuery(fresh)]);
+    const task = await latestTask();
+    expect(task.auto_continue_version).toBe(task.version);
+    expect(await run(task.id, { base: async () => { throw new BranchUnavailable("main"); } })).toMatchObject({ status: "awaiting_approval" });
+    const updated = await latestTask();
+    expect(updated.target_branch).toBeNull();
+    expect(updated.auto_continue_version).not.toBe(updated.version);
+    expect((await post(updated, "answer", { text: "六月" })).statusCode).toBe(409);
   });
   it.each((["分支不明", "引用不到", "舊圖未提供", "圖片不唯一", "缺少驗收", "缺少說明", "其他缺漏", "修改需求", "索取機密", "未指定專案", "片段逾時"] as const).flatMap(reason =>
     (["無補問", ...entries] as const).map(entry => [reason, entry] as const)))(
