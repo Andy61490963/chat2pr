@@ -103,6 +103,7 @@ import { noChangeInstruction, noChangeResult } from "./change-result.js";
 import { threadHistory } from "./followup.js";
 import { ENVIRONMENT_EXIT, environmentFailure, sqlServerTestCommand } from "./sqlserver-test.js";
 import { askInGroup } from "./answers.js";
+import { modelFailure } from "./triage-diagnostic.js";
 import { SpecPlans } from "./spec-plans.js";
 import { provideSystemInstall, systemInstallNote } from "./system-install.js";
 import { egressDomains, type InstallReport } from "../shared/install-plan.js";
@@ -185,6 +186,7 @@ export function isTransientValidationFailure(error: unknown) {
   return "status" in error && [502, 503, 504].includes(Number(error.status));
 }
 export interface PhaseResult {
+  oomKilled?: boolean;
   upstreamFailure?: UpstreamFailure;
   inferenceCompleted?: true;
   observations?: RunEvent[];
@@ -1561,7 +1563,7 @@ export class Execution {
           ...modelJob, query: true, specPlan: true, packages: false, open: false,
           prompt: JSON.stringify(input), images, timeoutMs: Math.max(1000, deadline - Date.now()),
         } });
-        if (result.exitCode !== 0) throw new AppError(422, "唯讀規劃未完成，請重新規劃。");
+        if (result.exitCode !== 0) throw modelFailure(result, {exitCode:result.exitCode,oomKilled:result.oomKilled,timedOut:false});
         let raw: unknown;
         try { raw = JSON.parse(result.stdout).final; } catch { /* 完整驗證會拒收缺少正文的結果。 */ }
         await assertCurrent();
@@ -2370,6 +2372,7 @@ ${querySummary(answer)}`,
     } catch (e) {
       if (planWork) {
         const cause = stopReason ?? e;
+        if (!runId && isTransientValidationFailure(cause)) return;
         if (cause instanceof PausedStop || (cause instanceof AppError && cause.statusCode === 429)) {
           await this.db.query("UPDATE tasks SET status=$3,updated_at=now() WHERE id=$1 AND version=$2 AND status IN ('running','queued')",
             [taskId,planWork.version,cause instanceof PausedStop ? "queued" : "budget_wait"]);

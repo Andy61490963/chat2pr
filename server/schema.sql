@@ -856,6 +856,7 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER spec_plan_notice BEFORE INSERT ON notifications FOR EACH ROW EXECUTE FUNCTION skip_spec_plan_notice();
 
+ALTER TABLE spec_plans ADD COLUMN IF NOT EXISTS failure jsonb;
 ALTER TABLE spec_plans ADD COLUMN IF NOT EXISTS adjustments jsonb NOT NULL DEFAULT '[]' CHECK(jsonb_typeof(adjustments)='array');
 ALTER TABLE spec_plans ADD COLUMN IF NOT EXISTS has_model_risk boolean NOT NULL DEFAULT false;
 ALTER TABLE spec_plans ADD COLUMN IF NOT EXISTS erased_risk boolean NOT NULL DEFAULT false;

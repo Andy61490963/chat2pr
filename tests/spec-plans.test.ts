@@ -2,6 +2,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buildApp } from "../server/app.js";
 import sharp from "sharp";
+import { RunnerResponseError } from "../server/observation.js";
 import { AppError } from "../server/policy.js";
 import type { TaskImage } from "../server/image-context.js";
 import { GitHub, BranchUnavailable } from "../server/github.js";
@@ -1280,4 +1281,14 @@ it("無法確認分支時保留草稿且管理者可以捨棄",async()=>{
   expect.soft((await db.one("SELECT status FROM spec_plans WHERE id=$1",[plan.id])).status).toBe("planning");
   vi.mocked(GitHub.prototype.base).mockRejectedValue(new Error("虛構連線錯誤"));
   expect((await action(plan,{action:"discard"})).statusCode).toBe(200);
+});
+
+it("執行器拒絕過舊映像時留下安全代碼與狀態，隱藏原始錯誤",async()=>{
+  const plan=await start((await seed(1)).source);
+  await work(plan,()=>{throw new RunnerResponseError(400,"虛構琥珀內部路徑",undefined,"worker_image_invalid")});
+  const result=await get(plan.id);
+  expect(result.status).toBe("failed");
+  expect(result.detail).toMatch(/工作映像版本/);
+  expect(result.detail).not.toContain("琥珀");
+  expect(await db.one("SELECT failure FROM spec_plans WHERE id=$1",[plan.id])).toEqual({failure:{code:"worker_image_invalid",runnerStatus:400}});
 });

@@ -15,6 +15,8 @@ import { AppError, redact } from "./policy.js";
 import { saveProjectConfirmation } from "./project-routing.js";
 import { checkBatches, coverage, readDraft, stepKey } from "./spec-plan-draft.js";
 import { planSources, type SourceSnapshot } from "./spec-plan-sources.js";
+import { modelFailure, TriageFailure } from "./triage-diagnostic.js";
+import { triageReason } from "../shared/triage-diagnostic.js";
 import { TargetBranch } from "./task-branch.js";
 
 const id = z.uuid("請重新選取項目");
@@ -402,7 +404,7 @@ export class SpecPlans {
         if (other.rowCount) throw conflict("部分來源已在另一份計畫中。");
         const next = (
           await c.query<Stored>(
-            `UPDATE spec_plans SET version=version+1,status='planning',detail='',selection=$2,snapshot=$3,project_id=$4,branch=$5,base_sha=$6,
+            `UPDATE spec_plans SET version=version+1,status='planning',detail='',failure=NULL,selection=$2,snapshot=$3,project_id=$4,branch=$5,base_sha=$6,
           binding_version=$7,config_version=$8,draft_steps='[]',exclusions='{}' WHERE id=$1 RETURNING *`,
             [
               id,
@@ -531,6 +533,8 @@ export class SpecPlans {
     await this.db.transaction(async (c) => {
       const { p } = await this.current(c, prior, prior.base_sha);
       if (p.status !== "planning" || p.work_id !== task.id) return;
+      const parsed = modelFailure(cause);
+      const failure = parsed instanceof TriageFailure ? {code:parsed.code,...parsed.evidence} : null;
       const reason =
         cause instanceof AppError &&
         cause.statusCode === 422 &&
@@ -538,14 +542,14 @@ export class SpecPlans {
           ? cause.message
           : cause instanceof AppError && cause.statusCode === 408
             ? "規劃超過時間限制，請重新規劃。"
-            : "唯讀規劃未完成，請重新規劃。";
+            : failure ? triageReason(failure).replaceAll("判讀", "規劃") + "，請確認後重新規劃。" : "唯讀規劃未完成，請重新規劃。";
       await c.query(
         "UPDATE tasks SET status='failed',last_error=$2,updated_at=now() WHERE id=$1 AND version=$3",
         [task.id, reason, task.version],
       );
       await c.query(
-        "UPDATE spec_plans SET status='failed',detail=$2,version=version+1 WHERE id=$1",
-        [p.id, reason],
+        "UPDATE spec_plans SET status='failed',detail=$2,failure=$3,version=version+1 WHERE id=$1",
+        [p.id, reason, failure],
       );
       await this.db.audit(
         null,
