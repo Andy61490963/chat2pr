@@ -2350,7 +2350,14 @@ ${querySummary(answer)}`,
           const current = taskQuestion === e && questions.length === 1 && e.questions[0].kind === "information"
             ? (await c.query<Task>("SELECT * FROM tasks WHERE id=$1 AND mode='query'", [taskId])).rows[0]
             : undefined;
-          const intact = current && await sourcesUnchanged(c, current) && !(await imageBlockersFor(c, current)).length;
+          let intact = false;
+          if (current && await sourcesUnchanged(c, current)) {
+            try {
+              intact = !(await imageBlockersFor(c, current)).length;
+            } catch (error) {
+              if (!(error instanceof AppError && error.statusCode === 409)) throw error;
+            }
+          }
           // 使用當次執行的版本；取消或更換設定後不可復活舊工作。
           const pending = (
             await c.query<Task>(
@@ -2359,11 +2366,8 @@ ${querySummary(answer)}`,
                    AND risk_reasons='[]' AND pending_paths='{}' AND COALESCE(question,'null')='null'
                    AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements_text(missing) m(item) WHERE strpos($5::jsonb->>'text',m.item)=0)
                    AND EXISTS(SELECT 1 FROM groups WHERE id=tasks.group_id AND enabled AND left_at IS NULL)
-                   AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=tasks.id AND version=tasks.version AND outcome='auto_resumed')
                    THEN version+1 END,
-                 missing=missing || (SELECT COALESCE(jsonb_agg(item ORDER BY pos),'[]') FROM
-                   jsonb_array_elements($3::jsonb) WITH ORDINALITY AS items(item,pos) WHERE NOT missing @> jsonb_build_array(item)),
-                 question=$5,suggestions='[]',base_sha=NULL,branch=NULL,last_error=$4,updated_at=now()
+                 missing=$3,question=$5,suggestions='[]',base_sha=NULL,branch=NULL,last_error=$4,updated_at=now()
                WHERE id=$1 AND status IN ('running','reviewing') AND version=(SELECT version FROM runs WHERE id=$2) RETURNING *`,
               [
                 taskId,
@@ -2378,7 +2382,7 @@ ${querySummary(answer)}`,
                       : questions.map((q, i) => `${i + 1}. ${q}`).join("\n"),
                   choices: [],
                 }),
-                !!intact,
+                intact,
               ],
             )
           ).rows[0];
