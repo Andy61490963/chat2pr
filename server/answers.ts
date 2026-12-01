@@ -172,7 +172,9 @@ export async function applyAnswer(
     (byMember || task.project_routing?.status === "clear");
   // 回答不會增加圖片；先檢查，再用一次更新同時存下回答與狀態。
   const blockers = ready ? await imageBlockersFor(c, task) : undefined;
-  const auto = blockers?.length === 0 && task.auto_continue_version === task.version && await sourcesUnchanged(c, task);
+  let auto = blockers?.length === 0 && task.auto_continue_version === task.version;
+  if (auto && (await c.query("SELECT 1 FROM runs WHERE task_id=$1 AND version=$2 LIMIT 1", [task.id, task.version - 1])).rowCount)
+    auto = await sourcesUnchanged(c, task);
   const t = (
     await c.query<Task>(
       `UPDATE tasks SET summary=$3,missing=$4,risk_reasons=$5,question=NULL,suggestions='[]',version=version+1,
