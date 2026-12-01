@@ -924,8 +924,8 @@ describe("按鈕回答後的純文字任務", () => {
     await memberAnswer(pending, "看板回答");
     expect(await approvals(task.id)).toEqual(held);
   });
-  it("執行已提出問題、儲存前專案確認才失效，不能用派工時的專案確認", async () => {
-    await send({ text: "測試專案：請查報表設定" });
+  it.each(["專案確認", "圖片內容"] as const)("執行已提出問題、儲存前%s才失效，不能用派工時的資料", async reason => {
+    await send({ text: "測試專案：請查報表設定", images: reason === "圖片內容" ? 1 : 0 });
     await triage(fresh => [explicitQuery(fresh)]);
     const task = await latestTask();
     const client = await db.pool.connect();
@@ -938,7 +938,8 @@ describe("按鈕回答後的純文字任務", () => {
         await vi.waitFor(async () => {
           expect(await db.query("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT s.id,%'")).toHaveLength(1);
         }, { timeout: 5000 });
-        await client.query(`UPDATE tasks SET project_routing=project_routing||'{"status":"uncertain"}' WHERE id=$1`, [task.id]);
+        if (reason === "專案確認") await client.query(`UPDATE tasks SET project_routing=project_routing||'{"status":"uncertain"}' WHERE id=$1`, [task.id]);
+        else await client.query("UPDATE messages SET image_mime='image/webp' WHERE group_id=$1 AND type='image'", [group]);
       } finally {
         await client.query("COMMIT");
         await execution;

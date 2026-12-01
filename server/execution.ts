@@ -32,6 +32,7 @@ import { Budget } from "./budget.js";
 import { Retrieval } from "./retrieval.js";
 import {
   getTaskImages,
+  imageBlockersFor,
   ImagesBlocked,
   imagesReadyToStart,
   validateTaskImages,
@@ -2349,7 +2350,7 @@ ${querySummary(answer)}`,
           const current = taskQuestion === e && questions.length === 1 && e.questions[0].kind === "information"
             ? (await c.query<Task>("SELECT * FROM tasks WHERE id=$1 AND mode='query'", [taskId])).rows[0]
             : undefined;
-          const intact = current && await sourcesUnchanged(c, current);
+          const intact = current && await sourcesUnchanged(c, current) && !(await imageBlockersFor(c, current)).length;
           // 使用當次執行的版本；取消或更換設定後不可復活舊工作。
           const pending = (
             await c.query<Task>(
