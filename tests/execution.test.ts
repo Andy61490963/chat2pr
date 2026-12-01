@@ -38,7 +38,15 @@ import { subscriptionGateName } from "../server/subscription-gate.js";
 import { parseFailure, primaryFix } from "../shared/failure-text.js";
 beforeEach(reset);
 afterAll(() => db.close());
-async function scenario() {
+type CommandBasis = "none" | "commandPair";
+const comparisonModes: CommandBasis[] = ["none", "commandPair"];
+async function checkPublishedReview(id: string, basis: CommandBasis) {
+  const task = await db.one<{status:string;review_note:string}>("SELECT status,review_note FROM tasks WHERE id=$1", [id]);
+  expect(task.status).toBe("ready");
+  expect(task.review_note).toContain("獨立審查通過");
+  expect(task.review_note.includes("不能證明既有測試未受影響")).toBe(basis === "commandPair");
+}
+async function scenario(basis: CommandBasis = "none") {
   const projectId = await fixture();
   const task = await db.one<Task>(
     "INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,approved_version,dedupe_key) VALUES($1,'group-a','修正按鈕','按鈕顯示綠色','[\"顯示綠色\"]','queued',1,'one') RETURNING *",
@@ -115,7 +123,7 @@ async function scenario() {
           const passed = ++reviewCalls > failReviews;
           result.stdout = JSON.stringify({
             final: JSON.stringify(
-              reviewDecision(passed ? [] : ["範例按鈕在深色主題仍是灰色"]),
+              { ...reviewDecision(passed ? [] : ["範例按鈕在深色主題仍是灰色"]), evidenceBasis: basis },
             ),
           });
         }
@@ -1549,8 +1557,8 @@ const attempts = async () =>
       "SELECT detail FROM audit WHERE kind='attempt' ORDER BY id",
     )
   ).map((a) => a.detail);
-it("獨立審查時系統暫停：恢復後沿用已收集的修改，從測試與審查接續，不重新修改", async () => {
-  const s = await scenario();
+it.each(comparisonModes)("獨立審查時系統暫停：恢復後沿用已收集的修改，從測試與審查接續，不重新修改（%s）", async basis => {
+  const s = await scenario(basis);
   failPhase(
     s,
     "review",
@@ -1567,6 +1575,7 @@ it("獨立審查時系統暫停：恢復後沿用已收集的修改，從測試�
   await s.execution.execute(s.task.id);
   expect((await db.one<Task>("SELECT * FROM tasks")).status).toBe("ready");
   expect(s.counts()).toEqual({ published: 1, testCalls: 2, codeCalls: 1 });
+  await checkPublishedReview(s.task.id,basis);
   expect(s.applied).toEqual([
     [{ path: "src/button.ts", content: "YQ==", mode: "100644" }],
   ]);
@@ -1646,8 +1655,8 @@ it("修復中逾時：自動接續時沿用第一次的修改與審查意見直�
     "沿用上一次已收集的修改與審查意見，開始唯一一次自動修復",
   );
 });
-it("實際修改碰到敏感路徑：核准後沿用同一份修改接續測試與審查，不從基底重新修改", async () => {
-  const s = await scenario();
+it.each(comparisonModes)("實際修改碰到敏感路徑：核准後沿用同一份修改接續測試與審查，不從基底重新修改（%s）", async basis => {
+  const s = await scenario(basis);
   s.change({ sensitive: true });
   await s.execution.execute(s.task.id);
   const pending = await db.one<Task>("SELECT * FROM tasks");
@@ -1661,6 +1670,7 @@ it("實際修改碰到敏感路徑：核准後沿用同一份修改接續測試�
     [{ path: "server/auth.ts", content: "YQ==", mode: "100644" }],
   ]);
   expect(s.publishedFiles).toEqual(s.applied);
+  await checkPublishedReview(s.task.id,basis);
 });
 const startedBases = async () =>
   (
@@ -2186,8 +2196,8 @@ it("修復後仍未通過、記錄結論前中斷：這份修改不再接續", a
   expect(s.applied).toHaveLength(0);
   expect(s.counts().codeCalls).toBe(3);
 });
-it("SQL Server 複驗未通過時剛好暫停：恢復後不沿用沒通過複驗的修改", async () => {
-  const s = await scenario();
+it.each(comparisonModes)("SQL Server 複驗未通過時剛好暫停：恢復後不沿用沒通過複驗的修改（%s）", async basis => {
+  const s = await scenario(basis);
   const call = s.runner.call.bind(s.runner);
   let reviews = 0;
   s.runner.call = async <T>(path: string, raw: unknown): Promise<T> => {
@@ -2212,6 +2222,8 @@ it("SQL Server 複驗未通過時剛好暫停：恢復後不沿用沒通過複�
   expect((await db.one<Task>("SELECT * FROM tasks")).status).toBe("ready");
   expect(s.applied).toHaveLength(0);
   expect(s.counts().codeCalls).toBe(2);
+  expect(s.counts().published).toBe(1);
+  await checkPublishedReview(s.task.id,basis);
 });
 it("核對遠端 PR 時取消，不會被舊結果覆蓋", async () => {
   const s = await scenario();
