@@ -44,6 +44,7 @@ async function autoScenario(
     path?: string;
     additions?: string[];
     deleted?: string[];
+    buildOnly?: boolean;
     previousContent?: string;
     keepSetup?: boolean;
     dotnet?: boolean;
@@ -84,8 +85,10 @@ async function autoScenario(
   });
   github.findPr = async () => undefined!;
   let published = 0;
-  github.publish = async (_p, _t, _files, _report, guard) => {
+  let publishedReport = "";
+  github.publish = async (_p, _t, _files, report, guard) => {
     await guard?.();
+    publishedReport = report;
     published++;
     return {
       number: 2,
@@ -94,7 +97,7 @@ async function autoScenario(
   };
   const projectFiles: Record<string, string> = opts.dotnet
     ? { "tests/Example.Tests.csproj": '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /></ItemGroup></Project>' }
-    : { "package.json": '{"scripts":{"test":"vitest run"}}' };
+    : { "package.json": opts.buildOnly ? '{"scripts":{"build":"tsc"}}' : '{"scripts":{"test":"vitest run"}}' };
   github.setupContext = async () => ({
     files: projectFiles,
     locks: [],
@@ -132,11 +135,11 @@ async function autoScenario(
           stdout: JSON.stringify({
             final: JSON.stringify({
               install: opts.dotnet ? "dotnet restore tests/Example.Tests.csproj" : "npm ci",
-              test: opts.dotnet ? "dotnet test tests/Example.Tests.csproj --no-restore" : "npm test",
-              verification: "tests",
+              test: opts.dotnet ? "dotnet test tests/Example.Tests.csproj --no-restore" : opts.buildOnly ? "npm run build" : "npm test",
+              verification: opts.buildOnly ? "build" : "tests",
               explanation: "依實際套件設定執行測試",
               evidence: opts.dotnet ? [{ path: "tests/Example.Tests.csproj", quote: "Microsoft.NET.Test.Sdk" }] : [
-                { path: "package.json", quote: '"test":"vitest run"' },
+                { path: "package.json", quote: opts.buildOnly ? '"build":"tsc"' : '"test":"vitest run"' },
               ],
             }),
           }),
@@ -210,6 +213,7 @@ async function autoScenario(
     setSha: (next: string) => (sha = next),
     counts: () => ({ coded, testCalls, published, prompt, feedback }),
     observations,
+    publishedReport: () => publishedReport,
     commands,
     restart: () => new Execution(db, github, new Line(db), new Budget(db), runner),
     reload: (id = task.id) =>
@@ -239,6 +243,17 @@ it("只新增說明與一項測試，兩次完整命令成功而有三十四項�
 });
 
 const modes = ["none", "commandPair"];
+it.each(modes)("僅有建置的專案照常發布，不能據此推斷既有測試通過（%s）", async basis => {
+  const run = await autoScenario([ok,ok,ok], {buildOnly:true,keepSetup:true,additions:["src/example.ts"],review:{...reviewDecision(),evidenceBasis:basis}});
+  await run.execution.execute(run.task.id);
+  expect(run.commands.at(-1)).toBe("npm run build");
+  expect(run.observations[0]).toMatchObject({conclusion:null});
+  expect(run.counts()).toMatchObject({published:1,coded:1});
+  const task = await db.one<{status:string;review_note:string}>("SELECT status,review_note FROM tasks WHERE id=$1",[run.task.id]);
+  expect(task.status).toBe("ready");
+  expect(run.publishedReport()).toContain("未執行自動測試");
+  expect(task.review_note.includes("不能證明既有測試未受影響")).toBe(basis === "commandPair");
+});
 it.each(modes.flatMap(basis => ["src/button.ts", "tests/test_stock.py", "src/stock.test.ts", "conftest.py", "vitest.config.ts", "Directory.Build.props", "scripts/test.sh"].map(path => ({basis,path}))))("新增 $path 的完整差異只證明新增，不代表測試選取未變（$basis）", async ({path,basis}) => {
   const run = await autoScenario([ok,ok,ok], { additions:[path], review:{...reviewDecision(),evidenceBasis:basis} });
   await run.execution.execute(run.task.id);

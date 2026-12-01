@@ -2316,8 +2316,8 @@ it("審查失敗摘要先顯示原因，不被成功建置的長日誌截斷", a
   expect(s.counts().published).toBe(0);
   expect(s.counts().codeCalls).toBe(2);
 });
-it("查詢任務只執行調查，存下報告並通知，不收集變更、不測試、不開 PR", async () => {
-  const s = await scenario();
+it.each(comparisonModes)("查詢任務只執行調查，存下報告並通知，不收集變更、不測試、不開 PR（%s）", async basis => {
+  const s = await scenario(basis);
   await db.query("UPDATE tasks SET mode='query',issue_number=7");
   await confirmTask(s.task.id);
   const phases: string[] = [];
