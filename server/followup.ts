@@ -166,7 +166,7 @@ export async function createFollowup(
   return db.transaction(async (c) => {
     // 收訊會獨占群組再鎖來源任務；建立子題時，群組外鍵也需要這一列。
     await c.query(
-      "SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 FOR KEY SHARE OF g",
+      "SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 FOR SHARE OF g",
       [parentId],
     );
     const parent = (
@@ -389,7 +389,7 @@ export async function relinkTask(
   return db.transaction(async (c) => {
     // 更換專案或上一題會檢查外鍵；同群組的改接也必須依序核對祖先。
     await c.query(
-      "SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 FOR UPDATE OF g",
+      "SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 FOR NO KEY UPDATE OF g",
       [taskId],
     );
     const t = (

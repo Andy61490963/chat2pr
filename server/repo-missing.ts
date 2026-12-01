@@ -29,7 +29,7 @@ export async function lockRepoGroups(c: DbClient, ids: string[], repos: string[]
        SELECT gp.group_id FROM group_projects gp JOIN affected p ON gp.project_id=p.id
        UNION ALL SELECT jsonb_array_elements_text(p.repo_missing_state->'groups') FROM affected p
        UNION ALL SELECT t.group_id FROM tasks t JOIN affected p ON t.project_id=p.id
-     ) ORDER BY g.id FOR UPDATE OF g`,
+     ) ORDER BY g.id FOR NO KEY UPDATE OF g`,
     [ids, repos.map(repo => repo.toLowerCase())],
   );
 }
@@ -114,7 +114,7 @@ export async function markRepoMissing(
       ? `，並暫時從群組${quoted(groups.map((g) => g.name))}解除綁定`
       : "",
     waiting.length
-      ? `；${waiting.length} 個還沒做的任務請重新指定專案，或等儲存庫接回`
+      ? `；${waiting.length} 個待處理或執行中的任務請重新指定專案，或等儲存庫接回`
       : "",
     ready.length
       ? deleted
