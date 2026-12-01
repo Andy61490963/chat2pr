@@ -11,7 +11,7 @@ vi.mock("../server/config.js", async (original) => ({
   ...(await original<typeof import("../server/config.js")>()),
   secrets: () => ({ sessionSecret: "fictional-session-secret-for-tests" }),
 }));
-import { withTransactionOrder } from "./transaction-order.js";
+import { withTransactionOrder, expectNoWriteTransaction } from "./transaction-order.js";
 import { db, reset, fixture, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { seal } from "../server/project-database.js";
@@ -304,7 +304,10 @@ describe("排程與通知", () => {
     await runDueChecks(db, r.call);
     expect(r.calls).toHaveLength(0);
     await approveCheck(db, created.id, created.version, "管理者");
-    await withTransactionOrder(() => runDueChecks(db, r.call), /FROM groups .*FOR SHARE/i, /FROM scheduled_checks .*FOR UPDATE/i, /INSERT INTO tasks/i);
+    await withTransactionOrder(() => runDueChecks(db, async <T>(path: string, body: unknown, timeout?: number) => {
+      await expectNoWriteTransaction();
+      return r.call<T>(path, body);
+    }), /FROM groups .*FOR SHARE/i, /FROM scheduled_checks .*FOR UPDATE/i, /INSERT INTO tasks/i);
     expect((await one()).state).toBe("alert");
     expect((await notes("group_check"))[0].text).toContain("機台服務");
     expect(await notes("check")).toHaveLength(1);

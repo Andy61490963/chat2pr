@@ -33,6 +33,15 @@ export async function withTransactionOrder<T>(run: () => PromiseLike<T>, ...step
   }
 }
 
+/** 單一入口測試在外部替身內呼叫，只查專屬測試資料庫持有的寫入與列鎖。 */
+export async function expectNoWriteTransaction() {
+  const held = await db.query(`SELECT DISTINCT l.relation::regclass AS relation,l.mode
+    FROM pg_stat_activity a JOIN pg_locks l USING(pid)
+    WHERE a.datname=current_database() AND a.state='idle in transaction' AND l.granted
+      AND l.locktype='relation' AND l.mode<>'AccessShareLock'`);
+  expect(held).toEqual([]);
+}
+
 export const groupsBeforeProject = [
   /FROM groups g .*ORDER BY g.id FOR NO KEY UPDATE OF g/i,
   /FROM projects WHERE id=\$1 FOR UPDATE/i,

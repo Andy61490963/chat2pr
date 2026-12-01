@@ -1290,6 +1290,53 @@ it("儲存已驗證的專案前驗證失敗，拒絕較早的啟用並保存失�
   } finally { spy.mockRestore(); await app.close(); }
 });
 
+it.each(["額度等待","暫時錯誤"])("查詢期間只有說明更新時，保存%s及既有驗證", async outcome => {
+  const s=await scenario();
+  const p=await db.one<Project>("SELECT * FROM projects");
+  s.github.archive=async () => {
+    await db.query("UPDATE projects SET description='範例環境說明'");
+    if (outcome==="額度等待") throw new SubscriptionBlocked(reservedQuotaHold, "reserve");
+    throw Object.assign(new Error("虛構服務暫時無法使用"), {status:503});
+  };
+  const checking=s.execution.validate(p);
+  if (outcome==="額度等待") await expect(checking).resolves.toMatchObject({ok:false,quota:expect.any(String)});
+  else await expect(checking).rejects.toThrow("虛構服務暫時無法使用");
+  const saved=await db.one<Project>("SELECT * FROM projects");
+  expect(saved.validated_at).toEqual(p.validated_at);
+  expect(saved.enabled).toBe(true);
+  if (outcome==="暫時錯誤") expect(saved.validation_error).toBe("虛構服務暫時無法使用");
+  else expect(saved.setup_status).toContain(reservedQuotaHold);
+});
+
+it.each(["搬家","接回"])("最後一道檢查通過後才%s，保留較新的設定並略過舊成果", async change => {
+  const s=await scenario();
+  if (change==="接回") await syncProjectRepos(db,{locateRepo:async()=>null});
+  const original=await db.one<Project>("SELECT * FROM projects");
+  const transaction=db.transaction.bind(db);
+  const spy=vi.spyOn(db,"transaction").mockImplementationOnce(async work=>{
+    await syncProjectRepos(db,{locateRepo:async()=>({id:17,full_name:change==="搬家"?"example/new":original.repo})});
+    await db.query("UPDATE projects SET enabled=false,setup_status='管理者已確認目前設定'");
+    return transaction(work);
+  });
+  try {
+    await expect(s.execution.validate(original)).rejects.toMatchObject({statusCode:409});
+    expect(await db.one("SELECT enabled,setup_status,repo_missing_at FROM projects")).toEqual({
+      enabled:false,setup_status:"管理者已確認目前設定",repo_missing_at:null,
+    });
+    expect(await db.query("SELECT id FROM notifications WHERE kind='project_validation_superseded'")).toHaveLength(1);
+  } finally { spy.mockRestore(); }
+});
+
+it("驗證鎖取得前儲存庫已搬家，舊位置的驗證不會開始下載", async () => {
+  const s=await scenario();
+  const original=await db.one<Project>("SELECT * FROM projects");
+  await syncProjectRepos(db,{locateRepo:async()=>({id:17,full_name:"example/new"})});
+  const archive=vi.spyOn(s.github,"archive");
+  await expect(s.execution.validate(original)).rejects.toMatchObject({statusCode:409});
+  expect(archive).not.toHaveBeenCalled();
+  expect(await db.one("SELECT repo,enabled,repo_missing_at FROM projects")).toEqual({repo:"example/new",enabled:true,repo_missing_at:null});
+});
+
 it("已知儲存庫遺失又接回後停用，先前開始的成功驗證不得保存", async () => {
   const s = await scenario();
   await db.query("UPDATE projects SET repo_id=17");

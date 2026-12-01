@@ -1,4 +1,4 @@
-import { withTransactionOrder } from "./transaction-order.js";
+import { withTransactionOrder, expectNoWriteTransaction } from "./transaction-order.js";
 import {
   afterAll,
   afterEach,
@@ -128,6 +128,7 @@ describe("儲存庫找不到時先停用並記下原狀", () => {
     const id = await fixture();
     if (transition === "接回") await syncProjectRepos(db, gone);
     await syncProjectRepos(db, { locateRepo: async repo => {
+      await expectNoWriteTransaction();
       await db.query("UPDATE projects SET description='新說明' WHERE id=$1", [id]);
       return transition === "遺失" ? null : { id: 17, full_name: repo };
     } });
@@ -410,6 +411,7 @@ describe("GitHub Webhook", () => {
     const app = await buildApp(db);
     const payload = { action: "removed", repositories_removed: [{id: 17, full_name: "test/repo"}] };
     locate(null).mockImplementation(async () => {
+      await expectNoWriteTransaction();
       await db.query(`UPDATE projects SET ${edit} WHERE id=$1`, [id]);
       return null;
     });

@@ -1,4 +1,4 @@
-import { withTransactionOrder, groupsBeforeProject } from "./transaction-order.js";
+import { withTransactionOrder, groupsBeforeProject, expectNoWriteTransaction } from "./transaction-order.js";
 import {
   afterAll,
   afterEach,
@@ -88,6 +88,7 @@ async function scenario(mode: "auto" | "manual" = "auto") {
       call: async <T>(path: string, body: unknown): Promise<T> => {
         // 連線變更後同步定期檢查環境（#19）另有測試，這裡只記錄資料庫相關呼叫。
         if (path.startsWith("checks/environments")) return { removed: [] } as T;
+        if (path === "database/snapshot") await expectNoWriteTransaction();
         calls.push({ path, body: body as Record<string, any> });
         if (failure) throw failure;
         return (
