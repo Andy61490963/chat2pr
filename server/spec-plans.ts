@@ -10,7 +10,7 @@ import type { Project, Task } from "../shared/types.js";
 import { requireAdmin } from "./auth.js";
 import type { Database, DbClient } from "./db.js";
 import { BranchUnavailable, GitHub } from "./github.js";
-import { saveTaskImageRefs } from "./image-context.js";
+import { requireUsableImages, saveTaskImageRefs } from "./image-context.js";
 import { AppError, redact } from "./policy.js";
 import { saveProjectConfirmation } from "./project-routing.js";
 import { checkBatches, coverage, readDraft } from "./spec-plan-draft.js";
@@ -269,12 +269,14 @@ export class SpecPlans {
           p.group_id,
           p.project_id,
           p.branch,
-          input.sources.map((s) => s.id),
+          input.sourceIds,
           "spec-plan:" + p.id + ":" + p.version,
         ],
       )
     ).rows[0];
-    await saveTaskImageRefs(c, work, input.messages);
+    await saveTaskImageRefs(c, work, input.referencedImages);
+    await requireUsableImages(c, work);
+    if (input.detail) throw conflict(input.detail);
     await saveProjectConfirmation(c, work, "manual", actor);
     await c.query("UPDATE spec_plans SET work_id=$2 WHERE id=$1", [
       p.id,
@@ -317,13 +319,13 @@ export class SpecPlans {
           "專案、綁定或分支無法確認，請先到群組設定綁定可用專案並確認分支。",
         );
       const input = await planSources(c, groupId, source);
-      if (input.detail) throw conflict(input.detail);
       const owners = (
         await c.query<Stored>(
           `SELECT DISTINCT p.* FROM spec_plans p JOIN spec_plan_claims s ON s.plan_id=p.id WHERE s.item_id=ANY($1)`,
           [input.items.map((i) => i.id)],
         )
       ).rows;
+      if (owners.length && input.detail) throw conflict(input.detail);
       for (const owner of owners) {
         const sameTarget =
           owner.project_id === target.projectId &&
@@ -383,7 +385,7 @@ export class SpecPlans {
         )
           throw conflict("請重新確認同一份規格、專案與分支。");
         const fresh = await planSources(c, p.group_id, a.source);
-        if (fresh.detail) throw conflict(fresh.detail);
+
         await stopWork(c, p);
         const other = await c.query(
           "SELECT 1 FROM spec_plan_claims WHERE item_id=ANY($1)",

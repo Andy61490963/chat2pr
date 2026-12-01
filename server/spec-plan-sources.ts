@@ -237,10 +237,12 @@ export async function planSources(
   }));
   return {
     items,
+    sourceIds: distinct(origins.flatMap(i => i.source_ids)),
+    referencedImages: messages.filter(m => m.type === "image" && imageRefs.some(ref => ref.id === m.id && ref.hash === m.hash)),
     sources,
     snapshot,
     messages,
-    detail: detail || [...problems.values()][0] || "",
+    detail: [...problems.values()][0] || detail || "",
     invalidItems: [...problems.keys()],
   };
 }

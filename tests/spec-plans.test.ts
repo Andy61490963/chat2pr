@@ -1183,3 +1183,15 @@ it("暫停派工時較早的規劃仍讓同群組一般任務收到一則等待�
     expect(await db.query("SELECT kind FROM notifications WHERE kind='group_waiting'")).toEqual([{kind:"group_waiting"}]);
   } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
 });
+
+it.each(["超量", "未送出"])("圖片%s時，建立規劃回傳處理方式且不留下工作", async kind => {
+  const list = await seed(1);
+  const image = await sharp({create:{width:1,height:1,channels:3,background:"white"}}).png().toBuffer();
+  const images = Array.from({length:kind === "超量" ? 7 : 1},(_,i)=>({id:"samplepic"+i,hash:createHash("sha256").update(image).digest("hex"),origin:"direct"}));
+  for (const {id} of images) await db.query("INSERT INTO messages(id,group_id,type,image,image_mime) VALUES($1,'group-a','image',$2,'image/png')",[id,image]);
+  await db.query("UPDATE pick_lists SET items=$2 WHERE id=$1",[list.id,JSON.stringify(list.items.map(i=>({...i,source_ids:[...i.source_ids,...images.map(pic=>pic.id)],images:kind === "超量" ? images : []})))]);
+  const response = await create(list.source);
+  expect(response.statusCode).toBe(409);
+  expect(response.json().error).toContain("重新送出");
+  expect(await db.query("SELECT id FROM tasks WHERE spec_plan_id IS NOT NULL")).toEqual([]);
+});
