@@ -88,6 +88,9 @@ function targetOf(p: Stored): SpecPlan["target"] {
     bindingVersion: p.binding_version,
   };
 }
+function adjustmentState(p: Stored) {
+  return { order: p.draft_steps.map(({key,batch})=>({key,batch})), exclusions: {...p.exclusions} };
+}
 function selectionKey(s: PlanSelection) {
   return s.kind === "list"
     ? s.id
@@ -414,6 +417,7 @@ export class SpecPlans {
         ).rows[0];
         return this.enqueue(c, next, fresh, actor);
       }
+      const before = adjustmentState(p);
       if (a.action === "discard") {
         await stopWork(c, p);
         p.status = "discarded";
@@ -463,9 +467,14 @@ export class SpecPlans {
           ? "incomplete"
           : "ready";
       }
+      const adjustment = a.action === "edit" ? [{
+        before, after: adjustmentState(p), actor, at: new Date().toISOString(),
+        fromVersion:p.version, toVersion:p.version+1,
+        removed:Object.fromEntries(Object.entries(a.removed).map(([key,reason])=>[key,redact(reason)])),
+      }] : [];
       const updated = (
         await c.query<Stored>(
-          "UPDATE spec_plans SET status=$2,version=version+1,draft_steps=$3,exclusions=$4,detail=$5,prior_risks=$6 WHERE id=$1 RETURNING *",
+          "UPDATE spec_plans SET status=$2,version=version+1,draft_steps=$3,exclusions=$4,detail=$5,prior_risks=$6,adjustments=CASE WHEN $2='discarded' THEN '[]'::jsonb ELSE adjustments || $7::jsonb END WHERE id=$1 RETURNING *",
           [
             id,
             p.status,
@@ -473,6 +482,7 @@ export class SpecPlans {
             JSON.stringify(p.exclusions),
             p.detail,
             JSON.stringify(p.prior_risks),
+            JSON.stringify(adjustment),
           ],
         )
       ).rows[0];

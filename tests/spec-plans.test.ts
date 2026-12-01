@@ -1243,3 +1243,21 @@ it("規劃工作的身分不出現在成員聊天室、排隊或檢索來源",as
   await work(plan,()=>"規劃格式錯誤");
   for(const table of ["rag_pending","rag_sources"]) expect.soft(await db.query(`SELECT kind FROM ${table} WHERE kind IN ('task','outcome') AND ref_id=$1`,[task.id])).toEqual([]);
 });
+
+it("部分移除保留調整前後與原因，撤回後清除歷史引文並保留固定風險提示",async()=>{
+  const plan=await start((await seed(2)).source);
+  await work(plan,({items})=>{const {steps}=JSON.parse(output(items));steps.push({...steps[0], key:"extraStep",risks:["虛構陶片的紫色風險"]});return JSON.stringify({steps})});
+  const draft=await get(plan.id);
+  const response=await action(draft,{action:"edit",order:draft.steps.filter(s=>s.key!=="extraStep").map(({key,batch})=>({key,batch})),removed:{extraStep:"虛構琥珀色的移除原因"}});
+  expect(response.statusCode).toBe(200);
+  const history=()=>db.one<{adjustments:unknown[]}>("SELECT adjustments FROM spec_plans WHERE id=$1",[plan.id]);
+  const log=await history();
+  expect(log.adjustments).toHaveLength(1);
+  expect(log.adjustments[0]).toMatchObject({fromVersion:draft.version,toVersion:draft.version+1,actor:expect.any(String),at:expect.any(String),removed:{extraStep:"虛構琥珀色的移除原因"},before:expect.any(Object),after:expect.any(Object)});
+  expect(JSON.stringify(await db.query("SELECT detail FROM audit"))).not.toContain("琥珀色");
+  await db.query("UPDATE messages SET revoked=true WHERE id='extra'");
+  expect((await history()).adjustments).toEqual([]);
+  const stale=await get(plan.id);
+  expect(stale.detail).toContain("先前規劃曾標示風險，原文已隨來源清除，請人工重新確認");
+  expect(JSON.stringify(stale)).not.toMatch(/紫色風險|琥珀色/);
+});

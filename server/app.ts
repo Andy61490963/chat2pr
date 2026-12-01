@@ -1382,7 +1382,7 @@ export async function buildApp(
       await c.query("DELETE FROM spec_plan_claims WHERE plan_id IN (SELECT id FROM spec_plans WHERE project_id=$1)", [id]);
       await c.query(
         `UPDATE spec_plans SET project_id=NULL,status='discarded',version=version+1,work_id=NULL,
-          draft_steps='[]',exclusions='{}',prior_risks='{}',detail='' WHERE project_id=$1`, [id],
+          draft_steps='[]',exclusions='{}',prior_risks='{}',adjustments='[]',has_model_risk=false,erased_risk=false,detail='' WHERE project_id=$1`, [id],
       );
       await c.query("DELETE FROM projects WHERE id=$1", [id]);
       await db.audit(

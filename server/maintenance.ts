@@ -113,7 +113,7 @@ export async function backup(db: Database) {
       // 原文不在備份內，還原的草稿必須重新確認來源。保留識別供查詢工作與稽核關聯。
       if (table === "spec_plans") {
         data[table] = (await c.query(`SELECT id,group_id,project_id,branch,base_sha,config_version,binding_version,version+1 AS version,
-          selection,snapshot,created_at,CASE WHEN status='discarded' THEN status ELSE 'stale' END AS status,
+          selection,snapshot,created_at,(has_model_risk OR erased_risk) AS erased_risk,CASE WHEN status='discarded' THEN status ELSE 'stale' END AS status,
           '由備份還原，請重新提供規格並規劃。' AS detail,'[]'::jsonb AS draft_steps,'{}'::jsonb AS exclusions,'{}'::jsonb AS prior_risks
           FROM spec_plans`)).rows;
         continue;
