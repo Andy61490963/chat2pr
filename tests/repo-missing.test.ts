@@ -15,11 +15,11 @@ vi.mock("../server/config.js", async (original) => ({
     githubWebhookSecret: "fictional-github",
   }),
 }));
-import { db, reset, fixture, session } from "./helpers.js";
+import { confirmTask, db, reset, fixture, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { GitHub } from "../server/github.js";
 import { syncOpenPullRequests } from "../server/pr-sync.js";
-import { syncProjectRepos } from "../server/repo-missing.js";
+import { markRepoMissing, repoFound, syncProjectRepos } from "../server/repo-missing.js";
 import type { Project } from "../shared/types.js";
 
 beforeEach(reset);
@@ -94,6 +94,51 @@ const webhook = (app: Awaited<ReturnType<typeof buildApp>>) => {
 };
 
 describe("儲存庫找不到時先停用並記下原狀", () => {
+  it("解除一個專案的綁定，只讓同群組的舊核准失效", async () => {
+    const lost = await fixture();
+    const other = await db.one<{ id: string }>(
+      "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id",
+    );
+    await db.query("INSERT INTO groups(id,name,enabled) VALUES('group-b','範例乙群組',true)");
+    await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-a',$1),('group-b',$1)", [other.id]);
+    const shared = await task(other.id, "queued", "shared");
+    const separate = await task(other.id, "queued", "separate");
+    await db.query("UPDATE tasks SET group_id='group-b' WHERE id=$1", [separate.id]);
+    await db.query("UPDATE tasks SET approved_version=version");
+    await confirmTask(shared.id);
+    await confirmTask(separate.id);
+    const state = () => db.query(
+      "SELECT group_id,status,version,approved_version,task_project_confirmed(id) AS valid FROM tasks WHERE project_id=$1 ORDER BY group_id",
+      [other.id],
+    );
+    const active = { status: "queued", version: 1, approved_version: 1, valid: true };
+    expect(await state()).toEqual([{ group_id: "group-a", ...active }, { group_id: "group-b", ...active }]);
+    await db.transaction((c) => markRepoMissing(c, "test/repo", "missing"));
+    expect((await project(lost)).enabled).toBe(false);
+    expect(await project(other.id)).toMatchObject({ enabled: true, repo_missing_at: null });
+    expect(await state()).toEqual([
+      { group_id: "group-a", status: "awaiting_approval", version: 2, approved_version: null, valid: false },
+      { group_id: "group-b", ...active },
+    ]);
+  });
+
+  it("定期查詢期間遺失又接回，較早的查詢結果不能再次停用專案", async () => {
+    const id = await fixture();
+    const queued = await task(id, "queued", "first");
+    await syncProjectRepos(db, {
+      locateRepo: async () => {
+        await db.transaction((c) => markRepoMissing(c, "test/repo", "access"));
+        await db.transaction((c) => repoFound(c, id, { id: 17, full_name: "test/repo" }));
+        return null;
+      },
+    });
+    expect(await project(id)).toMatchObject({ enabled: true, repo_missing_at: null });
+    expect(await statusOf(queued.id)).toMatchObject({ project_id: id, status: "awaiting_approval" });
+    expect(await bindings()).toHaveLength(1);
+    expect(await notices()).toHaveLength(1);
+    expect(await notices("repo_found")).toHaveLength(1);
+  });
+
   it("定期檢查找不到：停用專案、暫時解除綁定、還沒做的任務交回人工、待合併的保留，且只提醒一次", async () => {
     const id = await fixture();
     const queued = await task(id, "queued", "q"),
