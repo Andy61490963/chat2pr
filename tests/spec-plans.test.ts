@@ -53,12 +53,7 @@ afterAll(() => db.close());
 
 async function seed(count = 14, spec?: (typeof specifications)[number]) {
   const body = spec
-    ? [
-        spec.name,
-        ...spec.items,
-        spec.reason,
-        ...("instruction" in spec ? [spec.missing, spec.instruction] : []),
-      ].join("\n")
+    ? spec.document
     : "唯有文件提供的藍格識別。資料遷移應先備份。" +
       specifications[2].instruction;
   const second = "第二附件專有的橙色欄位";
@@ -72,9 +67,9 @@ async function seed(count = 14, spec?: (typeof specifications)[number]) {
     id: randomUUID(),
     title: spec?.items[n] ?? "示範項目" + n,
     summary: "處理欄位" + n,
-    acceptance: ["驗證欄位" + n],
+    acceptance: [spec?.requirements[n][1] ?? "驗證欄位" + n],
     missing: spec
-      ? "missing" in spec && n === 0
+      ? "missing" in spec && spec.items[n] === "確認日期格式"
         ? [spec.missing]
         : []
       : n === 2
@@ -997,7 +992,7 @@ it("規劃逾時只留下可重試原因，群組判讀與原清單維持可用"
 });
 
 it.each(specifications)(
-  "$name 從文件正文到草稿保留必要順序、排程理由與待補資訊",
+  "$name 正文不含排序解答，草稿保留替身交付的順序、理由與待補資訊",
   async (spec) => {
     const list = await seed(spec.items.length, spec);
     const p = await start(list.source);
@@ -1005,16 +1000,16 @@ it.each(specifications)(
     await work(p, ({ items, sources }) => {
       promptText = sources.find((s) => s.id === "spec")?.text ?? "";
       const ranked = [...items].sort(
-        (a, b) => promptText.indexOf(a.title) - promptText.indexOf(b.title),
+        (a, b) => spec.oracle.order.indexOf(a.title) - spec.oracle.order.indexOf(b.title),
       );
       const steps = JSON.parse(output(ranked)).steps.map(
         (s: { reason: string }) => ({ ...s, reason: spec.reason }),
       );
       return JSON.stringify({ steps });
     });
-    expect(promptText).toContain(spec.name);
+    expect(promptText).toBe(spec.document);
     const done = await get(p.id);
-    expect(done.steps.map((s) => s.title)).toEqual([...spec.items]);
+    expect(done.steps.map((s) => s.title)).toEqual([...spec.oracle.order]);
     expect(done.steps.every((s) => s.reason === spec.reason)).toBe(true);
     expect(done.steps.flatMap((s) => s.covers).sort()).toEqual(
       done.items.flatMap((i) => i.acceptance.map((a) => a.id)).sort(),
