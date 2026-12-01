@@ -1,4 +1,6 @@
 import { beforeEach, afterAll, it, expect, vi } from "vitest";
+import { freemem } from "node:os";
+import { setTimeout as wait } from "node:timers/promises";
 import { reviewVerdict } from "../server/pr-body.js";
 import { phaseEndEvents } from "../server/test-failures.js";
 import { transientFailure, claimAutoResume } from "../server/execution.js";
@@ -225,7 +227,8 @@ it.each([false,true])("探索：同時核准後在發布邊界中斷（遠端已
   expect(await db.query("SELECT id FROM runs WHERE completed_at IS NULL OR proxy_active")).toEqual([]);
 });
 
-it("探索：三個群組與專案跨七十二小時混合發布及無須修改，每天結束沒有在途任務、預算或執行連線", async () => {
+const wallClock = process.env.STABILITY_ROUND_ONE_SOAK === "1";
+it(wallClock ? "探索：兩小時實時混合任務與閒置後恢復" : "探索：三個群組與專案跨七十二小時混合發布及無須修改，每天結束沒有在途任務、預算或執行連線", async () => {
   const run = await scenario();
   const groups = ["group-a", "exampleB", "exampleC"];
   const projects = [run.task.project_id!];
@@ -236,10 +239,13 @@ it("探索：三個群組與專案跨七十二小時混合發布及無須修改�
     await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)", [group,project.id]);
   }
   const start = Date.now();
-  vi.useFakeTimers({ toFake:["Date"] });
+  if (!wallClock) vi.useFakeTimers({ toFake:["Date"] });
   try {
     for (let day = 0; day <= 3; day++) {
-      vi.setSystemTime(start + day * 86400000);
+      if (wallClock) {
+        await wait(Math.max(0, start + day * 40 * 60000 - Date.now()));
+        if (freemem() < 2.5 * 1024 ** 3) throw new Error("可用記憶體不足，停止實時測試");
+      } else vi.setSystemTime(start + day * 86400000);
       for (const [index,group] of groups.entries()) {
         const task = day === 0 && index === 0 ? run.task : await db.one<Task>("INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,approved_version,dedupe_key,target_branch) VALUES($1,$2,'修正按鈕','按鈕顯示綠色',jsonb_build_array('顯示綠色'),'queued',1,$3,'main') RETURNING *", [projects[index], group, `sample${day}${index}`]);
         if (task !== run.task) await confirmTask(task.id);
@@ -255,8 +261,9 @@ it("探索：三個群組與專案跨七十二小時混合發布及無須修改�
     }
     expect(run.counts().published).toBe(6);
     expect(await db.one("SELECT count(*)::int AS total FROM runs")).toEqual({ total:12 });
-  } finally { vi.useRealTimers(); }
-});
+    if (wallClock) expect(Date.now() - start).toBeGreaterThanOrEqual(120 * 60000);
+  } finally { if (!wallClock) vi.useRealTimers(); }
+}, wallClock ? 125 * 60000 : 30000);
 
 it.each(["install", "code", "test", "review"].flatMap(phase => [false, true].map(after => ({ phase, after }))))("探索：$phase 階段受中斷（替身已完成：$after）後由新執行物件接續", async ({ phase, after }) => {
   const run = await scenario();

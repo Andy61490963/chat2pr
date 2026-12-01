@@ -176,8 +176,16 @@ for (const [width, offset] of [[1440,400], [1440,600], [375,0]]) {
     const requested = new Promise<void>(resolve => {ready = resolve;});
     const gate = new Promise<void>(resolve => {release = resolve;});
     await page.route(`**/api/tasks/${next.id}`, async route => {ready();await gate;await route.fallback();});
-    const position = () => page.evaluate(() => ({top:window.scrollY,height:document.documentElement.scrollHeight,width:document.documentElement.scrollWidth}));
+    const position = () => page.evaluate(() => {
+      const detail = [...document.querySelectorAll<HTMLElement>('[role="dialog"] div')].find(element => getComputedStyle(element).overflowY === "auto");
+      return {top:window.scrollY,height:document.documentElement.scrollHeight,width:document.documentElement.scrollWidth,detailTop:detail?.scrollTop,detailHeight:detail?.scrollHeight};
+    });
     if (width !== 375) await page.evaluate(top => window.scrollTo(0,top), offset);
+    else {
+      await page.mouse.move(160,410);
+      await page.mouse.wheel(0,300);
+      await expect.poll(async () => (await position()).detailTop ?? 0).toBeGreaterThan(100);
+    }
     const before = await position();
     if (width !== 375) expect(before.top).toBeGreaterThan(100);
     await action.press("Enter");
