@@ -773,6 +773,42 @@ async function answeredParent() {
 }
 
 describe("按鈕回答後的純文字任務", () => {
+  const entries = ["LINE 按鈕", "LINE 引用回答", "Discord 按鈕", "Discord 引用回答", "看板回答"] as const;
+  it.each(entries.flatMap(entry => (["明確", "不明確", "缺分支"] as const).map(branch => [entry, branch] as const)))(
+    "%s：群組判讀的分支%s時，回答不能取代管理者確認", async (entry, branch) => {
+      await start(entry.startsWith("Discord") ? "discord" : "line");
+      await db.query("UPDATE groups SET reply_mode='all' WHERE id=$1", [group]);
+      await send({ text: "測試專案：請查報表設定" });
+      await triage(fresh => [explicitQuery(fresh, {
+        question: { text: "要查哪一月？", choices: ["六月"] },
+        ...(branch !== "明確" && { targetBranch: { name: branch === "缺分支" ? "sample-branch" : "main", basis: "uncertain", reason: "請核對分支", evidence: [] } }),
+      })]);
+      const task = await latestTask();
+      expect(task.status).toBe("awaiting_approval");
+      await db.query("UPDATE notifications SET sent_at=now(),sent_message_id=$2 WHERE task_id=$1 AND kind='group_question'", [task.id, discordId(questionMessage)]);
+      await memberAnswer(task, entry);
+      const after = await latestTask();
+      expect(after.summary).toContain("回答：六月");
+      expect(after.question).toBeNull();
+      if (branch !== "明確") {
+        expect(after).toMatchObject({ status: "awaiting_approval", approved_version: null });
+        expect(await db.query("SELECT * FROM task_project_confirmations WHERE task_id=$1", [task.id])).toEqual([]);
+        expect(await db.query("SELECT id FROM runs WHERE task_id=$1", [task.id])).toEqual([]);
+        expect(await db.query("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${task.id}:${after.version}`])).toEqual([{ text: expect.stringContaining("已收到回答，等待管理者確認") }]);
+        if (branch === "缺分支") return;
+        await must(task.id, "approve");
+      } else expect(after.approved_version).toBe(after.version);
+      expect(await run(task.id)).toMatchObject({ status: "answered", code: 1 });
+    });
+
+  it.each(["line", "discord"] as const)("%s：按鈕不能代替登入成員確認不明確的專案", async where => {
+    await start(where);
+    const task = await waitingQuery("可用", 0);
+    await db.query(`UPDATE tasks SET project_routing=project_routing||'{"status":"uncertain"}' WHERE id=$1`, [task.id]);
+    await memberAnswer(task, where === "line" ? "LINE 按鈕" : "Discord 按鈕");
+    expect((await latestTask()).status).toBe("awaiting_approval");
+    expect(await db.query("SELECT kind FROM task_project_confirmations WHERE task_id=$1", [task.id])).toEqual([]);
+  });
   it.each([true, false])("指定同一專案只能延續原有許可（%s）", async valid => {
     const task = await waitingQuery("可用", 0);
     await db.query("UPDATE tasks SET auto_continue_version=CASE WHEN $2 THEN version END WHERE id=$1", [task.id, valid]);
@@ -812,9 +848,10 @@ describe("按鈕回答後的純文字任務", () => {
     const actor = `群組成員（${label}）按鈕作答`;
     const alias = createHash("md5").update(`${group}:${where === "line" ? member : discordId(member)}`).digest("hex").slice(0, 6);
     await answering(task, [], member, event)[`${label} 按鈕`]();
-    for (const [table, column] of [["tasks", "id"], ["task_versions", "task_id"], ["audit", "task_id"], ["notifications", "task_id"]]) {
+    for (const [table, column] of [["tasks", "id"], ["task_versions", "task_id"], ["audit", "task_id"], ["notifications", "task_id"], ["task_project_confirmations", "task_id"]]) {
       const rows = await db.query(`SELECT * FROM ${table} WHERE ${column}=$1`, [task.id]);
-      expect(rows.length, table).toBeGreaterThan(0);
+      if (table === "task_project_confirmations") expect(rows).toMatchObject(mode === "query" ? [{ kind: "evidence", actor: "延續已確認的專案" }] : []);
+      else expect(rows.length, table).toBeGreaterThan(0);
       const stored = JSON.stringify(rows);
       for (const forbidden of [member, event]) expect.soft(stored, table).not.toContain(forbidden);
       expect.soft(stored, table).not.toMatch(new RegExp(`(?<![a-f0-9])${alias}(?![a-f0-9])`));
