@@ -1338,3 +1338,14 @@ it("撤回先取得計畫列時，專案刪除等待期間仍可取消規劃任�
   }
   expect(await db.one("SELECT status,project_id FROM spec_plans WHERE id=$1",[plan.id])).toEqual({status:"discarded",project_id:null});
 });
+it("排隊後圖片引用失效時顯示共同的圖片處理方式，不占用執行次數", async () => {
+  const list=await seed(1);
+  const image=await sharp({create:{width:1,height:1,channels:3,background:"white"}}).png().toBuffer();
+  await db.query("INSERT INTO messages(id,group_id,type,image,image_mime) VALUES('samplepic','group-a','image',$1,'image/png')",[image]);
+  await db.query("UPDATE pick_lists SET items=$2 WHERE id=$1",[list.id,JSON.stringify(list.items.map(i=>({...i,source_ids:[...i.source_ids,"samplepic"],images:[{id:"samplepic",hash:createHash("sha256").update(image).digest("hex"),origin:"direct"}]})))]);
+  const plan=await start(list.source);
+  await db.query("DELETE FROM task_image_refs WHERE task_id=(SELECT work_id FROM spec_plans WHERE id=$1)",[plan.id]);
+  expect(await work(plan,()=>{throw new Error("不應呼叫模型")})).toBe(0);
+  expect((await get(plan.id)).detail).toContain("重新送出");
+  expect(await db.query("SELECT id FROM runs")).toEqual([]);
+});

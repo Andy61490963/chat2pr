@@ -10,7 +10,7 @@ import type { Project, Task } from "../shared/types.js";
 import { requireAdmin } from "./auth.js";
 import type { Database, DbClient } from "./db.js";
 import { BranchUnavailable, GitHub } from "./github.js";
-import { requireUsableImages, saveTaskImageRefs } from "./image-context.js";
+import { ImagesBlocked, requireUsableImages, saveTaskImageRefs } from "./image-context.js";
 import { AppError, redact } from "./policy.js";
 import { saveProjectConfirmation } from "./project-routing.js";
 import { checkBatches, coverage, readDraft, stepKey } from "./spec-plan-draft.js";
@@ -545,7 +545,7 @@ export class SpecPlans {
       if (p.status !== "planning" || p.work_id !== task.id) return;
       const parsed = modelFailure(cause);
       const failure = parsed instanceof TriageFailure ? {code:parsed.code,...parsed.evidence} : null;
-      const reason =
+      const reason = cause instanceof ImagesBlocked ? cause.message :
         cause instanceof AppError &&
         cause.statusCode === 422 &&
         cause.message.startsWith("規劃結果")
