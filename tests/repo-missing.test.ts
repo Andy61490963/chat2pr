@@ -1,3 +1,4 @@
+import { withTransactionOrder } from "./transaction-order.js";
 import {
   afterAll,
   afterEach,
@@ -208,6 +209,15 @@ describe("儲存庫找不到時先停用並記下原狀", () => {
     expect(sent[0].text).toContain("搬家");
   });
 
+  it("遺失通知計入執行中與排隊的任務，兩筆皆交還人工", async () => {
+    const id = await fixture();
+    await task(id, "running", "started");
+    await task(id, "queued", "waiting");
+    await withTransactionOrder(() => syncProjectRepos(db, gone), /ORDER BY g.id FOR NO KEY UPDATE OF g/i, /FROM projects .*FOR UPDATE/i);
+    expect(await db.query("SELECT status,approved_version,project_id FROM tasks")).toEqual(Array(2).fill({status:"awaiting_approval",approved_version:null,project_id:null}));
+    expect((await notices())[0].text).toContain("2 個待處理或執行中的任務");
+  });
+
   it("GitHub 暫時查不到不算找不到", async () => {
     const id = await fixture();
     await syncProjectRepos(db, {
@@ -379,6 +389,47 @@ describe("儲存庫接回後照原狀復原", () => {
 });
 
 describe("GitHub Webhook", () => {
+  it.each([
+    ["說明", "description='更新範例說明'"], ["權限", "full_access=NOT full_access"],
+    ["編號", "repo_id=17"], ["排隊", "validation_error=NULL"],
+  ])("移除存取權的查詢期間修改%s，仍立即停用且重送不重複通知", async (_label, edit) => {
+    const id = await fixture();
+    const app = await buildApp(db);
+    const payload = { action: "removed", repositories_removed: [{id: 17, full_name: "test/repo"}] };
+    locate(null).mockImplementation(async () => {
+      await db.query(`UPDATE projects SET ${edit} WHERE id=$1`, [id]);
+      return null;
+    });
+    try {
+      for (let i=0; i<2; i++) {
+        const response = await webhook(app)("installation_repositories", payload);
+        expect(response.statusCode).toBe(200);
+      }
+      expect(await project(id)).toMatchObject({ enabled: false, validated_at: null, repo_missing_at: expect.anything() });
+      expect(await bindings()).toHaveLength(0);
+      expect(await notices()).toHaveLength(1);
+    } finally { await app.close(); }
+  });
+
+  it.each(["移除","搬家"])("查詢期間接回儲存庫，Webhook 較早的%s結果作廢", async change => {
+    const id=await fixture();
+    await syncProjectRepos(db, at("test/repo",17));
+    const app=await buildApp(db);
+    locate(null).mockImplementation(async () => {
+      await syncProjectRepos(db, gone);
+      await syncProjectRepos(db, at("test/repo",17));
+      return change==="移除" ? null : {id:17, full_name:"example/old"};
+    });
+    try {
+      const response=await webhook(app)("installation_repositories", {action:"removed",repositories_removed:[{id:17,full_name:"test/repo"}]});
+      expect(response.statusCode).toBe(200);
+      expect(await project(id)).toMatchObject({enabled:true,repo:"test/repo",repo_missing_at:null});
+      expect(await bindings()).toHaveLength(1);
+      expect(await notices()).toHaveLength(1);
+      expect(await notices("repo_found")).toHaveLength(1);
+    } finally { await app.close(); }
+  });
+
   it("儲存庫刪除或 App 被移出時立即處理，其他 deleted 事件不受影響", async () => {
     const id = await fixture(),
       app = await buildApp(db),
@@ -645,6 +696,24 @@ describe("管理 API", () => {
     expect(r.pr_url).toBe("https://github.com/new-org/repo/pull/7");
     expect(await bindings()).toHaveLength(1);
     await app.close();
+  });
+
+  it("重新檢查的舊結果不能接回剛再次遺失的儲存庫", async () => {
+    const id = await fixture();
+    await syncProjectRepos(db, gone);
+    const headers = await session();
+    const app = await buildApp(db, async () => {});
+    locate(null).mockImplementation(async () => {
+      await syncProjectRepos(db, here);
+      await syncProjectRepos(db, gone);
+      return { id: 1, full_name: "test/repo" };
+    });
+    try {
+      const res = await app.inject({method:"POST",url:`/api/projects/${id}/validate`,headers});
+      expect(res.statusCode).toBe(200);
+      expect(await project(id)).toMatchObject({enabled:false,repo_missing_at:expect.anything(),validation_error:expect.stringContaining("找不到")});
+      expect(await bindings()).toHaveLength(0);
+    } finally { await app.close(); }
   });
 
   it("「重新檢查」先找儲存庫的新位置，找到就接回再排程驗證", async () => {

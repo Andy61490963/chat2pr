@@ -1,3 +1,4 @@
+import { withTransactionOrder, groupsBeforeProject } from "./transaction-order.js";
 import {
   afterAll,
   afterEach,
@@ -293,7 +294,7 @@ describe("專案資料庫連線", () => {
     const s = await scenario("auto");
     await s.request("PUT", "", connectionBody);
     const before = await s.project();
-    const first = await s.request("POST", "/snapshot");
+    const first = await withTransactionOrder(() => s.request("POST", "/snapshot"), ...groupsBeforeProject);
     expect(first.statusCode).toBe(200);
     expect(first.json()).toMatchObject({
       changed: true,
@@ -357,7 +358,7 @@ describe("專案資料庫連線", () => {
       "UPDATE projects SET enabled=true,validated_at=now() WHERE id=$1",
       [s.id],
     );
-    const cleared = await s.request("DELETE", "/snapshot");
+    const cleared = await withTransactionOrder(() => s.request("DELETE", "/snapshot"), ...groupsBeforeProject);
     expect(cleared.json()).toMatchObject({ snapshot: null, queued: true });
     expect((await s.project())!.setup_status).toBe(
       "資料庫結構快照已刪除，等待重新驗證",

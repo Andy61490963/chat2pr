@@ -1025,6 +1025,44 @@ it("GitHub 請求進行中取消任務，不會被完成回覆覆蓋，並通知
       .length,
   ).toBe(1);
 });
+it.each([true,false])("發布完成時儲存庫遺失後接回，取消成功 %s，不重複開 PR", async cleaned => {
+  const s = await scenario();
+  const publish = s.github.publish.bind(s.github);
+  let publishedBranch: string | undefined;
+  s.github.publish = async (...args) => {
+    const pr = await publish(...args);
+    if (!publishedBranch) {
+      publishedBranch = args[1].branch!;
+      await syncProjectRepos(db, { locateRepo: async () => null });
+      await syncProjectRepos(db, { locateRepo: async repo => ({ id: 17, full_name: repo }) });
+    }
+    return pr;
+  };
+  const find = vi.spyOn(s.github, "findPr").mockImplementation(async (_p, branch) => {
+    if (branch !== publishedBranch) return undefined!;
+    return {number:2,html_url:"https://github.com/test/repo/pull/2",state:"open",head:{ref:branch,repo:{full_name:"test/repo"}},base:{ref:"main",repo:{full_name:"test/repo"}}} as Awaited<ReturnType<GitHub["findPr"]>>;
+  });
+  const call = s.runner.call.bind(s.runner);
+  s.runner.call = async <T>(path:string, raw:unknown, timeout?:number) => {
+    if (path==="cancel" && !cleaned) throw new Error("範例清理暫時失敗");
+    return call<T>(path,raw,timeout);
+  };
+  await s.execution.execute(s.task.id);
+  const pending=await db.one<Task>("SELECT * FROM tasks");
+  expect(pending).toMatchObject({status:"awaiting_approval",project_id:s.task.project_id,approved_version:null});
+  expect(await db.query("SELECT 1 FROM notifications WHERE kind='publish_race'")).toHaveLength(1);
+  const approval=dashboardAction(pending.id,"approve",pending.version);
+  if (cleaned) await approval;
+  else await expect(approval).rejects.toThrow("尚未完成清理");
+  await s.execution.execute(pending.id);
+  expect(await db.query("SELECT id FROM runs WHERE completed_at IS NULL")).toHaveLength(cleaned ? 0 : 1);
+  expect(s.counts().published).toBe(1);
+  if (cleaned) {
+    expect(find.mock.calls.some(([,branch]) => branch===publishedBranch)).toBe(true);
+    expect(await db.one("SELECT pr_number,pr_url FROM tasks")).toEqual({pr_number:2,pr_url:"https://github.com/test/repo/pull/2"});
+  }
+});
+
 it("原先有風險理由也不代表核准所有敏感檔案", async () => {
   const s = await scenario();
   s.change({ sensitive: true });
@@ -1223,6 +1261,36 @@ it("已停用且驗證過的專案遇到無關變動，保存成功結果並保�
   };
   await expect(s.execution.validate(p)).resolves.toMatchObject({ ok: true });
   expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid FROM projects")).toEqual({ enabled: false, valid: true });
+});
+
+it("已知儲存庫遺失又接回後停用，先前開始的成功驗證不得保存", async () => {
+  const s = await scenario();
+  await db.query("UPDATE projects SET repo_id=17");
+  const original = await db.one<Project>("SELECT * FROM projects");
+  s.github.archive = async () => {
+    await syncProjectRepos(db, { locateRepo: async () => null });
+    await syncProjectRepos(db, { locateRepo: async repo => ({ id: 17, full_name: repo }) });
+    await db.query("UPDATE projects SET enabled=false,setup_status='等待管理者確認'");
+    return new Blob(["archive"]).stream();
+  };
+  await expect(s.execution.validate(original)).rejects.toMatchObject({ statusCode: 409 });
+  expect(await db.one("SELECT enabled,setup_status,repo_revision FROM projects"))
+    .toEqual({enabled:false,setup_status:"等待管理者確認",repo_revision:3});
+});
+
+it.each(["載入前停用","載入後啟用"])("驗證期間啟停兩次，%s也能保存通過結果並維持停用", async start => {
+  const s = await scenario();
+  await db.query("UPDATE projects SET enabled=false");
+  const original = await db.one<Project>("SELECT * FROM projects");
+  if (start === "載入後啟用") await db.query("UPDATE projects SET enabled=true");
+  s.github.archive = async () => {
+    if (start === "載入前停用") await db.query("UPDATE projects SET enabled=true");
+    await db.query("UPDATE projects SET enabled=false");
+    return new Blob(["archive"]).stream();
+  };
+  await expect(s.execution.validate(original)).resolves.toMatchObject({ ok: true });
+  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid,setup_status FROM projects"))
+    .toMatchObject({enabled:false,valid:true,setup_status:expect.stringContaining("執行完成")});
 });
 
 it("載入後才遺失，暫時連線錯誤保留遺失原因並交還佇列重試", async () => {

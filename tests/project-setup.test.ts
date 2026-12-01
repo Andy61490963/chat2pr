@@ -1,3 +1,4 @@
+import { withTransactionOrder, groupsBeforeProject } from "./transaction-order.js";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { db, fixture, reset, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
@@ -1054,12 +1055,12 @@ it("專案資訊與未合併記憶都提供給設定 AI；編輯後清除舊驗�
       constraints: "禁止寫入正式資料庫",
     },
   };
-  const save = await app.inject({
+  const save = await withTransactionOrder(() => app.inject({
     method: "PUT",
     url: `/api/projects/${s.id}/context`,
     headers: s.headers,
     payload: body,
-  });
+  }), ...groupsBeforeProject);
   expect(save.statusCode).toBe(200);
   expect(await s.project()).toMatchObject({
     enabled: false,

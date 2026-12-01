@@ -1,3 +1,4 @@
+import { withTransactionOrder } from "./transaction-order.js";
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { pack } from "tar-stream";
 import { gzipSync } from "node:zlib";
@@ -313,7 +314,7 @@ it("索引只公開完整的指定版本；相同基底不重建，失敗可重�
   expect(gh.archive).not.toHaveBeenCalled();
   await on();
   await scheduleRepoIndex(db, p, "v1");
-  await indexer.work();
+  await withTransactionOrder(() => indexer.work(), /FROM projects .*FOR KEY SHARE/i, /FROM repo_indexes .*FOR UPDATE/i, /INSERT INTO embeddings/i);
   await scheduleRepoIndex(db, p, "v1");
   await indexer.work();
   expect(gh.archive).toHaveBeenCalledTimes(1);

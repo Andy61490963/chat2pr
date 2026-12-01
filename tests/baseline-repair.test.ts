@@ -1,3 +1,4 @@
+import { withTransactionOrder } from "./transaction-order.js";
 import { afterAll, beforeEach, expect, it } from "vitest";
 import { db, reset, fixture, confirmTask } from "./helpers.js";
 import {
@@ -353,11 +354,11 @@ it("從基底失敗的任務建立修復任務：帶入失敗的測試，等人�
   const app = await buildApp(db);
   try {
     const headers = await session();
-    const created = await app.inject({
+    const created = await withTransactionOrder(() => app.inject({
       method: "POST",
       url: `/api/tasks/${s.task.id}/baseline-repair`,
       headers,
-    });
+    }), /FROM groups g .*FOR SHARE OF g/i, /FROM projects p .*FOR SHARE OF p/i, /FROM tasks WHERE id=\$1 FOR UPDATE/i);
     expect(created.statusCode).toBe(200);
     const repair = created.json() as Task;
     expect(repair).toMatchObject({
