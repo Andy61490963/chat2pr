@@ -775,6 +775,17 @@ async function answeredParent() {
 describe("按鈕回答後的純文字任務", () => {
   const entries = ["LINE 按鈕", "LINE 引用回答", "Discord 按鈕", "Discord 引用回答", "看板回答"] as const;
   const question = { text: "要查哪一月？", choices: ["六月"] };
+  it("查詢只附開發方案而沒有問題，回答系統補出的通用問題後仍須確認", async () => {
+    await send({ text: "測試專案：請查報表" });
+    await triage(fresh => [explicitQuery(fresh, { suggestions: [
+      { label: "調整欄位", summary: "調整欄寬", acceptance: ["表格可讀"] },
+    ] })]);
+    const task = await latestTask();
+    expect(task.question).toBeTruthy();
+    expect(task.auto_continue_version).toBeNull();
+    await memberAnswer(task, "看板回答");
+    expect(await run(task.id)).toMatchObject({ status: "awaiting_approval", code: 0 });
+  });
   it.each(["request", "clarification"] as const)("依賴未提供的歷史規格，模型原先選 %s 仍不可只靠作答繼續", async kind => {
     await send({ text: "測試專案：請依上次的規格查報表" });
     await triage(fresh => [explicitQuery(fresh, { kind, question })]);

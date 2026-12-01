@@ -1358,8 +1358,9 @@ export class Triage {
         throw new TriageFailure("invalid_output", 422, undefined, undefined, { outputProblem: "fields",
           schemaIssues: [...codes].map(code => ({ field: "decisions", code })) });
       }
-      if (d.kind === "clarification" && !d.question) needsHumanReview.add(d);
+      const specificQuestion = !!d.question || (d.missing.length === 1 && d.kind === "request");
       adjustments.set(d, clarifyDecision(d));
+      if (d.question && !specificQuestion) needsHumanReview.add(d);
       if (d.sourceIds.some((id) => !allowed.has(id)))
         throw new TriageFailure("invalid_reference", 422, "AI 引用了不屬於此批次的來源");
       if (
