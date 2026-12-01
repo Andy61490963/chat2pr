@@ -1085,6 +1085,26 @@ it.each(["LINE", "Discord"])("%s 送敏感候選提醒失敗，管理者拒絕�
   }
 });
 
+it("專案設定再次升版後，舊風險通知不取代目前的核准通知", async () => {
+  const run = await scenario();
+  run.change({ sensitive: true });
+  await run.execution.execute(run.task.id);
+  const pending = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [run.task.id]);
+  const old = await db.one<{id:string}>("SELECT id FROM notifications WHERE task_id=$1 AND kind='risk'", [pending.id]);
+  await db.query("UPDATE projects SET config_version=config_version+1 WHERE id=$1", [pending.project_id]);
+  const current = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [pending.id]);
+  expect(current.version).toBeGreaterThan(pending.version);
+  expect(current.status).toBe("awaiting_approval");
+  const live = await db.one<{id:string;dedupe_key:string}>("SELECT id,dedupe_key FROM notifications WHERE task_id=$1 AND kind='approval' ORDER BY created_at DESC LIMIT 1", [pending.id]);
+  expect(live.dedupe_key).toBe(`approval:${current.id}:${current.version}`);
+  const alerts = await dashboardAlerts(db,true);
+  expect(alerts).toContainEqual(expect.objectContaining({id:old.id,disposition:"resolved"}));
+  expect(alerts).toContainEqual(expect.objectContaining({id:live.id,disposition:"inbox"}));
+  const digest = await prepareDigest(db,"action");
+  expect(digest?.itemIds).toContain(live.id);
+  expect(digest?.itemIds).not.toContain(old.id);
+});
+
 it("安裝與基底測試都通過後才自動啟用專案，清除舊錯誤", async () => {
   const s = await scenario();
   await db.query(
