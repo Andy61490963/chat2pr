@@ -1,66 +1,17 @@
-name: 驗證第一版工作流程
-on: [push, pull_request]
+name: 暫時驗證（不合併）
+on: push
 permissions:
   contents: read
 jobs:
-  deploy-images:
-    name: 建置部署映像
+  mutate:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: 建置定期檢查與服務映像
-        run: |
-          docker build -f infra/check/Dockerfile .
-          docker build --build-arg DEPLOY_REVISION="$GITHUB_SHA" .
-  dashboard:
-    name: 看板瀏覽器驗收
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npx playwright install --with-deps chromium --only-shell
-      - run: npm run test:e2e -- --workers=2
-        env:
-          E2E_PORT: 5336
-      - name: 保留 PR 的瀏覽器驗收截圖
-        if: github.event_name == 'pull_request' && always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr-screenshots
-          path: test-results/**/*.png
-          if-no-files-found: warn
-          retention-days: 14
-  verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - name: 安裝依賴與準備隔離環境
-        run: |
-          if ! command -v pdftotext >/dev/null || ! command -v pdfinfo >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y poppler-utils poppler-data
-          fi
+        with: { node-version: 24, cache: npm }
+      - run: |
           npm ci
           npm run init
-          docker build -f worker/Dockerfile -t line-agentflow-worker:local .
-          docker build -f infra/source/Dockerfile -t line-agentflow-source:local .
-          docker compose --profile full --profile test up -d --build --wait db-test egress
-      - name: 檢查型別、整合測試與建置
-        run: |
-          npm run typecheck
-          npm test
-          npm run build
-      - name: 清理測試容器
-        if: always()
-        run: docker compose --profile full --profile test down
+          docker compose --profile full --profile test up -d --build --wait db-test
+      - run: node .ci-probe/mutate.mjs
