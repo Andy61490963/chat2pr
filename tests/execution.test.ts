@@ -1051,6 +1051,27 @@ it.each([true,false])("預設審查替身的判決符合工作映像全部必要
   expect(verdict).toMatchObject({passed,blocker:passed ? "none" : "change"});
 });
 
+it.each(["缺少備註", "備註不是文字", "多出欄位", "缺少問題清單", "未知的判決"]) ("新版審查格式不符時保留候選、不修復也不發布：%s", async invalid => {
+  const run = await scenario();
+  const call = run.runner.call.bind(run.runner);
+  run.runner.call = async <T>(path: string, body: unknown): Promise<T> => {
+    const response = await call<T>(path,body);
+    if (path !== "phase" || (body as {phase?:string}).phase !== "review") return response;
+    const verdict: Record<string,unknown> = reviewDecision();
+    if (invalid === "缺少備註") delete verdict.notes;
+    if (invalid === "備註不是文字") verdict.notes = [42];
+    if (invalid === "多出欄位") verdict.extra = true;
+    if (invalid === "缺少問題清單") delete verdict.findings;
+    if (invalid === "未知的判決") verdict.blocker = "unknown";
+    return {...response,stdout:JSON.stringify({final:JSON.stringify(verdict)})};
+  };
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({published:0,codeCalls:1});
+  const task = await db.one<Task>("SELECT * FROM tasks WHERE id=$1",[run.task.id]);
+  expect(task.status).toBe("failed");
+  expect(task.last_error).toContain("有效判決");
+});
+
 it("安裝與基底測試都通過後才自動啟用專案，清除舊錯誤", async () => {
   const s = await scenario();
   await db.query(
