@@ -555,6 +555,12 @@ export function registerPickLists(app: FastifyInstance, db: Database) {
         );
         if (!closed.rowCount)
           throw new AppError(409, "待挑選清單已更新或結束，請重新整理後查看");
+        // 依專案 ID 一次鎖住，順序和群組設定相同，不受清單項目的順序影響。
+        await c.query(
+          `SELECT p.id FROM projects p JOIN group_projects gp ON gp.project_id=p.id
+           WHERE gp.group_id=$1 AND p.id=ANY($2::uuid[]) ORDER BY p.id FOR SHARE OF p`,
+          [group.id, items.map((item) => item.project_id)],
+        );
         for (const item of items)
           await createPickedTask(db, c, list, group, item, sources);
         await db.audit(
