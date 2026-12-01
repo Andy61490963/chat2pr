@@ -40,6 +40,8 @@ async function autoScenario(
   opts: {
     path?: string;
     additions?: string[];
+    keepSetup?: boolean;
+    imageIds?: string[];
     reviewObservation?: (observation: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string };
     review?: { passed: boolean; findings: string[]; notes?: string[]; blocker?: string };
   } = {},
@@ -116,7 +118,7 @@ async function autoScenario(
       if (path !== "phase") return ok as T;
       if (body.phase === "test") {
         testCalls++;
-        return (queue.shift() ?? ok) as T;
+        return { ...(queue.shift() ?? ok), imageId: opts.imageIds?.[testCalls - 1] ?? `sha256:${"1".repeat(64)}` } as T;
       }
       if (body.phase === "code") {
         coded++;
@@ -162,7 +164,7 @@ async function autoScenario(
   );
   await execution.validate(await db.one<Project>("SELECT * FROM projects"));
   // 驗證之後換了建置設定：派工不能沿用驗證結果，要先驗證新基底。
-  github.setupContext = async () => ({
+  if (!opts.keepSetup) github.setupContext = async () => ({
     files: {
       "package.json": '{"scripts":{"test":"vitest run"}}',
       "vitest.config.ts": "export default {};",
@@ -185,6 +187,7 @@ async function autoScenario(
 it("只新增說明與一項測試，兩次完整命令成功而有三十四項略過時，不重修且保留逐項狀態待確認", async () => {
   const output = (passed: number) => ({ exitCode: 0, stdout: `Passed!  - Failed: 0, Passed: ${passed}, Skipped: 34, Total: ${passed + 34}`, stderr: "" });
   const run = await autoScenario([output(10), output(10), output(11)], {
+    keepSetup: true,
     additions: ["docs/example.md", "tests/ExampleTests.cs"],
     reviewObservation: observation => {
       const sufficient = (observation as { conclusion?: string } | null)?.conclusion === "沒有觀察到既有測試由通過變成失敗";
@@ -197,6 +200,18 @@ it("只新增說明與一項測試，兩次完整命令成功而有三十四項�
   expect(run.counts()).toMatchObject({ coded: 1, published: 1, testCalls: 3 });
   const task = await db.one<{ review_note: string }>("SELECT review_note FROM tasks WHERE id=$1", [run.task.id]);
   expect(task.review_note).toContain("略過的三十四項是否相同仍待人工確認");
+});
+
+it("設定快取不證明本次基底成功，兩次測試使用同名不同映像時不得宣稱未觀察到退步", async () => {
+  const first = `sha256:${"1".repeat(64)}`;
+  const second = `sha256:${"2".repeat(64)}`;
+  const run = await autoScenario([ok, ok, ok], {
+    keepSetup: true, additions: ["docs/example.md", "tests/ExampleTests.cs"], imageIds: [first, first, second],
+    review: { passed: false, blocker: "evidence", findings: ["基底與候選的映像不同"] },
+  });
+  await run.execution.execute(run.task.id);
+  expect(run.observations[0]).toMatchObject({ baselineImageId: first, candidateImageId: second, conclusion: null });
+  expect(run.counts()).toMatchObject({ coded: 1, published: 0 });
 });
 
 it("審查指出缺少可信基底證據時，不發布也不花掉程式修復次數", async () => {
