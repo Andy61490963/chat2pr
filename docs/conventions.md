@@ -42,11 +42,13 @@ UI 改動先讀 [`src/AGENTS.md`](../src/AGENTS.md)，以便重用已有元件�
 
 ## 3. 一定要一起改的地方
 
-獨立審查的證據欄位同時涉及 `server/execution.ts`、`server/test-comparison.ts` 與 `worker/review-prompt.mjs`。修改時用 `tests/baseline-repair.test.ts` 確認審查實際收到哪些系統觀測，以及管理者看到的限制。設定快取不是執行紀錄；工作區的檔案與日誌不是系統取得的逐項報告。
+獨立審查的證據欄位同時涉及 `server/execution.ts`、`server/pr-body.ts`、`server/test-comparison.ts` 與 `worker/review-prompt.mjs`。修改時用 `tests/baseline-repair.test.ts` 確認審查收到哪些系統觀測，用 `tests/review-decision.test.ts` 確認判決、原因與按鈕。設定快取不是執行紀錄；工作區的檔案與日誌不是系統取得的逐項報告。
 
-一般審查測試使用 `tests/review-fixture.ts` 的六欄判決，與映像的 `reviewSchema` 核對。補測後使用另一個格式，必須逐項回覆首次的所有意見。相容性與無效輸入測試才刻意缺欄。改動時同步核對工作入口、伺服器解讀與部署冒煙測試，依工作映像規則升版。證據範圍取自系統觀測與完整差異；審查者負責辨識驗收條件的語意。
+審查測試使用 `tests/review-fixture.ts` 的五欄判決，與工作映像的 `reviewSchema` 核對；只有相容性與無效輸入測試才刻意缺欄。判決格式或欄位意義改變時，`server/pr-body.ts` 的 `reviewFormat` 與 `worker/review-prompt.mjs` 的 `reviewSchema` 要一起改，兩邊的 `reviewProtocol` 也要一起換成新名稱，再依工作映像規則升版。原因：不換名稱，舊服務或舊映像會用另一種意思解讀判決。服務只有在確定協定值不同時，才能說版本不相容；輸出被截斷或沒有回執時，說成版本問題會讓管理者去核對錯的地方。
 
-補測次數按任務版本、基底、候選、完整命令及專案設定版本計算。稽核紀錄保存識別碼，讀給看板時轉成中文。只在能確認補測尚未派送時歸還次數。舊紀錄無法確認命令、設定或是否已派送時，同一候選保留原有次數限制。
+審查只做一次就決定結果，不為了取得證據重跑同一候選。服務只看判決欄位，不用關鍵字從文字猜結論；互相矛盾時視為無效，不發布。原因：「沒有錯誤處理，會刪除資料」這類真正的缺陷，開頭像「沒有錯誤」，以前的關鍵字過濾會把它當成沒有問題。缺證與無效判決的說明用 `shared/failure-text.ts` 的 `reviewAmendPlain`、`reviewRetryPlain` 決定按鈕，不看審查寫的內容；審查意見可能提到「逾時」或「修改已保留」。
+
+審查提示分成「系統規則與觀測」「已核准需求」「待查資料」三區，後兩區與觀測都要經過 `encode`。新增內容時先決定放在哪一區，並在 `tests/worker-rev.test.ts` 放入假的界線與規則。原因：差異、測試輸出和需求都可能含有假冒系統規則的文字；需求仍是驗收依據，不能放進待查資料。
 
 群組判讀失敗時，從能確認原因的邊界填入 `shared/triage-diagnostic.ts` 的固定類別和批次數量。`groups.triage_recent` 與 `triage_last_stop` 只供管理者讀取；調整群組回應欄位時要一起核對 `/api/state` 的成員投影。原因是群組清單同時提供給一般成員，服務最近一次讀數也可能來自其他群組。訊息、檔名、提示、模型輸出與例外文字都不能拿來回填原因。
 

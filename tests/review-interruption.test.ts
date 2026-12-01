@@ -59,7 +59,12 @@ async function interrupted(kind: (typeof cases)[number], decisions: unknown[]) {
   });
   await run.execute();
   if (kind === "沒有中斷") return run;
-  expect(run.counts).toEqual({ coded: 1, tested: 1, reviewed: 1, published: 0 });
+  expect(run.counts).toEqual({
+    coded: 1,
+    tested: 1,
+    reviewed: 1,
+    published: 0,
+  });
   await resume(run, kind);
   return run;
 }

@@ -52,7 +52,12 @@ it("change 有多項缺陷又缺證據時，寫程式的模型收到全部意見
   });
   await run.execute();
   expect((await run.reload()).status).toBe("ready");
-  expect(run.counts).toEqual({ coded: 2, tested: 2, reviewed: 2, published: 1 });
+  expect(run.counts).toEqual({
+    coded: 2,
+    tested: 2,
+    reviewed: 2,
+    published: 1,
+  });
   for (const finding of findings) expect(run.feedback[1]).toContain(finding);
   expect(run.report()).toContain(`## 待人工確認`);
   expect(run.report()).toContain(`- [ ] ${note}`);
@@ -61,7 +66,8 @@ it("change 有多項缺陷又缺證據時，寫程式的模型收到全部意見
 it("人工備註超過顯示上限時維持原本規則：列出前 10 項，每項最多 400 字，不擋發布", async () => {
   const notes = Array.from(
     { length: 12 },
-    (_, index) => `請人工核對第 ${index + 1} 項${"說明".repeat(index ? 1 : 300)}`,
+    (_, index) =>
+      `請人工核對第 ${index + 1} 項${"說明".repeat(index ? 1 : 300)}`,
   );
   const run = await reviewRun({
     review: () => ({ ...reviewDecision(), notes }),
@@ -196,7 +202,12 @@ it("執行器不能接續候選時，缺證的說明不保證沿用；重試會�
   await dashboardAction(run.task.id, "retry", run.task.version);
   await run.execute();
   expect((await run.reload()).status).toBe("ready");
-  expect(run.counts).toEqual({ coded: 2, tested: 2, reviewed: 2, published: 1 });
+  expect(run.counts).toEqual({
+    coded: 2,
+    tested: 2,
+    reviewed: 2,
+    published: 1,
+  });
 });
 
 it("缺證後補充需求會產生新版本，核准後從頭修改並審查", async () => {
@@ -220,7 +231,12 @@ it("缺證後補充需求會產生新版本，核准後從頭修改並審查", a
   await dashboardAction(run.task.id, "approve", amended.version);
   await run.execute();
   expect((await run.reload()).status).toBe("ready");
-  expect(run.counts).toEqual({ coded: 2, tested: 2, reviewed: 2, published: 1 });
+  expect(run.counts).toEqual({
+    coded: 2,
+    tested: 2,
+    reviewed: 2,
+    published: 1,
+  });
 });
 
 it("自動修復後才缺證時停下；重試沿用修復結果，不再多修一次", async () => {
@@ -234,11 +250,21 @@ it("自動修復後才缺證時停下；重試沿用修復結果，不再多修�
   });
   await run.execute();
   expect((await failure(run)).plain).toBe(reviewAmendPlain);
-  expect(run.counts).toEqual({ coded: 2, tested: 2, reviewed: 2, published: 0 });
+  expect(run.counts).toEqual({
+    coded: 2,
+    tested: 2,
+    reviewed: 2,
+    published: 0,
+  });
   await dashboardAction(run.task.id, "retry", run.task.version);
   await run.execute();
   expect((await run.reload()).status).toBe("ready");
-  expect(run.counts).toEqual({ coded: 2, tested: 3, reviewed: 3, published: 1 });
+  expect(run.counts).toEqual({
+    coded: 2,
+    tested: 3,
+    reviewed: 3,
+    published: 1,
+  });
   expect(run.published[0][0].content).toBe(
     Buffer.from("第 2 次修改").toString("base64"),
   );
@@ -288,7 +314,11 @@ it.each<[string, unknown, string[]]>([
   ],
   [
     "通過卻把檢查結論寫進 findings",
-    { ...reviewDecision(["未發現阻擋發布的缺陷"]), passed: true, blocker: "none" },
+    {
+      ...reviewDecision(["未發現阻擋發布的缺陷"]),
+      passed: true,
+      blocker: "none",
+    },
     ["仍列出", "未發現阻擋發布的缺陷"],
   ],
   [
@@ -342,11 +372,7 @@ it.each<[string, (response: PhaseResult) => PhaseResult, string]>([
   ["不是 JSON", (r) => ({ ...r, stdout: "工作完成" }), incomplete],
   ["被截斷", (r) => ({ ...r, stdout: r.stdout.slice(0, -5) }), incomplete],
   ["是空值", (r) => ({ ...r, stdout: "null" }), incomplete],
-  [
-    "沒有回執",
-    changeOutput(({ final }) => ({ final })),
-    incomplete,
-  ],
+  ["沒有回執", changeOutput(({ final }) => ({ final })), incomplete],
   [
     "回執不是文字",
     changeOutput((output) => ({ ...output, reviewProtocol: 2 })),

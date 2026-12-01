@@ -64,7 +64,11 @@ export async function reviewRun(opts: {
       workspace = [];
     },
     ...(opts.resumable !== false && {
-      async applyCandidate(_run: string, _image: string, files: CandidateFile[]) {
+      async applyCandidate(
+        _run: string,
+        _image: string,
+        files: CandidateFile[],
+      ) {
         workspace = files;
       },
     }),
@@ -87,7 +91,9 @@ export async function reviewRun(opts: {
         workspace = [
           {
             path: "src/stock.ts",
-            content: Buffer.from(`第 ${counts.coded} 次修改`).toString("base64"),
+            content: Buffer.from(`第 ${counts.coded} 次修改`).toString(
+              "base64",
+            ),
             mode: "100644",
           },
         ];
