@@ -1291,6 +1291,23 @@ it("驗證途中儲存庫遺失，在最後一次檢查後才提交仍不能重�
     await validation;
   }
 });
+it.each(["失敗", "補問"])("驗證途中原儲存庫遺失後馬上接回，晚到的%s不能再停用專案", async outcome => {
+  const s = await scenario();
+  const original = await db.one<Project>("SELECT * FROM projects");
+  s.github.archive = async () => {
+    await syncProjectRepos(db, { locateRepo: async () => null });
+    await syncProjectRepos(db, { locateRepo: async () => ({ id: 17, full_name: original.repo }) });
+    if (outcome === "補問") throw new NeedsProjectInput("範例專案如何執行測試？");
+    throw new Error("先前的驗證失敗");
+  };
+  const validating = s.execution.validate(original);
+  if (outcome === "補問") await validating;
+  else await expect(validating).rejects.toThrow("先前的驗證失敗");
+  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid,repo_missing_at,setup_input,validation_error FROM projects"))
+    .toEqual({ enabled: true, valid: true, repo_missing_at: null, setup_input: null, validation_error: null });
+  expect(await db.query("SELECT id FROM notifications WHERE kind='repo_found'")).toHaveLength(1);
+  expect(await db.query("SELECT id FROM notifications WHERE kind='project_input'")).toHaveLength(0);
+});
 it("沒有測試命令時驗證失敗、停用專案並依儲存庫建議命令", async () => {
   const s = await scenario();
   await db.query("UPDATE projects SET test_command=''");
