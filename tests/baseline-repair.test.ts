@@ -41,6 +41,7 @@ async function autoScenario(
   opts: {
     path?: string;
     additions?: string[];
+    previousContent?: string;
     keepSetup?: boolean;
     dotnet?: boolean;
     imageIds?: string[];
@@ -69,6 +70,7 @@ async function autoScenario(
     "UPDATE projects SET setup_mode='auto',validated_at=NULL,enabled=false,install_command='',test_command=''",
   );
   const github = new GitHub();
+  github.client = async () => { throw new Error("測試禁止呼叫外部 GitHub"); };
   if (opts.acceptance) await db.query("UPDATE tasks SET acceptance=jsonb_build_array($2::text) WHERE id=$1", [task.id,opts.acceptance]);
   let sha = "1111111aaaaaaaaa";
   github.base = async () => sha;
@@ -100,6 +102,7 @@ async function autoScenario(
   const content = (path: string) => Buffer.from(opts.dotnet
     ? path.endsWith(".cs") ? "using Xunit; public class ExampleTests { [Fact] public void Example() => Assert.Equal(4, 2 + 2); }" : "# 示範驗收說明"
     : "a");
+  const metadata = (bytes: Buffer) => ({bytes:bytes.length, mode:"100644", hash:createHash("sha256").update(bytes).digest("hex")});
   let workspaceChanged = false;
   let coded = 0,
     testCalls = 0,
@@ -154,7 +157,7 @@ async function autoScenario(
           ...ok,
           stdout: JSON.stringify({
             ...(opts.excludedProof ? { comparison: opts.excludedProof } : {}),
-            ...(workspaceChanged && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: null, after: { bytes: content(path).length, mode: "100644", hash: createHash("sha256").update(content(path)).digest("hex") } })) } : {}),
+            ...(workspaceChanged && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: opts.previousContent === undefined ? null : metadata(Buffer.from(opts.previousContent)), after: metadata(content(path)) })) } : {}),
             files: workspaceChanged && opts.additions ? opts.additions.map(path => ({ path, content: observations.length === opts.changedOnReview ? "Yg==" : content(path).toString("base64"), mode: "100644" })) : workspaceChanged
               ? [
                   {
@@ -277,11 +280,23 @@ it("核准條件要求提供逐項測試報告時，不可用兩次退出碼或�
   expect((await run.reload()).last_error).toContain("逐項報告");
 });
 
-it.each(["tests/Existing.test.ts", "tests/vitest.config.ts", "Directory.Build.props", "scripts/test.sh"])("兩次命令成功也不能僅靠退出碼採信更動 %s 的候選", async path => {
-  const run = await autoScenario([ok,ok,ok], { additions:[path], review:{passed:true,blocker:"none",evidenceBasis:"commandPair",findings:[],notes:[]} });
+it.each(["tests/ExampleTests.cs", "tests/vitest.config.ts", "Directory.Build.props", "scripts/test.sh"])("兩次命令成功也不能僅靠退出碼採信更動 %s 的候選", async path => {
+  const run = await autoScenario([ok,ok,ok], { additions:[path], previousContent:"既有內容", review:{passed:true,blocker:"none",evidenceBasis:"commandPair",findings:[],notes:[]} });
   await run.execution.execute(run.task.id);
   expect(run.observations[0]).toMatchObject({conclusion:null});
   expect(run.counts()).toMatchObject({published:0,coded:1});
+});
+
+it.each(["基底", "命令"])("設定指紋命中但%s不同時，先前的成功不能取代本次失敗", async change => {
+  const run = await autoScenario([ok, redBaseline], {keepSetup:true});
+  if (change === "基底") run.setSha("2222222bbbbbbbbb");
+  else await db.query("UPDATE projects SET setup_plan=jsonb_set(setup_plan,'{test}',to_jsonb($1::text))", ["npm run test:all"]);
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({testCalls:2,published:0,coded:0});
+  expect(run.commands.at(-1)).toBe(change === "基底" ? "npm test" : "npm run test:all");
+  const failure = parseFailure((await run.reload()).last_error);
+  expect(failure?.plain).toBe("還沒修改前，目標分支本身就建置或測試失敗");
+  expect(failure?.detail).toContain("StockTests");
 });
 
 it.each([true, false])("審查只要求重跑候選時，最多補證一次、審同一份候選且不修改程式（補證足夠：%s）", async sufficient => {
