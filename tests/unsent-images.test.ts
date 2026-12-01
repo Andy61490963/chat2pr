@@ -923,6 +923,47 @@ describe("按鈕回答後的純文字任務", () => {
     await memberAnswer(pending, "看板回答");
     expect(await approvals(task.id)).toEqual(held);
   });
+  it("執行已提出問題、儲存前專案確認才失效，不能用派工時的專案確認", async () => {
+    await send({ text: "測試專案：請查報表設定" });
+    await triage(fresh => [explicitQuery(fresh)]);
+    const task = await latestTask();
+    const client = await db.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const execution = run(task.id, { code: async () => {
+        await client.query("LOCK TABLE task_context_evidence IN ACCESS EXCLUSIVE MODE");
+      } }, ["查哪一月？"]);
+      try {
+        await vi.waitFor(async () => {
+          expect(await db.query("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT s.id,%'")).toHaveLength(1);
+        }, { timeout: 5000 });
+        await client.query(`UPDATE tasks SET project_routing=project_routing||'{"status":"uncertain"}' WHERE id=$1`, [task.id]);
+      } finally {
+        await client.query("COMMIT");
+        await execution;
+      }
+      expect(await latestTask()).toMatchObject({ status: "awaiting_approval", auto_continue_version: null, question: { text: "查哪一月？" } });
+    } finally {
+      client.release();
+    }
+  });
+  it("問題與新版許可寫進同一列更新，不能事後補寫", async () => {
+    await send({ text: "測試專案：請查報表設定" });
+    await triage(fresh => [explicitQuery(fresh)]);
+    const task = await latestTask();
+    await db.query(`CREATE FUNCTION check_input_update_324() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.auto_continue_version IS DISTINCT FROM NEW.version OR OLD.status <> 'running'
+        THEN RAISE EXCEPTION '補問與許可沒有一起寫入'; END IF; RETURN NULL; END $$`);
+    try {
+      await db.query(`CREATE TRIGGER check_input_update_324 AFTER UPDATE ON tasks FOR EACH ROW
+        WHEN (NEW.status='awaiting_approval' AND NEW.question->>'text' IS NOT NULL) EXECUTE FUNCTION check_input_update_324()`);
+      expect(await run(task.id, {}, ["查哪一月？"])).toMatchObject({ status: "awaiting_approval", code: 1 });
+      const pending = await latestTask();
+      expect(pending.auto_continue_version).toBe(pending.version);
+    } finally {
+      await db.query("DROP FUNCTION check_input_update_324() CASCADE");
+    }
+  });
   it.each(["編輯", "撤回", "到期", "換分支", "換專案", "解除綁定", "新增風險"] as const)(
     "查詢執行中補問後%s，保存看板回答但不再排程", async change => {
       await start("discord");
@@ -936,7 +977,7 @@ describe("按鈕回答後的純文字任務", () => {
       expect(pending.auto_continue_version).toBe(pending.version);
       const source = task.source_ids[0];
       if (change === "編輯") await ingestDiscord(db, { type: "update", channel, botId, id: source.replace(/^discord:/, ""), text: "修改範例報表", editedAt: new Date().toISOString() });
-      if (change === "撤回") await ingestDiscord(db, { type: "delete", channel, botId, id: source.replace(/^discord:/, "") });
+      if (change === "撤回") await ingestDiscord(db, { type: "delete", channel, id: source.replace(/^discord:/, "") });
       if (change === "到期") await db.query("UPDATE messages SET received_at=now()-interval '32 days' WHERE id=$1", [source]);
       if (change === "換分支") {
         vi.spyOn(GitHub.prototype, "base").mockResolvedValue("base-sha");
