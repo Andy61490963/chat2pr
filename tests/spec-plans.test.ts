@@ -1356,8 +1356,10 @@ it("完整存取專案的規劃經執行器送達容器建立邊界，只掛載�
   await db.query("UPDATE projects SET full_access=true WHERE id=$1",[target.projectId]);
   await db.query(`UPDATE settings SET value=value||'{"container_network":"open","code_downloads":true}'::jsonb`);
   const plan=await start((await seed(1)).source);
-  await withPlanningRunner(async ({phase, options, extraNetworks}) => {
+  await withPlanningRunner(async ({phase, options, extraNetworks,workerInputs}) => {
     await work(plan,()=>{throw new Error("不應呼叫模型")},false,undefined,false,phase);
+    expect(workerInputs).toHaveLength(1);
+    expect(JSON.parse(workerInputs[0])).toMatchObject({specPlan:true,query:true,open:false,packages:false});
     expect(options).toHaveLength(1);
     const [container] = options;
     expect(container.HostConfig?.Binds?.map(bind=>bind.slice(bind.indexOf(":")+1))).toEqual(["/workspace:ro","/baseline:ro"]);

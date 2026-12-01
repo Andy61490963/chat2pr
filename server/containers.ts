@@ -136,7 +136,7 @@ export class Containers {
   private creations = new Map<string, Set<Promise<Docker.Container>>>();
   private active = new Map<string, Set<ContainerDeadline>>();
   private provided = new Set<string>();
-  constructor(instance = instanceName()) {
+  constructor(instance = instanceName(), private readonly attachTransport = request) {
     this.instance = instanceName(instance);
     this.docker = new Docker(
       process.platform === "win32"
@@ -648,7 +648,7 @@ export class Containers {
         () =>
           input
             ? new Promise<Duplex>((resolve, reject) => {
-                const req = request({
+                const req = this.attachTransport({
                   socketPath:
                     process.platform === "win32"
                       ? "//./pipe/dockerDesktopLinuxEngine"

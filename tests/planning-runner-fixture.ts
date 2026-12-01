@@ -1,3 +1,6 @@
+import { EventEmitter } from "node:events";
+import { Duplex, type Writable } from "node:stream";
+import type { ClientRequest } from "node:http";
 import { vi } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import type Docker from "dockerode";
@@ -5,6 +8,7 @@ import { registerRunnerAuth } from "../server/runner-auth.js";
 import { Containers } from "../server/containers.js";
 
 interface CapturedRunner {
+  workerInputs: string[];
   options: Docker.ContainerCreateOptions[];
   extraNetworks: string[];
   phase(path: string, body: unknown): Promise<unknown>;
@@ -17,13 +21,43 @@ export async function withPlanningRunner(
   const servers: FastifyInstance[] = [];
   const options: Docker.ContainerCreateOptions[] = [];
   const extraNetworks: string[] = [];
+  const workerInputs: string[] = [];
+  let stream: Duplex;
+  let stdout: Writable;
+  function memoryAttach() {
+    stream = new Duplex({
+      read() {},
+      write(chunk, _encoding, done) {
+        workerInputs.push(chunk.toString());
+        done();
+      },
+    });
+    Object.assign(stream, { setTimeout() {} });
+    const req = Object.assign(new EventEmitter(), {
+      end() {
+        queueMicrotask(() => req.emit("upgrade", {}, stream, Buffer.alloc(0)));
+      },
+      destroy() {},
+      setTimeout() {},
+    });
+    return req as unknown as ClientRequest;
+  }
   const fakeDocker = {
+    modem: {
+      demuxStream(input: Duplex, output: Writable) {
+        stdout = output;
+        input.resume();
+      },
+    },
     async createContainer(input: Docker.ContainerCreateOptions) {
       options.push(input);
       return {
         id: "samplecontainer",
-        async attach() {
-          throw new Error("測試已收集建立參數");
+        async start() {},
+        async wait() {
+          stdout.write(JSON.stringify({ final: "{}" }));
+          stream.push(null);
+          return { StatusCode: 0 };
         },
       };
     },
@@ -51,7 +85,7 @@ export async function withPlanningRunner(
     ...(await importOriginal<typeof import("../server/containers.js")>()),
     Containers: class extends Containers {
       constructor() {
-        super("verify-plan303");
+        super("verify-plan303", memoryAttach);
         this.docker = fakeDocker as unknown as Docker;
       }
       override async ready() {
@@ -85,6 +119,7 @@ export async function withPlanningRunner(
   try {
     await import("../server/runner-main.js");
     await check({
+      workerInputs,
       options,
       extraNetworks,
       async phase(path, body) {
