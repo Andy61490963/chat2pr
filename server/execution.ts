@@ -127,6 +127,7 @@ const toolHint = (output: string) =>
 /** 專案 validation_error 裡，白話說明與原始輸出摘要之間的分隔行。 */
 export const validationOutputMark = "\n\n--- 原始輸出摘要 ---\n";
 
+const reviewTextLimit = 6000;
 const reviewProtocol = "review-checks-v1";
 
 class ReviewBlocked extends AppError {
@@ -2178,7 +2179,7 @@ ${querySummary(answer)}`,
           );
         }
         report = project.test_command.trim()
-          ? redact(`${test.stdout}\n${test.stderr}`).slice(-6000)
+          ? redact(`${test.stdout}\n${test.stderr}`).slice(-reviewTextLimit)
           : "此專案未設定測試命令，未執行自動測試；以 Codex 自行驗證與獨立審查為準。";
         if (setup?.plan.verification === "build")
           report = `僅執行建置檢查，未執行自動測試。\n${report}`;
@@ -2239,9 +2240,14 @@ ${querySummary(answer)}`,
               collectExclude,
             },
           };
+          const legacyKey = createHash("sha256").update(JSON.stringify([task.version,task.base_sha,candidateKey(files)])).digest("hex");
+          const key = createHash("sha256").update(JSON.stringify([legacyKey,testCommand,project.config_version])).digest("hex");
+          const priorSql = "SELECT 1 FROM audit WHERE task_id=$1 AND kind='candidate_replay' AND detail IN ($2,$3) LIMIT 1";
           const blocked = (detail:string, action="請補充需求，調整驗收方式後重新送審；原樣重試不能補足這份證據", phase="review") =>
             new ReviewBlocked({category:"system",plain:reviewAmendPlain,action,group:"請管理者核對未發布的原因並補充需求",detail:redact(scrub(detail))},phase);
-          const invalid = (detail:string) => new ReviewBlocked({category:"system",plain:reviewRetryPlain,
+          const invalid = async (detail:string) => await this.db.one(priorSql,[task.id,key,legacyKey])
+            ? blocked(detail, "請核對兩次審查紀錄，補充尚待查核的項目後重新送審；同一候選已安排過補測")
+            : new ReviewBlocked({category:"system",plain:reviewRetryPlain,
             action:"請核對執行器版本與審查紀錄，修正後重試會重新驗證保留的候選",group:"審查判決無效，請管理者核對",detail});
           const reviewCandidate = async (replay?: { exitCode: number; imageId: string }, items?:ReturnType<typeof reviewItems>) => {
             const review = await phase("review", replay ? {
@@ -2257,21 +2263,18 @@ ${querySummary(answer)}`,
               if (!verdict) throw blocked("補測後的逐項判決無效、漏項或矛盾，不能確認先前意見已排除",
                 "請核對兩次審查紀錄，將尚待查核的項目補充到需求後重新送審");
             } else if (!reviewFormat.safeParse(verdict).success)
-              throw invalid("審查結果格式不符：必要欄位、欄位型別或判決選項不符合執行器規格");
+              throw await invalid("審查結果格式不符：必要欄位、欄位型別或判決選項不符合執行器規格");
             if (verdict.evidenceRequest !== undefined && verdict.evidenceRequest !== "none" &&
                 (verdict.passed || verdict.blocker !== "evidence" || !["candidateReplay", "unavailable"].includes(verdict.evidenceRequest)))
-              throw new ReviewBlocked({ category: "system", plain: "補證要求與審查判決不一致，未發布", action: "請管理者核對審查判決與缺少的證據，再接續驗證已保留的候選", group: "審查判決不一致，請管理者核對紀錄", detail: "非阻擋的判決不應同時要求補證，或補證種類無法辨識" });
+              throw await invalid("補證要求與審查判決不一致：通過或退回修改時不可同時要求補證");
             return verdict;
           };
           let result = await reviewCandidate();
-          const legacyKey = createHash("sha256").update(JSON.stringify([task.version,task.base_sha,candidateKey(files)])).digest("hex");
-          const key = createHash("sha256").update(JSON.stringify([legacyKey,testCommand,project.config_version])).digest("hex");
-          const priorSql = "SELECT 1 FROM audit WHERE task_id=$1 AND kind='candidate_replay' AND detail IN ($2,$3) LIMIT 1";
           let rechecked = false;
           if (result?.passed === false && result.blocker === "evidence" && result.evidenceRequest === "candidateReplay" &&
               project.test_command.trim() && test.imageId && /^sha256:[0-9a-f]{64}$/.test(test.imageId)) {
             const items=reviewItems(result.findings,result.notes,value=>redact(scrub(value)));
-            if (Buffer.byteLength(JSON.stringify(items))>6000) throw blocked("第一次審查意見過長，無法完整交給補測後審查；未截斷或發布");
+            if (JSON.stringify(items).length > reviewTextLimit) throw blocked("第一次審查意見過長，無法完整交給補測後審查；未截斷或發布");
             const claimReplay = () => this.db.transaction(async client => {
               const owner = await client.query("SELECT id FROM tasks WHERE id=$1 AND version=$2 AND approved_version=version AND status='reviewing' FOR UPDATE", [task.id, task.version]);
               if (!owner.rowCount) throw new AppError(409, "任務版本或狀態已改變，未補證");
@@ -2301,7 +2304,7 @@ ${querySummary(answer)}`,
             const replayLimit = rechecked && result.evidenceRequest === "candidateReplay"
               ? "已完成一次補測，不能再派送相同候選的相同命令" : undefined;
             const detail = [...new Set([unsupported?.detail,replayLimit,...result.findings,...(result.notes??[])].filter(Boolean).map(value=>redact(scrub(value.trim()))).filter(Boolean))].join("\n");
-            if (unsupported?.invalid) throw invalid(detail);
+            if (unsupported?.invalid) throw await invalid(detail);
             throw blocked(detail || "審查未說明缺少哪一項證據，無法確認驗收條件",
               result.evidenceBasis==="individualCases" ? "目前系統無法提供逐項報告；請補充需求並調整這項驗收條件，或自行驗收" : undefined);
           }
@@ -2312,10 +2315,7 @@ ${querySummary(answer)}`,
             (result.blocker === "none" && result.passed === true) ||
             (result.blocker === "change" && result.passed === false && verdict.findings.length > 0)
           ))) {
-            throw new ReviewBlocked({
-              category: "system", plain: "審查結果與阻擋原因不一致，未發布",
-              action: "請管理者核對審查紀錄後重試", group: "請管理者確認審查結果後接續驗證", detail: "",
-            });
+            throw await invalid("審查結果與阻擋原因不一致，未發布");
           }
           reviewNotes = verdict.notes;
           systemNotes = ["commandPair", "selectionReviewed"].includes(result.evidenceBasis) && verdict.passed
