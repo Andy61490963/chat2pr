@@ -57,6 +57,22 @@ it("舊服務或退版服務呼叫新映像時，部署冒煙不得取得審查�
   expect(record).not.toHaveBeenCalled();
 });
 
+it.each([true,false])("部署期間服務以工作程式回覆核對審查協定，映像已更新為 %s",async current=>{
+  const {HttpRunner}=await import("../server/execution.js");
+  const {deployRevision}=await import("../scripts/lib/deploy-plan.mjs");
+  const response={exitCode:0,stdout:JSON.stringify({
+    ...(current?{reviewProtocol:"review-checks-v1"}:{}),final:JSON.stringify({passed:true,findings:[]}),
+  })};
+  const runner=new HttpRunner(()=>"ExampleRunner",async()=>({status:200,body:JSON.stringify(response)}));
+  const record=vi.fn();
+  const deployment=deployRevision({target:"a".repeat(40),recorded:"b".repeat(40),force:false,
+    current:async()=>false,clear:vi.fn(),apply:vi.fn(),record,
+    smoke:async()=>{ await runner.call("phase",{phase:"review",job:{review:true,reviewProtocol:"review-checks-v1"}}); },
+  });
+  if(current){await deployment;expect(record).toHaveBeenCalledOnce();}
+  else{await expect(deployment).rejects.toThrow("審查協定版本不相容");expect(record).not.toHaveBeenCalled();}
+});
+
 it("第一次與補測後審查依不同格式回覆，所有規則都在專案內容之前",async()=>{
   const path="../worker/review-prompt.mjs";
   const {reviewPrompt,reviewSchema,replaySchema}=await import(path);
