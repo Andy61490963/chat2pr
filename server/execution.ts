@@ -2276,9 +2276,10 @@ ${querySummary(answer)}`,
               action: "請管理者核對審查紀錄後重試", group: "請管理者確認審查結果後接續驗證", detail: "",
             });
           }
-          reviewNotes = result.evidenceBasis === "commandPair" && verdict.passed
+          reviewNotes = ["commandPair", "selectionReviewed"].includes(result.evidenceBasis) && verdict.passed
             ? [...new Set([
-                ...(reviewInput.job.testObservation?.conclusion ? [] : [test.exitCode === 0 && project.test_command.trim()
+                ...(result.evidenceBasis === "selectionReviewed" && reviewInput.job.testObservation?.conclusion
+                  ? ["已核對新增內容的測試選取與執行，沒有觀察到既有測試由通過變成失敗"] : [test.exitCode === 0 && project.test_command.trim()
                   ? "候選命令成功；現有觀測不能證明既有測試未受影響"
                   : "未取得完整測試命令比對，不能證明既有測試未受影響"]),
                 "未取得逐項報告，略過項目是否相同仍待人工確認", ...verdict.notes])]

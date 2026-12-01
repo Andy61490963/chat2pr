@@ -10,11 +10,10 @@ export function comparisonConclusion(
       !Array.isArray(manifest) || manifest.length !== files.length || !files.length) return null;
   const allowed = files.every((file, index) => {
     const entry = manifest[index];
-    if (entry?.path !== file.path || entry.before !== null || entry.after?.mode !== "100644" ||
-        file.mode !== "100644" || file.content === null || /(?:^|\/)AGENTS\.md$/i.test(file.path)) return false;
-    return /^(?:docs\/.+\.md|tests?\/.+Tests?\.cs)$/i.test(file.path);
+    return entry?.path === file.path && entry.before === null && entry.after?.mode === "100644" &&
+      file.mode === "100644" && file.content !== null;
   });
-  return allowed ? "沒有觀察到既有測試由通過變成失敗" : null;
+  return allowed ? "兩邊完整命令成功，差異僅新增一般檔案" : null;
 }
 
 export function unsupportedComparison(basis: unknown, passed: boolean, request: unknown, findings: unknown[], acceptance: string[]) {
@@ -25,6 +24,6 @@ export function unsupportedComparison(basis: unknown, passed: boolean, request: 
       return "逐項測試判決沒有對應的驗收條件，請核對審查紀錄與核准內容";
     return `驗收條件「${criterion}」要求既有測試的逐項結果；系統未取得逐項報告`;
   }
-  if (basis !== undefined && basis !== "none" && basis !== "commandPair") return "審查使用了系統無法核對的測試依據";
+  if (basis !== undefined && basis !== "none" && basis !== "commandPair" && basis !== "selectionReviewed") return "審查使用了系統無法核對的測試依據";
   return null;
 }
