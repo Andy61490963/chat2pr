@@ -2224,7 +2224,10 @@ ${querySummary(answer)}`,
             if (review.exitCode !== 0)
               throw new Error(`獨立審查失敗：${redact(review.stderr).slice(-4000)}`);
             await stable();
-            return JSON.parse(JSON.parse(review.stdout).final);
+            const verdict = JSON.parse(JSON.parse(review.stdout).final);
+            if (typeof verdict?.passed !== "boolean" || !Array.isArray(verdict.findings))
+              throw new ReviewBlocked({ category: "system", plain: "審查沒有回傳有效判決，未發布", action: "請核對審查紀錄及執行器版本，再接續驗證已保留的候選", group: "審查結果不完整，請管理者核對紀錄", detail: "缺少通過或退回判決，或問題清單格式不符" });
+            return verdict;
           };
           let result = await reviewCandidate();
           if (result?.passed === false && result.blocker === "evidence" && result.evidenceRequest === "candidateReplay" &&
