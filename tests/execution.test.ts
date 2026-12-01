@@ -24,6 +24,8 @@ import {
 } from "../server/execution.js";
 import { GitHub, BranchUnavailable } from "../server/github.js";
 import { Line } from "../server/line.js";
+import { dashboardAlerts } from "../server/dashboard-alerts.js";
+import { prepareDigest } from "../server/line-private.js";
 import { Budget } from "../server/budget.js";
 import { Tasks } from "../server/tasks.js";
 import { recoverInterrupted, startJobs } from "../server/jobs.js";
@@ -1033,6 +1035,27 @@ it("原先有風險理由也不代表核准所有敏感檔案", async () => {
   expect(task.pending_paths).toEqual(["server/auth.ts"]);
   expect(s.counts().published).toBe(0);
 });
+it.each([false, true])("敏感候選升版後，鈴鐺與私訊保留待核准的通知（舊鍵：%s）", async (legacy) => {
+  const run = await scenario();
+  run.change({ sensitive: true });
+  await run.execution.execute(run.task.id);
+  const task = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [run.task.id]);
+  expect(task.status).toBe("awaiting_approval");
+  const notice = await db.one<{ id: string; dedupe_key: string }>(
+    "SELECT id,dedupe_key FROM notifications WHERE task_id=$1 AND kind='risk'", [task.id],
+  );
+  if (legacy) {
+    await db.query("UPDATE notifications SET dedupe_key=$2 WHERE id=$1", [notice.id, `risk:${task.id}:${run.task.version}`]);
+  } else {
+    expect(notice.dedupe_key).toBe(`risk:${task.id}:${task.version}`);
+  }
+  expect(await dashboardAlerts(db, true)).toContainEqual(expect.objectContaining({ id: notice.id, disposition: "inbox" }));
+  expect((await prepareDigest(db, "action"))?.itemIds).toContain(notice.id);
+  await dashboardAction(task.id, "approve", task.version);
+  expect(await dashboardAlerts(db, true)).toContainEqual(expect.objectContaining({ id: notice.id, disposition: "resolved" }));
+  expect((await prepareDigest(db, "action"))?.itemIds ?? []).not.toContain(notice.id);
+});
+
 it("安裝與基底測試都通過後才自動啟用專案，清除舊錯誤", async () => {
   const s = await scenario();
   await db.query(
