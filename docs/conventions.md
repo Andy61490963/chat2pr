@@ -44,6 +44,8 @@ UI 改動先讀 [`src/AGENTS.md`](../src/AGENTS.md)，以便重用已有元件�
 
 獨立審查的證據欄位同時涉及 `server/execution.ts`、`server/test-comparison.ts` 與 `worker/review-prompt.mjs`。修改時用 `tests/baseline-repair.test.ts` 確認審查實際收到哪些系統觀測，以及管理者看到的限制。設定快取不是執行紀錄；工作區的檔案與日誌不是系統取得的逐項報告。
 
+一般執行測試的審查替身使用 `tests/review-fixture.ts` 的完整六欄判決，並與工作映像的判決格式核對。只有驗證相容性或無效輸入的案例才刻意缺欄。補證次數跟著候選，時限跟著當次執行：登記後若系統能確定尚未派送就逾時，保留未派送紀錄，不消耗次數；若程序中斷而不能確定是否已派送，就不再自動補送。
+
 測試一般審查流程用 `tests/review-fixture.ts` 的完整判決；欄位與工作映像的 `reviewSchema.required` 一起核對。測試不完整或舊版判決時才刻意缺欄。證據範圍取自系統觀測與完整差異，不用檔名白名單，也不用業務需求裡的關鍵字代替審查判斷。
 
 群組判讀失敗時，從能確認原因的邊界填入 `shared/triage-diagnostic.ts` 的固定類別和批次數量。`groups.triage_recent` 與 `triage_last_stop` 只供管理者讀取；調整群組回應欄位時要一起核對 `/api/state` 的成員投影。原因是群組清單同時提供給一般成員，服務最近一次讀數也可能來自其他群組。訊息、檔名、提示、模型輸出與例外文字都不能拿來回填原因。
