@@ -1,3 +1,5 @@
+import { subscriptionLimits } from "./subscription-broker.js";
+import { imageByteLimit } from "./image-content.js";
 import { createHash } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -11,7 +13,7 @@ import type { Project, Task } from "../shared/types.js";
 import { requireAdmin } from "./auth.js";
 import type { Database, DbClient } from "./db.js";
 import { BranchUnavailable, GitHub } from "./github.js";
-import { ImagesBlocked, requireUsableImages, saveTaskImageRefs } from "./image-context.js";
+import { ImagesBlocked, getTaskImages, imageLimits, saveTaskImageRefs } from "./image-context.js";
 import { AppError, redact } from "./policy.js";
 import { saveProjectConfirmation } from "./project-routing.js";
 import { checkBatches, coverage, readDraft, stepKey } from "./spec-plan-draft.js";
@@ -19,6 +21,8 @@ import { planSources, type SourceSnapshot } from "./spec-plan-sources.js";
 import { modelFailure, TriageFailure } from "./triage-diagnostic.js";
 import { triageReason } from "../shared/triage-diagnostic.js";
 import { TargetBranch } from "./task-branch.js";
+
+const instructionBytes = 4 * 1024;
 
 const id = z.uuid("請重新選取項目");
 const version = z.number("請提供目前版本").int().positive();
@@ -277,7 +281,7 @@ export class SpecPlans {
   private async enqueue(c: DbClient, p: Stored, input: Inputs, actor: string) {
     const prompt = JSON.stringify({items: input.items, sources: input.sources, baseCommit: p.base_sha});
     // 以結構化輸出的 64 KiB 作為保守文字預算，保留 4 KiB 給工作指示。
-    if (Buffer.byteLength(prompt) > 60 * 1024)
+    if (Buffer.byteLength(prompt) + instructionBytes > 64 * 1024)
       throw conflict("完整規格超過規劃文字上限（60 KiB），請將規格拆成獨立需求再規劃。");
     await c.query(
       "INSERT INTO spec_plan_claims(item_id,plan_id) SELECT unnest($1::uuid[]),$2",
@@ -298,7 +302,13 @@ export class SpecPlans {
       )
     ).rows[0];
     await saveTaskImageRefs(c, work, input.referencedImages);
-    await requireUsableImages(c, work);
+    const images = await getTaskImages(this.db, work.id, work.version, c);
+    const sizes = images.map(image => Buffer.byteLength(image.data, "base64"));
+    if (sizes.some(size => size > imageByteLimit) || sizes.reduce((total, size) => total + size, 0) > imageLimits.bytes)
+      throw conflict("轉換後圖片超過單張 10 MiB 或合計 30 MiB 上限，請縮小圖片並重新送出。");
+    const requestBytes = Buffer.byteLength(JSON.stringify({prompt, images})) + instructionBytes;
+    if (requestBytes > subscriptionLimits.requestBytes)
+      throw conflict("規格與圖片合計超過模型請求大小上限，請拆分規格或縮小圖片再規劃。");
     if (input.detail) throw conflict(input.detail);
     await saveProjectConfirmation(c, work, "manual", actor);
     await c.query("UPDATE spec_plans SET work_id=$2 WHERE id=$1", [

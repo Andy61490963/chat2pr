@@ -1,3 +1,4 @@
+import { subscriptionLimits } from "../server/subscription-broker.js";
 import { randomUUID, createHash } from "node:crypto";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buildApp } from "../server/app.js";
@@ -1484,4 +1485,21 @@ it.each(["規劃較早","一般較早","只有規劃","一般對照"])('排隊�
   }
   await notifyQueueWaits(db,1);
   expect(await db.query("SELECT task_id FROM notifications WHERE kind='group_waiting'")).toEqual(memberId?[{task_id:memberId}]:[]);
+});
+it('規劃預檢以轉換後圖片及完整請求計算，超量就保留清單',async()=>{
+  const list=await seed(1);
+  const image=await sharp({create:{width:1,height:1,channels:3,background:'white'}}).gif().toBuffer();
+  const ref={id:'samplegif',hash:createHash('sha256').update(image).digest('hex'),origin:'direct'};
+  await db.query("INSERT INTO messages(id,group_id,type,image,image_mime) VALUES($1,'group-a','image',$2,'image/gif')",[ref.id,image]);
+  await db.query('UPDATE pick_lists SET items=$2 WHERE id=$1',[list.id,JSON.stringify(list.items.map(item=>({...item,source_ids:[...item.source_ids,ref.id],images:[ref]})))]);
+
+  const original=subscriptionLimits.requestBytes;
+  try {
+    subscriptionLimits.requestBytes=4096;
+    const response=await create(list.source);
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toMatch(/請求.*上限.*拆/);
+    expect(await db.query('SELECT id FROM runs')).toEqual([]);
+    expect(await db.query('SELECT id FROM tasks')).toEqual([]);
+  } finally {subscriptionLimits.requestBytes=original;}
 });
