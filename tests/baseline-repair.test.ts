@@ -297,7 +297,7 @@ it.each(["已排除","仍有缺陷","未確認","漏項","重複","多餘","格�
 });
 
 it("證據原因在備註或包含逾時，仍指向補充需求而不是接續或最久階段",async()=>{
-  const run=await autoScenario([ok,ok,ok],{acceptance:"提供既有測試的 個別結果",review:{passed:false,blocker:"evidence",evidenceBasis:"individualCases",evidenceRequest:"unavailable",findings:["需要報告"," 提供既有測試的\n個別結果 "],notes:["需要報告","外部驗證逾時","postgresql://admin:ExamplePassword@localhost/demo"]}});
+  const run=await autoScenario([ok,ok,ok],{acceptance:"提供既有測試的 個別結果",review:{passed:false,blocker:"evidence",evidenceBasis:"individualCases",evidenceRequest:"unavailable",findings:["需要報告", "驗收條件：提供既有測試的\n個別結果（尚缺報告）"],notes:["需要報告","外部驗證逾時","postgresql://admin:ExamplePassword@localhost/demo"]}});
   await run.execution.execute(run.task.id);
   const error=(await run.reload()).last_error;
   const parsed=parseFailure(error);
@@ -306,7 +306,9 @@ it("證據原因在備註或包含逾時，仍指向補充需求而不是接續�
   expect(parsed?.action).toContain("自行驗收");
   expect(error).not.toContain("ExamplePassword");
   expect(error).not.toContain("用掉最多時間");
-  expect(primaryFix(parsed)).toEqual({kind:"amend"});
+  expect((await run.reload()).status).toBe("failed");
+  expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='auto_resume'",[run.task.id])).toHaveLength(0);
+  expect(primaryFix(parsed)).toEqual({kind:"amend",reviewEvidence:true});
   await dashboardAction(run.task.id,"amend",run.task.version,{summary:"改由人工核對報告",acceptance:["可匯出報告"]});
   expect(await run.reload()).toMatchObject({status:"awaiting_approval",version:run.task.version+1});
 });
@@ -331,7 +333,7 @@ it("只有候選成功的結論不能冒充逐檔比對，系統限制與十項�
   const body=run.publishedReport();
   expect(body).toContain("系統觀測限制");
   expect(body).not.toContain("沒有觀察到既有測試由通過變成失敗");
-  for(const item of notes) expect(body).toContain("- [ ] "+item+"\n".trimEnd());
+  expect(body.split("\n").filter(line=>line.startsWith("- [ ] "))).toEqual(notes.map(item=>"- [ ] "+item));
   expect(body.indexOf("不能證明既有測試未受影響")).toBeLessThan(body.indexOf("審查員認為"));
 });
 
@@ -455,7 +457,7 @@ it.each([true, false])("審查只要求重跑候選時，最多補證一次、�
     reviewObservation: observation => {
       const replay = (observation as { replay?: { exitCode: number } })?.replay;
       return sufficient && replay?.exitCode === 0
-        ? { passed: true, blocker: "none", findings: [], notes: [] }
+        ? { ...reviewDecision(), checks:[{id:1,status:"resolved",reason:"複驗通過"}] }
         : { passed: false, blocker: "evidence", evidenceRequest: "candidateReplay", findings: ["需確認同一候選能再次通過相同命令"], notes: [] };
     },
   });
@@ -469,7 +471,7 @@ it.each([true, false])("審查只要求重跑候選時，最多補證一次、�
 it("補證後重新審查期間候選內容改變，不能發布或接續這個候選", async () => {
   const run = await autoScenario([ok, ok, ok, ok], { additions: ["docs/example.md"], changedOnReview: 2,
     reviewObservation: observation => (observation as { replay?: unknown }).replay
-      ? { passed:true, blocker:"none", findings:[], notes:[] }
+      ? {...reviewDecision(),checks:[{id:1,status:"resolved",reason:"複驗通過"}]}
       : { passed:false, blocker:"evidence", evidenceRequest:"candidateReplay", findings:["需複驗"], notes:[] },
   });
   await run.execution.execute(run.task.id);
@@ -489,6 +491,35 @@ it("已領取的候選補證在重新派工與兩個執行器競爭時仍只執�
   expect(run.observations).toHaveLength(3);
   expect(run.counts()).toMatchObject({coded:1, published:0, testCalls:6});
   expect(await db.query("SELECT kind FROM audit WHERE task_id=$1 AND kind='candidate_replay'", [run.task.id])).toEqual([{kind:"candidate_replay"}]);
+});
+
+it.each(["已登記","未派送","命令已改","設定已改","只有映像重建","登記後中斷"])("升級或重啟後依候選、命令與設定辨認補測：%s",async history=>{
+  const decision={passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["需要複驗"],notes:[]};
+  const run=await autoScenario(Array(5).fill(ok),{keepSetup:true,resumable:true,reviewObservation:(_obs,previous)=>previous
+    ? {...reviewDecision(),checks:[{id:1,status:"resolved",reason:"候選已複驗"}]} : decision});
+  const project=await db.one<Project>("SELECT * FROM projects WHERE id=$1",[run.task.project_id]);
+  const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const candidate=JSON.stringify([["src/stock.ts","YQ==","100644"]]);
+  const legacy=digest([run.task.version,"1111111aaaaaaaaa",candidate]);
+  const old=["已登記","未派送"].includes(history);
+  const command=history==="命令已改"?"npm run old":project.test_command;
+  const config=project.config_version+(history==="設定已改"?1:0);
+  const receipt=old?legacy:digest([legacy,command,config]);
+  await db.audit(run.task.id,history==="未派送"?"candidate_replay_not_started":"candidate_replay",receipt);
+  const app=await buildApp(db);
+  try {
+    const headers=await session();
+    for(const url of ["/api/state?activity=80",`/api/tasks/${run.task.id}`]){
+      const response=await app.inject({url,headers});
+      expect(response.statusCode).toBe(200);
+      expect(response.body).not.toContain(receipt);
+      expect(response.body).toContain(history==="未派送"?"本次補測未派送":"單次補測");
+    }
+  } finally {await app.close();}
+  await run.execution.execute(run.task.id);
+  const available=["未派送","命令已改","設定已改"].includes(history);
+  expect(run.counts()).toMatchObject({coded:1,testCalls:available?3:2,published:available?1:0});
+  if(!available)expect((await run.reload()).last_error).toContain("已安排過補證");
 });
 
 it("審查指出缺少可信基底證據時，不發布也不花掉程式修復次數", async () => {
@@ -524,7 +555,7 @@ it.each([500, 120000])("補證剩餘 %i 毫秒時，不啟動超出剩餘時間�
         }
       },
       reviewObservation: observation => (observation as {replay?:unknown}).replay
-        ? {passed:true,blocker:"none",findings:[],notes:[]}
+        ? {...reviewDecision(),checks:[{id:1,status:"resolved",reason:"複驗通過"}]}
         : {passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["需要複驗"],notes:[]},
     });
     await run.execution.execute(run.task.id);
@@ -582,7 +613,7 @@ it.each([false, true])("固定時鐘記錄安裝、基底、修改、測試及�
       },
       reviewObservation: () => (++reviews === 1 && replayNeeded)
         ? {passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["需要複驗"],notes:[]}
-        : {passed:true,blocker:"none",findings:[],notes:[]},
+        : {...reviewDecision(),...(replayNeeded ? {checks:[{id:1,status:"resolved",reason:"複驗通過"}]} : {})},
     });
     await db.query("UPDATE settings SET value=jsonb_set(value,'{task_minutes}','30')");
     tracking = true;
@@ -622,7 +653,7 @@ it("審查逾時後系統接續，同一候選可用當次剩餘時間補證", a
     const run = await autoScenario(Array(8).fill(ok), {resumable:true, additions:["docs/example.md"],
       phaseStarted: phase => { if (!restarted && phase === "review") throw new AppError(408, "執行超過時間限制"); },
       reviewObservation: observation => (observation as {replay?:unknown}).replay
-        ? {passed:true,blocker:"none",findings:[],notes:[]}
+        ? {...reviewDecision(),checks:[{id:1,status:"resolved",reason:"複驗通過"}]}
         : {passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["缺少同一候選的複驗"],notes:[]},
     });
     await db.query("UPDATE settings SET value=jsonb_set(value,'{task_minutes}','30')");
@@ -918,6 +949,7 @@ it.each(modes)("修復任務可在紅基底開始，記下已知失敗清單；�
   const done = await s.reload(repair.id);
   expect(done.status).toBe("ready");
   expect(s.counts()).toMatchObject({ coded: 1, published: 1 });
+  expect(s.observations.at(-1)).toMatchObject({baselineStatus:"failed",baselineExitCode:1,conclusion:null});
   const prompt = JSON.parse(s.counts().prompt);
   expect(prompt.baselineRepair.knownFailures).toContain(
     "Demo.Shop.Tests.StockTests.Release_ShouldUnlock",

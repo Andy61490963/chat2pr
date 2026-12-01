@@ -100,7 +100,8 @@ import {
   excludedSummary,
   type ExcludedSummary,
 } from "../shared/build-output.js";
-import { clip, failureSummary, prReport, reviewFormat, reviewVerdict } from "./pr-body.js";
+import { clip, failureSummary, prReport, reviewFormat, reviewVerdict, reviewItems, reconcileReview } from "./pr-body.js";
+import { reviewAmendPlain, reviewRetryPlain } from "../shared/failure-text.js";
 import { noChangeInstruction, noChangeResult } from "./change-result.js";
 import { threadHistory } from "./followup.js";
 import { ENVIRONMENT_EXIT, environmentFailure, sqlServerTestCommand } from "./sqlserver-test.js";
@@ -127,7 +128,7 @@ const toolHint = (output: string) =>
 export const validationOutputMark = "\n\n--- 原始輸出摘要 ---\n";
 
 class ReviewBlocked extends AppError {
-  constructor(readonly explanation: FailureExplanation) {
+  constructor(readonly explanation: FailureExplanation, readonly phase = "review") {
     super(422, `${explanation.plain}。${explanation.action}。${explanation.detail}`);
   }
 }
@@ -1467,11 +1468,12 @@ export class Execution {
           [runId, name, ["code", "review"].includes(name)],
         );
         const markNotDispatched = await beforeDispatch?.();
-        const phaseTimeoutMs = deadline - Date.now();
-        if (beforeDispatch && phaseTimeoutMs < 1000) {
+        const remainingMs = deadline - Date.now();
+        if (beforeDispatch && remainingMs < 1000) {
           await markNotDispatched?.();
           throw new AppError(408, `任務超過 ${s.task_minutes} 分鐘限制`);
         }
+        const phaseTimeoutMs = Math.max(1000, remainingMs);
         const started = new Date();
         const pendingPhase = this.runner.call<PhaseResult>(
             "phase",
@@ -1479,7 +1481,7 @@ export class Execution {
               runId,
               image: project.image,
               phase: name,
-              timeoutMs: Math.max(1000, phaseTimeoutMs),
+              timeoutMs: phaseTimeoutMs,
               // 管理者選擇完全開放（或專案開啟完全存取）時，開發、測試、審查容器可直接連網際網路與公司內網。
               open: s.container_network === "open" || full,
               ...(full
@@ -1827,6 +1829,7 @@ export class Execution {
         }
       }
       let reviewNotes: string[] = [];
+      let systemNotes: string[] = [];
       let verificationScope: RunVerificationScope | null = null;
       let excluded: ExcludedSummary | undefined;
       let feedback = resume?.feedback ?? "",
@@ -2180,6 +2183,7 @@ ${querySummary(answer)}`,
         await stable();
         let findings: string[] = [];
         reviewNotes = [];
+        systemNotes = [];
         if (test.exitCode === 0) {
           const reviewInput = {
             ...(project.test_command.trim() && setup?.plan.verification !== "build"
@@ -2192,8 +2196,9 @@ ${querySummary(answer)}`,
             job: {
               ...job,
               review: true,
+              reviewProtocol: "review-checks-v1",
               testReport: report,
-              testObservation: project.test_command.trim() ? {
+              testObservation: {
                 runId, projectId: project.id, configVersion: project.config_version,
                 environment: { network: s.container_network, fullAccess: full, providedSnapshot: hasSnapshot },
                 baseSha: task.base_sha,
@@ -2207,8 +2212,8 @@ ${querySummary(answer)}`,
                 limitation: "僅比對同次執行的命令退出碼；仍須逐檔審查新增內容沒有改變測試選取或執行。未取得逐項報告，不證明略過項目相同。",
                 baselineExitCode,
                 baselineStatus: baselineExitCode === null ? "not_run" : baselineExitCode === 0 ? "passed" : "failed",
-                candidateExitCode: test.exitCode,
-              } : null,
+                candidateExitCode: project.test_command.trim() ? test.exitCode : null,
+              },
               diff: changes.diff,
               diffTruncated: changes.diffTruncated,
               diffBytes: changes.diffBytes,
@@ -2216,59 +2221,72 @@ ${querySummary(answer)}`,
               collectExclude,
             },
           };
-          const reviewCandidate = async (replay?: { exitCode: number; imageId: string }) => {
+          const blocked = (detail:string, action="請補充需求，調整驗收方式後重新送審；原樣重試不能補足這份證據", phase="review") =>
+            new ReviewBlocked({category:"system",plain:reviewAmendPlain,action,group:"請管理者核對未發布的原因並補充需求",detail:redact(scrub(detail))},phase);
+          const invalid = (detail:string) => new ReviewBlocked({category:"system",plain:reviewRetryPlain,
+            action:"請核對執行器版本與審查紀錄，修正後重試會重新驗證保留的候選",group:"審查判決無效，請管理者核對",detail});
+          const reviewCandidate = async (replay?: { exitCode: number; imageId: string }, items?:ReturnType<typeof reviewItems>) => {
             const review = await phase("review", replay ? {
-              ...reviewInput, job: { ...reviewInput.job, testObservation: { ...reviewInput.job.testObservation, replay } },
+              ...reviewInput, job: { ...reviewInput.job, priorReview:items, testObservation: { ...reviewInput.job.testObservation, replay } },
             } : reviewInput);
             if (review.exitCode !== 0)
               throw new Error(`獨立審查失敗：${redact(review.stderr).slice(-4000)}`);
             await stable();
-            const verdict = JSON.parse(JSON.parse(review.stdout).final);
-            if (!reviewFormat.safeParse(verdict).success)
-              throw new ReviewBlocked({ category: "system", plain: "審查沒有回傳有效判決，未發布", action: "請核對審查紀錄及執行器版本，再接續驗證已保留的候選", group: "審查結果格式不符，請管理者核對紀錄", detail: "必要欄位、欄位型別或判決選項不符合執行器規格" });
+            let verdict;
+            try { verdict = JSON.parse(JSON.parse(review.stdout).final); } catch { verdict=null; }
+            if (items) {
+              verdict=reconcileReview(verdict,items);
+              if (!verdict) throw blocked("補測後的逐項判決無效、漏項或矛盾，不能確認先前意見已排除");
+            } else if (!reviewFormat.safeParse(verdict).success)
+              throw invalid("審查結果格式不符：必要欄位、欄位型別或判決選項不符合執行器規格");
             if (verdict.evidenceRequest !== undefined && verdict.evidenceRequest !== "none" &&
                 (verdict.passed || verdict.blocker !== "evidence" || !["candidateReplay", "unavailable"].includes(verdict.evidenceRequest)))
               throw new ReviewBlocked({ category: "system", plain: "補證要求與審查判決不一致，未發布", action: "請管理者核對審查判決與缺少的證據，再接續驗證已保留的候選", group: "審查判決不一致，請管理者核對紀錄", detail: "非阻擋的判決不應同時要求補證，或補證種類無法辨識" });
             return verdict;
           };
           let result = await reviewCandidate();
+          const legacyKey = createHash("sha256").update(JSON.stringify([task.version,task.base_sha,candidateKey(files)])).digest("hex");
+          const key = createHash("sha256").update(JSON.stringify([legacyKey,testCommand,project.config_version])).digest("hex");
+          const priorSql = "SELECT 1 FROM audit WHERE task_id=$1 AND kind='candidate_replay' AND detail IN ($2,$3) LIMIT 1";
+          let rechecked = false;
           if (result?.passed === false && result.blocker === "evidence" && result.evidenceRequest === "candidateReplay" &&
               project.test_command.trim() && test.imageId && /^sha256:[0-9a-f]{64}$/.test(test.imageId)) {
-            const key = createHash("sha256").update(JSON.stringify([task.version, task.base_sha, candidateKey(files)])).digest("hex");
+            const items=reviewItems(result.findings,result.notes,value=>redact(scrub(value)));
+            if (Buffer.byteLength(JSON.stringify(items))>6000) throw blocked("第一次審查意見過長，無法完整交給補測後審查；未截斷或發布");
             const claimReplay = () => this.db.transaction(async client => {
               const owner = await client.query("SELECT id FROM tasks WHERE id=$1 AND version=$2 AND approved_version=version AND status='reviewing' FOR UPDATE", [task.id, task.version]);
               if (!owner.rowCount) throw new AppError(409, "任務版本或狀態已改變，未補證");
-              const prior = await client.query("SELECT 1 FROM audit WHERE task_id=$1 AND kind='candidate_replay' AND detail=$2", [task.id, key]);
-              if (prior.rowCount) throw new ReviewBlocked({category:"system",plain:"缺少可信測試證據；同一候選已安排過補證，未發布",action:"請核對先前的複驗紀錄與測試設定；原樣重跑不能再次補證",group:"請管理者核對複驗紀錄",detail:"同一候選最多補證一次"});
+              const prior = await client.query(priorSql,[task.id,key,legacyKey]);
+              if (prior.rowCount) throw blocked("同一候選已安排過補證；請核對先前複驗紀錄及命令，同一候選最多補證一次");
               if (deadline - Date.now() < 1000) throw new AppError(408, `任務超過 ${s.task_minutes} 分鐘限制`);
               await this.db.audit(task.id, "candidate_replay", key, client);
               return async () => {
-                await this.db.query("UPDATE audit SET kind='candidate_replay_not_started' WHERE task_id=$1 AND kind='candidate_replay' AND detail=$2", [task.id, key]);
+                await this.db.query("UPDATE audit SET kind='candidate_replay_not_started' WHERE task_id=$1 AND kind='candidate_replay' AND detail=$2", [task.id,key]);
               };
             });
               await stable();
               const replay = await phase("test", { command: testCommand, image: test.imageId }, claimReplay);
               await stable();
+              currentPhase="test";
               assertTestEnvironment(replay);
               if (replay.exitCode !== 0 || replay.imageId !== test.imageId) {
-                throw new ReviewBlocked({ category: "system", plain: "同一候選的補證結果不一致，未發布", action: "請確認測試是否不穩定，以及兩次執行的映像是否相同", group: "測試複驗結果不一致，請管理者核對", detail: `複驗退出碼：${replay.exitCode}` });
+                throw blocked(replay.exitCode!==0 ? `補測命令失敗（退出碼 ${replay.exitCode}）：${keyErrorLines(replay.stdout+"\n"+replay.stderr,3,800)}` : "補測使用的實際映像和原測試不同","請核對兩次測試結果與映像設定，排除差異後補充需求並重新送審","test");
               }
               assertTestsFound(setup?.plan, replay.stdout + replay.stderr);
-              result = await reviewCandidate({ exitCode: replay.exitCode, imageId: replay.imageId });
+              result = await reviewCandidate({ exitCode: replay.exitCode, imageId: replay.imageId },items);
+              rechecked = true;
           }
           const unsupported = unsupportedComparison(result.evidenceBasis, result.passed,
             result.evidenceRequest, result.findings, task.acceptance);
           if (result?.blocker === "evidence" || unsupported) {
-            const reason = "缺少可信測試證據";
-            const next = "請依缺少的項目核對測試設定或提供可由系統取得的報告；原樣重跑不能補足這份證據";
-            const detail = unsupported ?? reviewVerdict(result).findings.join("；");
-            throw new ReviewBlocked({
-              category: "system",
-              plain: `${reason}；修改已保留，未發布`, action: next,
-              group: `${reason}，請管理者確認後接續驗證`, detail: keyErrorLines(redact(detail), 3, 800),
-            });
+            const detail = [...new Set([unsupported?.detail,...result.findings,...(result.notes??[])].filter(Boolean).map(value=>redact(scrub(value.trim()))).filter(Boolean))].join("\n");
+            if (unsupported?.invalid) throw invalid(detail);
+            throw blocked(detail || "審查未說明缺少哪一項證據，無法確認驗收條件",
+              result.evidenceBasis==="individualCases" ? "目前系統無法提供逐項報告；請補充需求並調整這項驗收條件，或自行驗收" : undefined);
           }
           const verdict = reviewVerdict(result);
+          if (verdict.passed && !rechecked && await this.db.one(priorSql,[task.id,key,legacyKey]))
+            throw blocked("同一候選已安排過補證，不能用新的首次判決取代先前未完成的逐項確認");
           const legacyNoDefect = result.blocker === undefined && result.evidenceBasis === undefined &&
             result.evidenceRequest === undefined && result.findings.length > 0 &&
             result.findings.every((finding: unknown) => typeof finding === "string" && finding.trim()) && verdict.passed;
@@ -2281,17 +2299,18 @@ ${querySummary(answer)}`,
               action: "請管理者核對審查紀錄後重試", group: "請管理者確認審查結果後接續驗證", detail: "",
             });
           }
-          reviewNotes = ["commandPair", "selectionReviewed"].includes(result.evidenceBasis) && verdict.passed
+          reviewNotes = verdict.notes;
+          systemNotes = ["commandPair", "selectionReviewed"].includes(result.evidenceBasis) && verdict.passed
             ? [...new Set([
                 ...(result.evidenceBasis === "selectionReviewed" && reviewInput.job.testObservation?.conclusion
                   ? ["已核對新增內容的測試選取與執行，沒有觀察到既有測試由通過變成失敗"] : [test.exitCode === 0 && project.test_command.trim()
                   ? "候選命令成功；現有觀測不能證明既有測試未受影響"
                   : "未取得完整測試命令比對，不能證明既有測試未受影響"]),
-                "未取得逐項報告，略過項目是否相同仍待人工確認", ...verdict.notes])]
-            : verdict.notes;
+                "未取得逐項報告，略過項目是否相同仍待人工確認"])]
+            : [];
           const note = verdict.passed
-            ? reviewNotes.length
-              ? `獨立審查通過；待人工確認：${redact(reviewNotes.join("；")).slice(0, 700)}`
+            ? reviewNotes.length || systemNotes.length
+              ? `獨立審查通過；待人工確認：${redact([...systemNotes,...reviewNotes].join("；")).slice(0, 700)}`
               : "獨立審查通過"
             : redact(verdict.findings.join("；")).slice(0, 800);
           await this.db.query(
@@ -2359,6 +2378,7 @@ ${querySummary(answer)}`,
         testCommand: project.test_command,
         verification: setup?.plan.verification,
         reviewNotes: reviewNotes.map((n) => redact(n)),
+        systemNotes,
         excluded,
         dataSource: setup?.plan.dataSource,
         limitations: setup?.plan.limitations,
@@ -2527,6 +2547,7 @@ ${querySummary(answer)}`,
       }
       const images = cause instanceof ImagesBlocked ? cause : undefined;
       const raw = cause instanceof Error ? cause.message : String(cause);
+      if (cause instanceof ReviewBlocked) currentPhase=cause.phase;
       const where = phaseLabels[currentPhase] ?? currentPhase;
       // 執行紀錄保留完整的原始錯誤（含輸出與堆疊）供除錯；不顯示 "Error:" 等程式前綴。
       const message = safeDetail(
@@ -2587,7 +2608,7 @@ ${querySummary(answer)}`,
             inference.failure,
           );
       // 逾時要說出時間花在哪個階段，管理者才知道該縮小哪一部分（#256）。
-      const longest = timedOut ? await this.longestPhase(runId) : "";
+      const longest = timedOut && !(cause instanceof ReviewBlocked) ? await this.longestPhase(runId) : "";
       if (longest)
         failure.detail = `${failure.detail ? `${failure.detail}\n` : ""}${longest}`;
       let resumedBefore = false;

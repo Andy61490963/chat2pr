@@ -21,7 +21,7 @@ import {
   requireProjectConfirmation,
   saveProjectConfirmation,
 } from "./project-routing.js";
-import { Database, type DbClient } from "./db.js";
+import { auditDisplayDetail, Database, type DbClient } from "./db.js";
 import { GitHub } from "./github.js";
 import { TargetBranch } from "./task-branch.js";
 import { AppError, assertTransition, canEndTask, containsCredential } from "./policy.js";
@@ -704,7 +704,7 @@ export class Tasks {
         [task.group_id, task.source_ids, task.id, task.version],
       ),
       this.db.query(
-        "SELECT * FROM audit WHERE task_id=$1 ORDER BY created_at,id",
+        `SELECT a.*, ${auditDisplayDetail} FROM audit a WHERE task_id=$1 ORDER BY created_at,id`,
         [id],
       ),
       this.db.query(

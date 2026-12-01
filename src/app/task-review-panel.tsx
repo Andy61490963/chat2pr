@@ -438,6 +438,7 @@ export function TaskReviewPanel({
     !canAnswer &&
     !imagesBlocked;
   const dockProjectSubmit = assignPrimary && !!actionDock;
+  const amendEvidence = fix.kind === "amend" && fix.reviewEvidence;
   const amendButton = canAmend && (
     <Button
       variant={amendPrimary ? "default" : "outline"}
@@ -446,7 +447,7 @@ export function TaskReviewPanel({
       aria-controls="amend-task"
       onClick={() => (amendOpen ? setAmendOpen(false) : openAmend())}
     >
-      {amendOpen ? "收合修改表單" : taskClarificationLabels.amend}
+      {amendOpen ? "收合修改表單" : amendEvidence ? taskClarificationLabels.amendEvidence : taskClarificationLabels.amend}
       {amendDirty && <span className="text-xs">（尚未儲存）</span>}
     </Button>
   );
@@ -1035,7 +1036,7 @@ export function TaskReviewPanel({
             retryButton}
           {amendButton}
           {t.status === "failed" &&
-            (!inWorkbench || fix.kind !== "retry") &&
+            !amendEvidence && (!inWorkbench || fix.kind !== "retry") &&
             retryButton}
           {!imagesBlocked && endButton}
           {/* 等待額度會自動繼續：不放「重試」主按鈕；API 模式才給次要的「已提高預算，立即再試」。 */}

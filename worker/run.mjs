@@ -4,7 +4,7 @@ import { prepareProviderOptions } from "./provider.mjs";
 import { withSourceImages } from "./image-input.mjs";
 import { changeInstructions } from "./change-policy.mjs";
 import { prepareReviewEvidence } from "./trusted-changes.mjs";
-import { reviewPrompt, reviewSchema } from "./review-prompt.mjs";
+import { reviewPrompt, reviewSchema, replaySchema } from "./review-prompt.mjs";
 import {
   reportDirectory,
   queryReportInstructions,
@@ -24,6 +24,8 @@ try {
   // JSON.parse 的預設錯誤可能包含工作授權，不能原樣輸出。
   throw new Error("工作輸入不是完整的 JSON，已停止執行");
 }
+if (job.review && job.reviewProtocol !== "review-checks-v1")
+  throw new Error("服務與工作映像的審查協定版本不相容，請核對部署版本後再驗證");
 const shellEnv = { PATH: process.env.PATH, HOME: "/tmp/home" };
 // 完全存取的專案：資料庫連線（AGENTFLOW_DB_*）與 SSH 主機（AGENTFLOW_SSH_HOSTS，給 agentflow-ssh）也交給 Codex 執行的命令，像在本機開發一樣直接連。
 const dbEnv = Object.fromEntries(
@@ -84,7 +86,7 @@ if (triage) {
     exclude: job.collectExclude ?? [],
   });
   prompt = reviewPrompt(job, evidence);
-  options.outputSchema = reviewSchema;
+  options.outputSchema = job.priorReview !== undefined ? replaySchema : reviewSchema;
 } else if (job.query === true) {
   await mkdir(reportDirectory, { recursive: true, mode: 0o700 });
   // 查詢任務：只調查並回覆，不修改專案；最後的回覆會原樣存成調查報告。

@@ -10,6 +10,27 @@ export const currentReview = z.strictObject({
   findings:z.array(z.string()), notes:z.array(z.string()),
 });
 export const reviewFormat = z.union([currentReview, legacyReview]);
+export const replayReview = currentReview.extend({
+  checks:z.array(z.strictObject({id:z.number().int().positive(),status:z.enum(["resolved","change","unknown"]),reason:z.string().trim().min(1)})),
+});
+
+export function reviewItems(findings:string[], notes:string[], mask:(text:string)=>string) {
+  return [...findings.map(text=>({source:"findings",text})),...notes.map(text=>({source:"notes",text}))]
+    .map((item,index)=>({...item,id:index+1,text:mask(item.text)}));
+}
+
+export function reconcileReview(input: unknown, items: ReturnType<typeof reviewItems>) {
+  const parsed = replayReview.safeParse(input);
+  if (!parsed.success) return null;
+  const result = parsed.data;
+  const byId = new Map(result.checks.map(check=>[check.id,check]));
+  if (result.checks.length!==items.length || items.some(item=>!byId.has(item.id))) return null;
+  const changes = items.filter(item=>byId.get(item.id)?.status==="change");
+  const unknown = result.checks.some(check=>check.status==="unknown");
+  if ((changes.length && (result.passed || result.blocker!=="change")) ||
+      (unknown && (result.passed || result.blocker==="none"))) return null;
+  return {...result,findings:[...result.findings,...changes.map(item=>`待修正事項 ${item.id}：${item.text}（${byId.get(item.id)!.reason}）`)]};
+}
 
 // 組成給人閱讀的 PR 說明：先說做了什麼，再用一行交代測試結果，
 // 完整測試輸出收進可展開區塊並略過編譯警告，避免警告洗版蓋掉重點。
@@ -77,6 +98,7 @@ export function prReport(o: {
   dataSource?: "project" | "snapshot" | "inferred" | "none";
   limitations?: string;
   reviewNotes?: string[];
+  systemNotes?: string[];
   /** 測試在容器內的 SQL Server 執行，LocalDB 連線由系統暫時導向。 */
   sqlServer?: boolean;
   excluded?: ExcludedSummary;
@@ -118,6 +140,7 @@ export function prReport(o: {
     .map((n) => n.trim())
     .filter(Boolean)
     .slice(0, 10);
+  if (o.systemNotes?.length) lines.push("", "## 系統觀測限制", "", ...o.systemNotes.map(note=>`- ${note}`));
   if (notes.length)
     lines.push(
       "",
