@@ -1313,3 +1313,28 @@ it("管理者動態保留規劃稽核，但不提供無法開啟的任務連結"
   const state = (await app.inject({url:"/api/state?activity=80",headers})).json();
   expect(state.activity.find((row:{kind:string})=>row.kind === "fixture_plan_activity")).toMatchObject({task_id:null,task_title:null,detail:"虛構規劃稽核"});
 });
+it("撤回先取得計畫列時，專案刪除等待期間仍可取消規劃任務", async () => {
+  const plan = await start((await seed(2)).source);
+  await db.query("DELETE FROM group_projects WHERE project_id=$1", [target.projectId]);
+  const client = await db.pool.connect();
+  const request = () => app.inject({method:"DELETE",url:"/api/projects/"+target.projectId,headers});
+  let deletion: ReturnType<typeof request> | undefined;
+  try {
+    await client.query("BEGIN");
+    const {rows:[{pid}]} = await client.query("SELECT pg_backend_pid() AS pid");
+    await client.query("SELECT id FROM spec_plans WHERE id=$1 FOR UPDATE", [plan.id]);
+    deletion = request();
+    await vi.waitFor(async () => {
+      const waiting = await db.one<{blocked:boolean}>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))) AS blocked",[pid]);
+      expect(waiting.blocked).toBe(true);
+    });
+    await client.query("SET LOCAL lock_timeout='500ms'");
+    await client.query("UPDATE messages SET revoked=true WHERE id='extra'");
+    await client.query("COMMIT");
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+    if(deletion) expect((await deletion).statusCode).toBe(200);
+  }
+  expect(await db.one("SELECT status,project_id FROM spec_plans WHERE id=$1",[plan.id])).toEqual({status:"discarded",project_id:null});
+});

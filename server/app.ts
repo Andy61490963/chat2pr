@@ -1363,6 +1363,13 @@ export async function buildApp(
       );
       if (active.rowCount)
         throw new AppError(409, "還有任務正在執行，請等它結束後再刪除");
+      // 先變更計畫，再釋放任務與占用，與來源撤回及到期清理使用相同順序。
+      const plans = await c.query<{id:string}>("SELECT id FROM spec_plans WHERE project_id=$1 ORDER BY id", [id]);
+      for (const plan of plans.rows) {
+        await c.query(`UPDATE spec_plans SET project_id=NULL,status='discarded',version=version+1,work_id=NULL,
+          draft_steps='[]',exclusions='{}',prior_risks='{}',adjustments='[]',has_model_risk=false,erased_risk=false,detail=''
+          WHERE id=$1 AND project_id=$2`, [plan.id, id]);
+      }
       // 找不到時先保留的待合併任務，專案刪掉後就沒有 PR 可以追蹤了。
       const closed = await c.query<{ id: string }>(
         "UPDATE tasks SET status='closed',updated_at=now() WHERE project_id=$1 AND status='ready' RETURNING id",
@@ -1381,11 +1388,7 @@ export async function buildApp(
            approved_version=CASE WHEN spec_plan_id IS NOT NULL THEN NULL ELSE approved_version END
          WHERE project_id=$1`, [id],
       );
-      await c.query("DELETE FROM spec_plan_claims WHERE plan_id IN (SELECT id FROM spec_plans WHERE project_id=$1)", [id]);
-      await c.query(
-        `UPDATE spec_plans SET project_id=NULL,status='discarded',version=version+1,work_id=NULL,
-          draft_steps='[]',exclusions='{}',prior_risks='{}',adjustments='[]',has_model_risk=false,erased_risk=false,detail='' WHERE project_id=$1`, [id],
-      );
+      await c.query("DELETE FROM spec_plan_claims WHERE plan_id=ANY($1::uuid[])", [plans.rows.map(p=>p.id)]);
       await c.query("DELETE FROM projects WHERE id=$1", [id]);
       await db.audit(
         null,
