@@ -229,7 +229,7 @@ describe("在群組點常見答案作答", () => {
       "SELECT detail FROM audit WHERE task_id=$1 AND kind='question_answered'",
       [t.id],
     );
-    expect(audit!.detail).toMatch(/群組成員（LINE）成員 [a-f0-9]{6} 按鈕作答/);
+    expect(audit!.detail).toContain("群組成員（LINE）按鈕作答 回答");
 
     await postback(`answer:${t.id}:${t.version}:1`, { eventId });
     expect((await reload(t.id)).version).toBe(t.version + 1);

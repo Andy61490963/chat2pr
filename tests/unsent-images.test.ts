@@ -738,11 +738,11 @@ async function waitingQuery(image: "沒有送出" | "可用", images = 1, mode: 
 }
 
 /** 每個入口都經過真正的收訊函式；同一組重複呼叫就是重複送達。 */
-function answering(task: Task, replies: string[] = [], memberId = "100000000000000003") {
+function answering(task: Task, replies: string[] = [], memberId = "100000000000000003", eventId = nextId()) {
   const data = answerPostbackData(task, 0);
-  const common = { id: nextId(), channel, name: "範例伺服器／#需求", botId };
+  const common = { id: eventId, channel, name: "範例伺服器／#需求", botId };
   const author = { id: memberId, name: "小林" };
-  const lineEvent = { webhookEventId: nextId(), replyToken: "fictionalreply", source: { type: "group", groupId: group, userId: memberId } };
+  const lineEvent = { webhookEventId: eventId, replyToken: "fictionalreply", source: { type: "group", groupId: group, userId: memberId } };
   const lineMessage = { id: nextId(), type: "text", text: "六月", quotedMessageId: discordId(questionMessage) };
   const rest = {
     get: async () => ({}), put: async () => null, post: async () => null,
@@ -784,22 +784,65 @@ describe("按鈕回答後的純文字任務", () => {
         await must(task.id, "approve");
       }
       expect(await run(task.id)).toMatchObject({ status: mode === "query" ? "answered" : "ready", error: null, code: 1 });
-      const member = "100000000000000003";
-      const alias = createHash("md5").update(`${group}:${where === "line" ? member : discordId(member)}`).digest("hex").slice(0, 6);
-      expect(await db.query("SELECT detail FROM audit WHERE task_id=$1 AND kind='question_answered' AND created_at IS NOT NULL", [task.id]))
-        .toEqual([{ detail: expect.stringContaining(`成員 ${alias} 按鈕作答`) }]);
   });
 
-  it.each(combinations)("%s：兩位成員同時按或引用，只收下一個回答（%s）", async (where, mode) => {
+  it.each(combinations)("%s：按鈕回答只記平台與方式，不在任務紀錄保存成員與事件識別（%s）", async (where, mode) => {
+    await start(where);
+    const task = await waitingQuery("可用", 0, mode);
+    const member = where === "line" ? "ExampleLineMember320" : "732000000000000001";
+    const event = where === "line" ? "ExampleLineEvent320" : "732000000000000002";
+    const label = where === "line" ? "LINE" : "Discord";
+    const actor = `群組成員（${label}）按鈕作答`;
+    const alias = createHash("md5").update(`${group}:${where === "line" ? member : discordId(member)}`).digest("hex").slice(0, 6);
+    await answering(task, [], member, event)[`${label} 按鈕`]();
+    for (const [table, column] of [["tasks", "id"], ["task_versions", "task_id"], ["audit", "task_id"], ["notifications", "task_id"]]) {
+      const rows = await db.query(`SELECT * FROM ${table} WHERE ${column}=$1`, [task.id]);
+      expect(rows.length, table).toBeGreaterThan(0);
+      for (const forbidden of [member, alias, event]) expect.soft(JSON.stringify(rows), table).not.toContain(forbidden);
+    }
+    const auto = mode === "query";
+    expect((await detail(task.id)).task.status).toBe(auto ? "queued" : "awaiting_approval");
+    expect(await approvals(task.id)).toMatchObject([{ approved_by: auto ? actor : null }]);
+    expect(await db.query("SELECT detail FROM audit WHERE task_id=$1 AND kind='question_answered' AND created_at IS NOT NULL", [task.id]))
+      .toEqual([{ detail: `${actor} 回答「要查哪一月？」：六月，${auto ? "已自動繼續查詢" : "等待確認"}` }]);
+  });
+
+  it.each(["LINE 引用回答", "Discord 引用回答", "看板回答"] as const)("%s：沿用原本的作答者文字", async (way) => {
+    await start(way === "Discord 引用回答" ? "discord" : "line");
+    const task = await waitingQuery("可用", 0);
+    await memberAnswer(task, way);
+    const actor = { "LINE 引用回答": "群組成員（LINE）", "Discord 引用回答": "群組成員（Discord）", "看板回答": "1000001" }[way];
+    expect(await approvals(task.id)).toMatchObject([{ approved_by: actor }]);
+    expect(await db.query("SELECT detail FROM audit WHERE task_id=$1 AND kind='question_answered'", [task.id]))
+      .toEqual([{ detail: `${actor} 回答「要查哪一月？」：六月，已自動繼續查詢` }]);
+  });
+
+  const races = (["line", "discord"] as const).flatMap(where => (["按鈕對按鈕", "按鈕對引用"] as const)
+    .flatMap(pair => (["第一位先", "第二位先"] as const).map(order => [where, pair, order] as const)));
+  it.each(races)("%s：%s（%s），交易重疊只收下一個回答", async (where, pair, order) => {
     await start(where);
     const task = await waitingQuery("可用", 0);
     const button = where === "line" ? "LINE 按鈕" : "Discord 按鈕";
     const quote = where === "line" ? "LINE 引用回答" : "Discord 引用回答";
-    await Promise.all([answering(task)[button](), answering(task, [], "100000000000000004")[mode === "query" ? button : quote]()]);
+    const first = answering(task)[button];
+    const second = answering(task, [], "100000000000000004")[pair === "按鈕對按鈕" ? button : quote];
+    const [winner, other] = order === "第一位先" ? [first, second] : [second, first];
+    const results = await hold(stops.commit, [], async release => {
+      const one = settle(winner());
+      await reach(1);
+      const two = settle(other());
+      await reach(2);
+      await release();
+      return Promise.all([one, two]);
+    });
+    expect(results).toEqual(["完成", "完成"]);
     const after = (await detail(task.id)).task;
     expect(after.version).toBe(task.version + 1);
     expect(after.summary.match(/回答：六月/g)).toHaveLength(1);
-    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='question_answered'", [task.id])).toHaveLength(1);
+    const platform = where === "line" ? "LINE" : "Discord";
+    const method = winner === second && pair === "按鈕對引用" ? "" : "按鈕作答";
+    expect(await db.query("SELECT detail FROM audit WHERE task_id=$1 AND kind='question_answered'", [task.id]))
+      .toEqual([{ detail: `群組成員（${platform}）${method} 回答「要查哪一月？」：六月，已自動繼續查詢` }]);
     expect(await run(task.id)).toMatchObject({ status: "answered", error: null });
   });
 
