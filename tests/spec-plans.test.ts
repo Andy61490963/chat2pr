@@ -1236,9 +1236,13 @@ it.each(["清單","既有任務"])("%s的五份文件逐字送到規劃工作",a
     source={kind:"tasks",tasks:await db.query("SELECT id,version FROM tasks WHERE mode='change'")};
   }
   const plan=await start(source);
-  let received:unknown;
-  await work(plan,input=>{received=input.sources.map(({id,text})=>({id,text}));return output(input.items)});
-  expect(received).toEqual(docs);
+  const {withPlanningRunner}=await import("./planning-runner-fixture.js");
+  await withPlanningRunner(async ({phase,workerInputs})=>{
+    await work(plan,()=>{throw new Error("測試禁止呼叫模型")},false,undefined,false,phase);
+    expect(workerInputs).toHaveLength(1);
+    const input=JSON.parse(JSON.parse(workerInputs[0]).prompt) as {sources:{id:string;text:string}[]};
+    expect(input.sources.map(({id,text})=>({id,text}))).toEqual(docs);
+  });
 });
 it("規劃工作的身分不出現在成員聊天室、排隊或檢索來源",async()=>{
   await db.query(`UPDATE settings SET value=value||'{"rag_enabled":true}'::jsonb`);

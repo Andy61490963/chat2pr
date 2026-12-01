@@ -117,6 +117,7 @@ export async function withPlanningRunner(
   }));
   vi.stubEnv("RUNNER_LISTEN_PORT", "15312");
   try {
+    vi.resetModules();
     await import("../server/runner-main.js");
     await check({
       workerInputs,
