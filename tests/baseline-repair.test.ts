@@ -222,9 +222,9 @@ it("只新增說明與一項測試，兩次完整命令成功而有三十四項�
     keepSetup: true,
     additions: ["docs/example.md", "tests/ExampleTests.cs"],
     reviewObservation: observation => {
-      const sufficient = (observation as { conclusion?: string } | null)?.conclusion === "沒有觀察到既有測試由通過變成失敗";
+      const sufficient = (observation as { conclusion?: string } | null)?.conclusion === "兩邊完整命令成功，差異僅新增一般檔案";
       return sufficient
-        ? { passed: true, blocker: "none", findings: [], notes: ["略過的三十四項是否相同仍待人工確認"] }
+        ? { passed: true, blocker: "none", evidenceBasis: "selectionReviewed", evidenceRequest: "none", findings: [], notes: ["略過的三十四項是否相同仍待人工確認"] }
         : { passed: false, blocker: "evidence", findings: ["缺少兩次執行可支持的結論"], notes: [] };
     },
   });
@@ -233,6 +233,16 @@ it("只新增說明與一項測試，兩次完整命令成功而有三十四項�
   expect(run.commands.slice(-2)).toEqual(Array(2).fill("dotnet test tests/Example.Tests.csproj --no-restore"));
   const task = await db.one<{ review_note: string }>("SELECT review_note FROM tasks WHERE id=$1", [run.task.id]);
   expect(task.review_note).toContain("略過的三十四項是否相同仍待人工確認");
+  expect(task.review_note).toContain("沒有觀察到既有測試由通過變成失敗");
+});
+
+it.each(["src/button.ts", "tests/test_stock.py", "src/stock.test.ts", "conftest.py", "vitest.config.ts", "Directory.Build.props"])("新增 %s 的完整差異只證明新增，不代表測試選取未變", async path => {
+  const run = await autoScenario([ok,ok,ok], { additions:[path], review:{passed:true,blocker:"none",evidenceBasis:"commandPair",evidenceRequest:"none",findings:[],notes:[]} });
+  await run.execution.execute(run.task.id);
+  expect(run.observations[0]).toMatchObject({ conclusion:"兩邊完整命令成功，差異僅新增一般檔案" });
+  expect(run.counts()).toMatchObject({published:1,coded:1});
+  const task = await db.one<{review_note:string}>("SELECT review_note FROM tasks WHERE id=$1", [run.task.id]);
+  expect(task.review_note).toContain("不能證明既有測試未受影響");
 });
 
 it("只有命令比對時，即使審查漏寫備註也不能讓使用者誤認略過項目已逐項核對", async () => {

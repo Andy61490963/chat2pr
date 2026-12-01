@@ -33,7 +33,7 @@ it("工作區新增三種自述測試產物，不改變可信收集器交付的�
       const current = await collect();
       expect(current.files).toEqual(clean.files);
       expect(current.manifest).toEqual(clean.manifest);
-      expect(comparisonConclusion(true,0,0,image,image,current.files,current.manifest)).toBe("沒有觀察到既有測試由通過變成失敗");
+      expect(comparisonConclusion(true,0,0,image,image,current.files,current.manifest)).toBe("兩邊完整命令成功，差異僅新增一般檔案");
     }
   } finally {
     const actual = await realpath(root);
