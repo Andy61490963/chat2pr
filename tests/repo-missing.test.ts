@@ -21,7 +21,8 @@ vi.mock("../server/config.js", async (original) => ({
     githubWebhookSecret: "fictional-github",
   }),
 }));
-import { confirmTask, db, reset, fixture, session } from "./helpers.js";
+import { emptyContext } from "../shared/project-context.js";
+import { dashboardAction, confirmTask, db, reset, fixture, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { GitHub } from "../server/github.js";
 import { syncOpenPullRequests } from "../server/pr-sync.js";
@@ -1102,3 +1103,102 @@ describe("管理 API", () => {
     await app.close();
   });
 });
+
+it("接回只掛回遺失前未執行的四種狀態，保留人工改派及重送結果", async () => {
+  const id = await fixture();
+  const states = ["awaiting_approval", "queued", "failed", "budget_wait", "running", "reviewing"];
+  const created = [];
+  for (const state of states) created.push((await task(id, state, state)).id);
+  const changed = (await task(id, "failed", "reassigned")).id;
+  const other = await db.one<{id: string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('示範專案二','example/second',true,now()) RETURNING id");
+  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-a',$1)", [other.id]);
+  const app = await buildApp(db);
+  const headers = await session();
+  const send = webhook(app);
+  locate(null);
+  try {
+    const loss = await send("installation_repositories", {action:"removed", repositories_removed:[{id:17,full_name:"test/repo"}]});
+    expect(loss.statusCode).toBe(200);
+    expect((await project(id)).repo_missing_state?.tasks.sort()).toEqual([...created.slice(0,4),changed].sort());
+    const assigned = await app.inject({method:"POST",url:`/api/tasks/${changed}/actions`,headers,
+      payload:{action:"assign",version:(await db.one("SELECT version FROM tasks WHERE id=$1",[changed])).version,project_id:other.id}});
+    expect(assigned.statusCode, assigned.body).toBe(200);
+    await syncProjectRepos(db, here, "missing");
+    await syncProjectRepos(db, here, "missing");
+    for (const [i, key] of created.entries())
+      expect(await statusOf(key)).toMatchObject({project_id:i < 4 ? id : null,status:"awaiting_approval"});
+    expect((await statusOf(changed)).project_id).toBe(other.id);
+    expect(await notices("repo_found")).toHaveLength(1);
+  } finally {await app.close();}
+});
+
+
+it.each(["移除","盤點遺失","盤點接回","改名","轉移","刪除"].flatMap(event =>
+  ["資訊","基底"].map(setting => ({event,setting}))))(
+  "儲存$setting期間的$event依儲存庫身分生效一次", async ({event,setting}) => {
+    const id = await fixture();
+    const ready = await task(id,"ready","ready",9);
+    const pending = await task(id,"awaiting_approval","approve");
+    await db.query("UPDATE projects SET repo_id=17 WHERE id=$1",[id]);
+    if (event === "盤點接回") await syncProjectRepos(db,gone);
+    const app = await buildApp(db);
+    const headers = await session();
+    const before = await project(id);
+    let edits = 0;
+    async function edit() {
+      if (edits++) return;
+      const context = setting === "資訊";
+      const r = await app.inject({method:"PUT",headers,url:`/api/projects/${id}${context?"/context":""}`,
+        payload:context ? {configVersion:before.config_version,context:{...emptyContext,notes:"示範設定"}} :
+          {...before,enabled:false,base_branch:"sample"}});
+      expect(r.statusCode,r.body).toBe(200);
+      expect((await project(id)).config_version).toBeGreaterThan(before.config_version);
+    }
+    try {
+      if (event.startsWith("盤點")) {
+        const check = () => syncProjectRepos(db,{locateRepo:async repo => {
+          await edit();
+          return event === "盤點接回" ? {id:17,full_name:repo} : null;
+        }},event === "盤點接回" ? "missing" : "present");
+        await check();
+        expect(!!(await project(id)).repo_missing_at).toBe(event === "盤點遺失");
+        await check();
+      } else {
+        const removed = event === "移除", moved = event === "改名" || event === "轉移";
+        const payload = removed ? {action:"removed",repositories_removed:[{id:17,full_name:"test/repo"}]} :
+          {action:event === "改名"?"renamed":event === "轉移"?"transferred":"deleted",
+           repository:{id:17,full_name:moved?"example/new":"test/repo"},changes:{repository:{name:{from:"repo"}},owner:{from:{user:{login:"test"}}}}};
+        const send = () => webhook(app)(removed?"installation_repositories":"repository",payload);
+        if (removed) {
+          locate(null).mockImplementation(async()=>{await edit();return null;});
+          expect((await send()).statusCode).toBe(200);
+        } else {
+          const transaction=db.transaction.bind(db);
+          const spy=vi.spyOn(db,"transaction").mockImplementation(work=>transaction(c=>
+            work(new Proxy(c,{get(target,key){
+              if(key!=="query") return Reflect.get(target,key);
+              return async (sql:string,params?:unknown[])=>{
+                if(!edits && sql.includes("SHARE ROW EXCLUSIVE MODE")) await edit();
+                return target.query(sql,params);
+              };
+            }}))));
+          try {expect((await send()).statusCode).toBe(200);}
+          finally {spy.mockRestore();}
+        }
+        expect((await send()).statusCode).toBe(200);
+      }
+      expect(edits).toBeGreaterThan(0);
+      const p=await project(id);
+      const available=["盤點接回","改名","轉移"].includes(event);
+      expect(!!p.repo_missing_at).toBe(!available);
+      if(event==="改名"||event==="轉移") expect(p.repo).toBe("example/new");
+      expect(await notices(available?"repo_found":"repo_missing")).toHaveLength(1);
+      expect((await statusOf(ready.id)).status).toBe(event==="刪除"?"closed":"ready");
+      if(!available) {
+        expect(await bindings()).toHaveLength(0);
+        const t=await db.one("SELECT version FROM tasks WHERE id=$1",[pending.id]);
+        await expect(dashboardAction(pending.id,"approve",t.version)).rejects.toThrow();
+      }
+    } finally {await app.close();}
+  },
+);
