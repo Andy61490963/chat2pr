@@ -96,6 +96,13 @@ const reload = (id: string) =>
   db.one<Task>("SELECT * FROM tasks WHERE id=$1", [id]);
 
 describe("在群組發問", () => {
+  it("資料庫拒絕未來版本的許可，並保留原任務", async () => {
+    const task = await waiting("query");
+    const before = await reload(task.id);
+    await expect(db.query("UPDATE tasks SET auto_continue_version=version+1 WHERE id=$1", [task.id]))
+      .rejects.toMatchObject({ code: "23514", constraint: "tasks_auto_continue_version_check" });
+    expect(await reload(task.id)).toEqual(before);
+  });
   it("判讀缺一件事時，在群組發出補問與常見答案", async () => {
     const id = randomUUID();
     await new Line(db).ingest({
