@@ -227,7 +227,10 @@ describe("儲存庫找不到時先停用並記下原狀", () => {
     const id = await fixture();
     await task(id, "running", "started");
     await task(id, "queued", "waiting");
-    await withTransactionOrder(() => syncProjectRepos(db, gone), /ORDER BY g.id FOR NO KEY UPDATE OF g/i, /FROM projects .*FOR UPDATE/i);
+    await withTransactionOrder(() => syncProjectRepos(db, gone),
+      /LOCK TABLE group_projects IN SHARE ROW EXCLUSIVE MODE/i,
+      /SELECT gp.group_id FROM group_projects .*jsonb_array_elements_text\(p.repo_missing_state->'groups'\).*SELECT t.group_id FROM tasks .*ORDER BY g.id FOR NO KEY UPDATE OF g/i,
+      /FROM projects .*FOR UPDATE/i);
     expect(await db.query("SELECT status,approved_version,project_id FROM tasks")).toEqual(Array(2).fill({status:"awaiting_approval",approved_version:null,project_id:null}));
     expect((await notices())[0].text).toContain("2 個待處理或執行中的任務");
   });
@@ -294,7 +297,9 @@ describe("儲存庫接回後照原狀復原", () => {
     const id = await fixture();
     const queued = await task(id, "queued", "q");
     await syncProjectRepos(db, gone);
-    await syncProjectRepos(db, here);
+    await withTransactionOrder(() => syncProjectRepos(db, here),
+      /LOCK TABLE group_projects IN SHARE ROW EXCLUSIVE MODE/i,
+      /FROM groups g .*ORDER BY g.id FOR NO KEY UPDATE OF g/i, /FROM projects .*FOR UPDATE/i);
     await syncProjectRepos(db, here);
 
     const p = await project(id);

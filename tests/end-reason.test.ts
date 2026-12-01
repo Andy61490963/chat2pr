@@ -42,11 +42,11 @@ const detail = async (id: string) =>
 describe("拒絕時記錄原因", () => {
   it("拒絕帶原因與補充時寫入任務與稽核，任務詳情的結束摘要看得到", async () => {
     const t = await task("reason-1");
-    const response = await act(t.id, {
+    const response = await withTransactionOrder(() => act(t.id, {
       action: "reject",
       end_reason: "not_for_ai",
       reason: "小林會自己處理",
-    });
+    }), /FROM groups g .*FOR SHARE OF g/i, /FROM tasks WHERE id=\$1 FOR UPDATE/i);
     expect(response.statusCode).toBe(200);
     expect(await ended(t.id)).toEqual({
       status: "rejected",
