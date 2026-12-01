@@ -25,7 +25,11 @@ import {
 import { GitHub, BranchUnavailable } from "../server/github.js";
 import { Line } from "../server/line.js";
 import { dashboardAlerts } from "../server/dashboard-alerts.js";
-import { prepareDigest } from "../server/line-private.js";
+import { flushLinePrivate, prepareDigest } from "../server/line-private.js";
+import { LineChatPlatform } from "../server/line-platform.js";
+import { DiscordChatPlatform } from "../server/discord-platform.js";
+import { flushDiscordNotifications } from "../server/discord-notifications.js";
+import { discordId } from "../server/chat-platform.js";
 import { Budget } from "../server/budget.js";
 import { Tasks } from "../server/tasks.js";
 import { recoverInterrupted, startJobs } from "../server/jobs.js";
@@ -1054,6 +1058,31 @@ it.each([false, true])("敏感候選升版後，鈴鐺與私訊保留待核准�
   await dashboardAction(task.id, "approve", task.version);
   expect(await dashboardAlerts(db, true)).toContainEqual(expect.objectContaining({ id: notice.id, disposition: "resolved" }));
   expect((await prepareDigest(db, "action"))?.itemIds ?? []).not.toContain(notice.id);
+});
+
+it.each(["LINE", "Discord"])("%s 送敏感候選提醒失敗，管理者拒絕後不再補送", async platform => {
+  const run = await scenario();
+  run.change({ sensitive: true });
+  await run.execution.execute(run.task.id);
+  const pending = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [run.task.id]);
+  expect(pending.status).toBe("awaiting_approval");
+  await db.query("UPDATE settings SET value=value || $1::jsonb", [JSON.stringify({
+    admin_notify_platform: platform.toLowerCase(), admin_line_id: "ExampleAdmin", admin_discord_id: discordId("305"), line_private_mode: "action",
+  })]);
+  const discord = new DiscordChatPlatform({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn() });
+  const send = vi.spyOn(platform === "LINE" ? LineChatPlatform.prototype : discord, "sendToAdmin").mockRejectedValue(new Error("示範投遞失敗"));
+  const flush = () => platform === "LINE" ? flushLinePrivate(db, "ExampleToken305") : flushDiscordNotifications(db, discord);
+  try {
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1]).toContain(`實際修改需要審核：${pending.title}`);
+    await dashboardAction(pending.id, "reject", pending.version);
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await dashboardAlerts(db, true)).toContainEqual(expect.objectContaining({ task_id: pending.id, kind: "risk", disposition: "resolved" }));
+  } finally {
+    send.mockRestore();
+  }
 });
 
 it("安裝與基底測試都通過後才自動啟用專案，清除舊錯誤", async () => {

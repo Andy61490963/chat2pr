@@ -1,4 +1,9 @@
 export const taskNoticeBranches = `
+WHEN n.kind='risk' AND t.status='awaiting_approval' AND cardinality(t.pending_paths)>0
+  AND EXISTS (SELECT 1 FROM runs r WHERE r.task_id=t.id
+    AND n.dedupe_key='risk:'||t.id||':'||r.version
+    AND r.result#>>'{candidate,resumeVersion}'=t.version::text)
+  THEN true
 WHEN n.kind IN ('approval','risk','input_required','ready')
   AND split_part(n.dedupe_key,':',3) ~ '^[0-9]+$'
   AND split_part(n.dedupe_key,':',3)<>t.version::text THEN false
