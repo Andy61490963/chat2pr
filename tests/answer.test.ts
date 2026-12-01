@@ -299,7 +299,8 @@ describe("在 LINE 回覆補問", () => {
         c,
         "group-a",
         answerPostbackData(updated!, 0),
-        randomUUID(),
+        "LINE",
+        "ExampleMember320",
       ),
     );
     expect(saved).toBeNull();

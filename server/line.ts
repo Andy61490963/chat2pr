@@ -228,7 +228,8 @@ export class Line {
             c,
             group,
             data,
-            e.webhookEventId,
+            "LINE",
+            e.source?.userId,
           );
           if (replyOn) {
             const { uncertain } = await claimPendingGroupReplies(c, group, 0, "line", null, "important");

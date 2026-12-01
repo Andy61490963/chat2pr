@@ -324,8 +324,8 @@ export async function handleDiscordInteraction(
           c,
           groupId,
           event.data,
-          discordId(event.id),
-          "群組成員（Discord）",
+          "Discord",
+          discordId(event.member.id),
         );
         return task?.status;
       });
