@@ -2270,7 +2270,10 @@ ${querySummary(answer)}`,
             });
           }
           const verdict = reviewVerdict(result);
-          if ((result.passed === false && verdict.passed) || (result.blocker !== undefined && !(
+          const legacyNoDefect = result.blocker === undefined && result.evidenceBasis === undefined &&
+            result.evidenceRequest === undefined && result.findings.length > 0 &&
+            result.findings.every((finding: unknown) => typeof finding === "string" && finding.trim()) && verdict.passed;
+          if ((result.passed === false && verdict.passed && !legacyNoDefect) || (result.blocker !== undefined && !(
             (result.blocker === "none" && result.passed === true) ||
             (result.blocker === "change" && result.passed === false && !verdict.passed)
           ))) {
