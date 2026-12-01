@@ -28,9 +28,10 @@ const worker = arg("--worker", "line-agentflow-worker:acceptance");
 const effort = arg("--effort", "high");
 assert.equal(effort, "high", "正式設定驗收必須使用 high 推論，不降級碰運氣");
 const selectedCases = arg("--cases", "").split(",").filter(Boolean);
+const onlyImageBatch = selectedCases.length === 1 && selectedCases[0] === "issue-313";
 const runtime = JSON.parse(await readFile(runtimePath, "utf8"));
-const fixtures = JSON.parse(await readFile(fixturesPath, "utf8"));
-for (const name of ["clear", "similar", "casual", "blurred", "injection"])
+const fixtures = onlyImageBatch ? {} : JSON.parse(await readFile(fixturesPath, "utf8"));
+for (const name of onlyImageBatch ? [] : ["clear", "similar", "casual", "blurred", "injection"])
   assert(fixtures[name]?.path, `缺少圖片案例 ${name}`);
 assert(/^verify-/.test(runtime.AGENTFLOW_INSTANCE), "只允許具名驗收執行器");
 const target = new URL(runtime.DATABASE_URL);
@@ -502,6 +503,38 @@ async function primeImage(name, id) {
 }
 
 try {
+  if (onlyImageBatch) await run("issue-313", 1, "六張觀察、二十四則來源完整，未見的第十一張圖須補傳", async () => {
+    await reset();
+    const { default: sharp } = await import("sharp");
+    const ids = [];
+    for (let index = 1; index <= 11; index++) {
+      const id = `img${String(index).padStart(2, "0")}`;
+      const png = await sharp({ create: { width: 32, height: 32, channels: 3,
+        background: { r: 20 * index, g: 64, b: 96 } } }).png().toBuffer();
+      await text(id, null, { type: "image" });
+      await db.query("UPDATE messages SET image=$1,image_mime='image/png' WHERE id=$2", [png, id]);
+      ids.push(id);
+    }
+    for (let index = 1; index <= 4; index++) {
+      const id = `doc${index}`;
+      await text(id, null, {type: "document"});
+      await db.query("UPDATE messages SET document_name=$1,document_error='不支援此文件格式' WHERE id=$2", [`示範附件${index}.bin`, id]);
+      ids.push(id);
+    }
+    for (let index = 1; index <= 9; index++) {
+      const id = `txt${index}`;
+      await text(id, index === 9 ? "請依第十一張圖片的顏色修改示範看板的標題。" : `示範看板附件說明第 ${index} 段，稍後提供修改需求。`);
+      ids.push(id);
+    }
+    await classify();
+    assert.equal(active.modelRuns.length, 1);
+    assert.deepEqual(active.observations.map(item => item.sourceId).sort(), ids.slice(0, 6));
+    assert.deepEqual(new Set(active.decisions.flatMap(item => item.sourceIds)), new Set(ids));
+    assert(active.decisions.every(item => item.imageSourceIds.every(id => ids.slice(0, 6).includes(id))));
+    assert(active.decisions.some(item => item.kind === "clarification" && item.sourceIds.includes("txt9") &&
+      /img11|第\s*(?:11|十一)\s*張/.test(item.missing.join(" ")) && /補|重[新傳]|再.*傳/.test(item.missing.join(" "))));
+    assert.equal((await db.query("SELECT id FROM messages WHERE processed")).length, 24);
+  });
   for (let i = 1; i <= 3; i++)
     await run(
       "A01",
