@@ -812,6 +812,31 @@ describe("按鈕回答後的純文字任務", () => {
     expect(await run(task.id)).toMatchObject({ code: 0, status: "failed", error: expect.stringContaining("來源訊息不存在") });
     expect((await detail(task.id)).task.source_ids).toEqual(sources);
   });
+
+  it.each(["line", "discord"] as const)("%s：按鈕只更新任務一次，引用補充保留為真正來源", async (where) => {
+    await start(where);
+    const task = await waitingQuery("可用", 0, "change");
+    await db.query(`CREATE FUNCTION check_answer_updates_320() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF current_setting('test320.updated',true)=NEW.id::text THEN RAISE EXCEPTION '回答重複更新任務'; END IF;
+      PERFORM set_config('test320.updated',NEW.id::text,true); RETURN NULL; END $$`);
+    try {
+      await db.query("CREATE TRIGGER check_answer_updates_320 AFTER UPDATE ON tasks FOR EACH ROW EXECUTE FUNCTION check_answer_updates_320()");
+      await memberAnswer(task, where === "line" ? "LINE 按鈕" : "Discord 按鈕");
+      expect((await detail(task.id)).task).toMatchObject({ version: task.version + 1, source_ids: task.source_ids });
+    } finally {
+      await db.query("DROP FUNCTION check_answer_updates_320() CASCADE");
+    }
+    const text = "再補充範例表格寬度";
+    await send({ text, quote: discordId(questionMessage) });
+    const [message] = await db.query("SELECT id,processed FROM messages WHERE group_id=$1 AND text=$2", [group, text]);
+    expect(message.processed).toBe(false);
+    await supplement((await detail(task.id)).task);
+    const after = (await detail(task.id)).task;
+    expect(after.source_ids.sort()).toEqual([...task.source_ids, message.id].sort());
+    const response = await app.inject({ method: "POST", url: `/api/tasks/${task.id}/actions`, payload: { action: "approve", version: after.version } });
+    expect(response.statusCode).toBe(401);
+    expect((await detail(task.id)).task.approved_version).toBeNull();
+  });
 });
 
 describe("自動排程：先存內容與圖片引用，可用才排程", () => {
