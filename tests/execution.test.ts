@@ -1258,6 +1258,7 @@ it.each(["成功", "失敗", "補問"])("驗證途中儲存庫遺失，舊驗證
   const saved = await db.one<Project>("SELECT * FROM projects");
   expect(saved).toMatchObject({ enabled: false, validated_at: null, validation_error: expect.stringContaining("找不到") });
   expect(saved.repo_missing_at).not.toBeNull();
+  expect(s.counts().testCalls).toBe(0);
   expect(await db.query("SELECT group_id FROM group_projects")).toHaveLength(0);
   expect(saved.setup_input).toBeNull();
   expect(await db.query("SELECT id FROM notifications WHERE kind IN ('repo_found','project_input')")).toHaveLength(0);
