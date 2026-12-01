@@ -838,6 +838,7 @@ describe("按鈕回答後的純文字任務", () => {
       await triage(fresh => [explicitQuery(fresh, { kind, missing: [missing] })]);
       const task = await latestTask();
       expect(task.question?.text).toBe(missing);
+      expect(task.auto_continue_version).toBeNull();
       expect((await post(task, "answer", { text: "六月" })).statusCode).toBe(200);
       expect(await latestTask()).toMatchObject({ missing: [], question: null, approved_version: null, status: "awaiting_approval" });
     });
