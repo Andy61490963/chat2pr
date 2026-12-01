@@ -85,7 +85,7 @@ export interface RepoMissingState {
   config_version: number;
   // 當時綁定這個專案的群組。
   groups: string[];
-  // 因此交回人工、暫時沒有專案的任務。
+  // 遺失前還沒開始執行、接回時可以掛回原專案的任務。
   tasks: string[];
   // 確定刪除時一併結束的待合併任務。
   closed?: string[];

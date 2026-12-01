@@ -24,7 +24,6 @@ vi.mock("../server/config.js", async (original) => ({
 }));
 import { emptyContext } from "../shared/project-context.js";
 import {
-  dashboardAction,
   confirmTask,
   db,
   reset,
@@ -90,7 +89,7 @@ const notices = (kind = "repo_missing") =>
 const bindings = () => db.query("SELECT 1 FROM group_projects");
 const webhook = (app: Awaited<ReturnType<typeof buildApp>>) => {
   let n = 0;
-  return (event: string, payload: object) => {
+  return (event: string, payload: object, delivery?: string) => {
     const body = JSON.stringify(payload);
     return app.inject({
       method: "POST",
@@ -98,7 +97,7 @@ const webhook = (app: Awaited<ReturnType<typeof buildApp>>) => {
       payload: body,
       headers: {
         "content-type": "application/json",
-        "x-github-delivery": `d${++n}`,
+        "x-github-delivery": delivery ?? `d${++n}`,
         "x-github-event": event,
         "x-hub-signature-256":
           "sha256=" +
@@ -1158,8 +1157,18 @@ it("接回只掛回遺失前未執行的四種狀態，保留人工改派及重�
       },
     });
     expect(assigned.statusCode, assigned.body).toBe(200);
-    await syncProjectRepos(db, here, "missing");
-    await syncProjectRepos(db, here, "missing");
+    const recovered = () =>
+      send(
+        "repository",
+        {
+          action: "renamed",
+          repository: { id: 17, full_name: "test/repo" },
+          changes: { repository: { name: { from: "repo" } } },
+        },
+        "ExampleRecovery329",
+      );
+    expect((await recovered()).statusCode).toBe(200);
+    expect((await recovered()).statusCode).toBe(200);
     for (const [i, key] of created.entries())
       expect(await statusOf(key)).toMatchObject({
         project_id: i < 4 ? id : null,
@@ -1309,9 +1318,13 @@ it.each(
           "SELECT version FROM tasks WHERE id=$1",
           [pending.id],
         );
-        await expect(
-          dashboardAction(pending.id, "approve", t.version),
-        ).rejects.toThrow();
+        const approval = await app.inject({
+          method: "POST",
+          url: `/api/tasks/${pending.id}/actions`,
+          headers,
+          payload: { action: "approve", version: t.version },
+        });
+        expect(approval.statusCode, approval.body).toBe(409);
       }
     } finally {
       await app.close();

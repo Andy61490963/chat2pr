@@ -302,20 +302,106 @@ it("工作程序收到第三次資料庫故障後由佇列結束工作，環境�
   await boss.updateQueue("validate", { retryDelay: 0, retryBackoff: false });
   const queue = new ValidationQueue(db, boss);
   const counts: number[] = [];
-  await boss.work<ValidationJob>("validate", { includeMetadata: true, pollingIntervalSeconds: 1 },
-    safeQueueHandler(async jobs => {
-      for (const job of jobs) await queue.work(job, { validate: async () => {
-        counts.push(job.retryCount);
-        throw Object.assign(new Error("範例資料庫中斷"), { code: "57P01" });
-      } });
-    }));
+  await boss.work(
+    "validate",
+    { includeMetadata: true, pollingIntervalSeconds: 1 },
+    safeQueueHandler(async (jobs: JobWithMetadata<ValidationJob>[]) => {
+      for (const job of jobs)
+        await queue.work(job, {
+          validate: async () => {
+            counts.push(job.retryCount);
+            throw Object.assign(new Error("範例資料庫中斷"), { code: "57P01" });
+          },
+        });
+    }),
+  );
   await queue.enqueue(id);
-  await vi.waitFor(async () => {
-    expect(await db.one("SELECT state,retry_count FROM pgboss.job WHERE name='validate'")).toEqual({state:"failed",retry_count:2});
-  }, { timeout:15000 });
-  expect(counts).toEqual([0,1,2]);
+  await vi.waitFor(
+    async () => {
+      expect(
+        await db.one(
+          "SELECT state,retry_count FROM pgboss.job WHERE name='validate'",
+        ),
+      ).toEqual({ state: "failed", retry_count: 2 });
+    },
+    { timeout: 15000 },
+  );
+  expect(counts).toEqual([0, 1, 2]);
   expect(await queue.progress()).toEqual([]);
-  expect(await db.one("SELECT enabled,validation_error,setup_status FROM projects WHERE id=$1",[id])).toMatchObject({
-    enabled:true,validation_error:expect.stringContaining("自動重試次數已用完"),setup_status:expect.stringContaining("重新驗證")
+  expect(
+    await db.one(
+      "SELECT enabled,validation_error,setup_status FROM projects WHERE id=$1",
+      [id],
+    ),
+  ).toMatchObject({
+    enabled: true,
+    validation_error: expect.stringContaining("自動重試次數已用完"),
+    setup_status: expect.stringContaining("重新驗證"),
   });
 });
+
+it.each(["設定改版", "遺失", "遺失後接回", "另一次驗證通過"])(
+  "最後一次佇列工作開始以前已%s，保留較新的結果",
+  async (change) => {
+    const id = await fixture();
+    await boss.updateQueue("validate", { retryDelay: 0, retryBackoff: false });
+    const queue = new ValidationQueue(db, boss);
+    await queue.enqueue(id);
+    const validate = vi.fn(async () => {
+      throw Object.assign(new Error("範例連線中斷"), { code: "57P01" });
+    });
+    for (const retry of [0, 1]) {
+      const [job] = await boss.fetch<ValidationJob>("validate", {
+        includeMetadata: true,
+      });
+      expect(job!.retryCount).toBe(retry);
+      await expect(queue.work(job!, { validate })).rejects.toThrow(
+        "範例連線中斷",
+      );
+      await boss.fail("validate", job!.id, { message: "範例錯誤" });
+    }
+    if (change === "設定改版")
+      await db.query(
+        "UPDATE projects SET config_version=config_version+1 WHERE id=$1",
+        [id],
+      );
+    if (change === "另一次驗證通過")
+      await db.query(
+        "UPDATE projects SET validated_at=now(),setup_status='較新的驗證已完成' WHERE id=$1",
+        [id],
+      );
+    if (change.startsWith("遺失")) {
+      await db.query(
+        "UPDATE projects SET repo_missing_at=now(),validation_error='儲存庫已遺失' WHERE id=$1",
+        [id],
+      );
+      if (change === "遺失後接回")
+        await db.query(
+          "UPDATE projects SET repo_missing_at=NULL,validation_error=NULL WHERE id=$1",
+          [id],
+        );
+    }
+    const state = () =>
+      db.one(
+        "SELECT enabled,validated_at,repo_missing_at,validation_error,setup_plan,setup_status FROM projects WHERE id=$1",
+        [id],
+      );
+    const before = await state();
+    const [last] = await boss.fetch<ValidationJob>("validate", {
+      includeMetadata: true,
+    });
+    expect(last!.retryCount).toBe(2);
+    if (change === "設定改版") {
+      await queue.work(last!, { validate });
+      await boss.complete("validate", last!.id);
+    } else {
+      await expect(queue.work(last!, { validate })).rejects.toThrow(
+        "範例連線中斷",
+      );
+      await boss.fail("validate", last!.id, { message: "範例錯誤" });
+    }
+    expect(await state()).toEqual(before);
+    expect(validate).toHaveBeenCalledTimes(change === "設定改版" ? 2 : 3);
+    expect(await boss.fetch("validate")).toHaveLength(0);
+  },
+);
