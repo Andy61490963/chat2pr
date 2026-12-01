@@ -144,7 +144,7 @@ export async function markRepoMissing(
 
 /** 接回專案後須先確認上次發布的結果；管理者核准了新版本也不能把舊 PR 當作新成果。 */
 export async function checkLostPublication(db: Database, github: GitHub, project: Project, task: Task) {
-  const previous = await db.one<{ target: { repo: string; repoId: string | null; branch: string; base: string } }>(
+  const previous = await db.one<{ target: { repo: string; repoId: string | null; branch: string; base: string; number?: number } }>(
     `SELECT result->'lostPublication' AS target FROM runs
      WHERE task_id=$1 AND change_project_id=$2 AND result ? 'lostPublication' ORDER BY started_at DESC LIMIT 1`,
     [task.id, project.id],
@@ -156,7 +156,7 @@ export async function checkLostPublication(db: Database, github: GitHub, project
     ? target.repoId === String(project.repo_id)
     : target.repo.toLowerCase() === repo;
   const pr = same ? await github.findPr(project, target.branch) : undefined;
-  const confirmed = pr && pr.head.ref === target.branch && pr.base.ref === target.base &&
+  const confirmed = pr && (target.number === undefined || target.number === pr.number) && pr.head.ref === target.branch && pr.base.ref === target.base &&
     pr.head.repo?.full_name.toLowerCase() === repo && pr.base.repo.full_name.toLowerCase() === repo;
   if (confirmed && pr.state === "closed" && !pr.merged_at) return false;
   const detail = confirmed

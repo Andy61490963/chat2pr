@@ -2318,7 +2318,11 @@ ${querySummary(answer)}`,
           "UPDATE tasks SET status='ready',pr_number=$2,pr_url=$3,last_error=NULL,updated_at=now() WHERE id=$1 AND version=$4 AND status='reviewing' RETURNING id",
           [task.id, pr.number, pr.html_url, task.version],
         );
-        if (!updated.rowCount) return false;
+        if (!updated.rowCount) {
+          // 遺失時已記下分支。遠端回覆後補記確切的 PR 編號，供重新核准時比對。
+          await c.query("UPDATE runs SET result=jsonb_set(result,'{lostPublication,number}',to_jsonb($2::int)) WHERE id=$1 AND result ? 'lostPublication'", [runId, pr.number]);
+          return false;
+        }
         await c.query("UPDATE runs SET result=$2 WHERE id=$1", [
           runId,
           JSON.stringify({
