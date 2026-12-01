@@ -173,7 +173,7 @@ export async function applyAnswer(
   // 回答不會增加圖片；先檢查，再用一次更新同時存下回答與狀態。
   const blockers = ready ? await imageBlockersFor(c, task) : undefined;
   let auto = blockers?.length === 0 && task.auto_continue_version === task.version;
-  if (auto && (await c.query("SELECT 1 FROM runs WHERE task_id=$1 AND version=$2 LIMIT 1", [task.id, task.version - 1])).rowCount)
+  if (auto && (await c.query("SELECT 1 FROM notifications WHERE task_id=$1 AND kind='input_required' LIMIT 1", [task.id])).rowCount)
     auto = await sourcesUnchanged(c, task);
   const t = (
     await c.query<Task>(

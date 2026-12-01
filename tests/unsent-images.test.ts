@@ -966,7 +966,7 @@ describe("按鈕回答後的純文字任務", () => {
       await db.query("DROP FUNCTION check_input_update_324() CASCADE");
     }
   });
-  it.each(["編輯", "撤回", "到期", "換分支", "換專案", "解除綁定", "新增風險"] as const)(
+  it.each(["編輯", "撤回", "到期", "指定後到期", "換分支", "換專案", "解除綁定", "新增風險"] as const)(
     "查詢執行中補問後%s，保存看板回答但不再排程", async change => {
       await start("discord");
       const second = await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例工具','example/tools',true,now()) RETURNING id");
@@ -980,7 +980,12 @@ describe("按鈕回答後的純文字任務", () => {
       const source = task.source_ids[0];
       if (change === "編輯") await ingestDiscord(db, { type: "update", channel, botId, id: source.replace(/^discord:/, ""), text: "修改範例報表", editedAt: new Date().toISOString() });
       if (change === "撤回") await ingestDiscord(db, { type: "delete", channel, id: source.replace(/^discord:/, "") });
-      if (change === "到期") await db.query("UPDATE messages SET received_at=now()-interval '32 days' WHERE id=$1", [source]);
+      if (change === "指定後到期") {
+        await must(task.id, "assign");
+        const assigned = await latestTask();
+        expect(assigned.auto_continue_version).toBe(assigned.version);
+      }
+      if (change === "到期" || change === "指定後到期") await db.query("UPDATE messages SET received_at=now()-interval '32 days' WHERE id=$1", [source]);
       if (change === "換分支") {
         vi.spyOn(GitHub.prototype, "base").mockResolvedValue("base-sha");
         await must(task.id, "target", { target_branch: "develop" });
