@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, expect, it } from "vitest";
+import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { db, reset, fixture, confirmTask } from "./helpers.js";
 import {
   Execution,
@@ -45,6 +45,7 @@ async function autoScenario(
     modelText?: string;
     excludedProof?: { path: string; content: string };
     acceptance?: string;
+    phaseStarted?: (phase: string, timeoutMs: number) => void;
     reviewObservation?: (observation: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string; evidenceRequest?: string };
     review?: { passed: boolean; findings: string[]; notes?: string[]; blocker?: string; evidenceBasis?: string };
   } = {},
@@ -101,6 +102,7 @@ async function autoScenario(
     async call<T>(path: string, raw: unknown): Promise<T> {
       const body = raw as {
         phase?: string;
+        timeoutMs?: number;
         job?: { prompt?: string; feedback?: string; testObservation?: unknown };
       };
       const ok: PhaseResult = { exitCode: 0, stdout: "", stderr: "" };
@@ -120,6 +122,7 @@ async function autoScenario(
           }),
         } as T;
       if (path !== "phase") return ok as T;
+      opts.phaseStarted?.(body.phase!, body.timeoutMs!);
       if (body.phase === "test") {
         testCalls++;
         return { ...(queue.shift() ?? ok), imageId: opts.imageIds?.[testCalls - 1] ?? `sha256:${"1".repeat(64)}` } as T;
@@ -282,6 +285,31 @@ it("審查指出缺少可信基底證據時，不發布也不花掉程式修復�
     commandDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
   })]);
   expect((await run.reload()).last_error).toContain("缺少可信測試證據");
+});
+
+it.each([500, 120000])("補證剩餘 %i 毫秒時，不啟動超出剩餘時間的容器或程式修復", async remaining => {
+  const durations: number[] = [];
+  const originalNow = Date.now;
+  let offset = 0, reviewing = false;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => originalNow() + offset);
+  try {
+    const run = await autoScenario([ok,ok,ok,ok], {
+      additions:["docs/example.md","tests/ExampleTests.cs"],
+      phaseStarted: (phase, timeout) => {
+        if (reviewing) durations.push(timeout);
+        if (phase === "review" && !reviewing) {
+          offset += timeout - remaining;
+          reviewing = true;
+        }
+      },
+      reviewObservation: observation => (observation as {replay?:unknown}).replay
+        ? {passed:true,blocker:"none",findings:[],notes:[]}
+        : {passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["需要複驗"],notes:[]},
+    });
+    await run.execution.execute(run.task.id);
+    expect(durations.every(duration => duration <= remaining)).toBe(true);
+    expect(run.counts()).toMatchObject({ published:remaining < 1000 ? 0 : 1, coded:1, testCalls:remaining < 1000 ? 3 : 4 });
+  } finally { clock.mockRestore(); }
 });
 
 it("隔離環境的審查可要求可信複驗，不把必須人工驗證的條件列為阻擋類型", async () => {
