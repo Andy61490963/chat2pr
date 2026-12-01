@@ -85,6 +85,35 @@ it("人工備註超過顯示上限時維持原本規則：列出前 10 項，每
   expect(listed[0]).not.toContain(notes[0].slice(0, 410));
 });
 
+it.each(["通過", "缺證", "要求修改"])(
+  "審查%s，但審查期間候選內容改變：不發布也不修復，這份候選不再接續",
+  async (decision) => {
+    const run = await reviewRun({
+      review: () =>
+        decision === "通過"
+          ? reviewDecision()
+          : decision === "缺證"
+            ? evidence(["缺少量測"])
+            : reviewDecision(["按鈕文字仍是舊名稱"]),
+      atReview: () => run.changeCandidate(),
+    });
+    await run.execute();
+    expect((await run.reload()).status).toBe("failed");
+    expect((await run.reload()).last_error).toContain("改變了候選檔案");
+    expect(run.counts).toEqual({
+      coded: 1,
+      tested: 1,
+      reviewed: 1,
+      published: 0,
+    });
+    expect(
+      await db.one(
+        "SELECT result->'candidate'->>'settled' AS settled FROM runs",
+      ),
+    ).toEqual({ settled: "true" });
+  },
+);
+
 const password = "ExamplePassword";
 it.each<[string, string[], string[], string[]]>([
   ["只在 findings", ["缺少壓力測試量測"], [], ["缺少壓力測試量測"]],

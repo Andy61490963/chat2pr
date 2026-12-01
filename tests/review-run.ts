@@ -128,6 +128,10 @@ export async function reviewRun(opts: {
     feedback,
     published,
     report: () => report,
+    /** 改變工作副本裡的候選，模擬測試或審查動到檔案。 */
+    changeCandidate: () => {
+      workspace = workspace.map((file) => ({ ...file, content: "Yg==" }));
+    },
     /** 執行器停止或恢復：停止時所有請求都連不上。 */
     online: (value: boolean) => {
       online = value;
