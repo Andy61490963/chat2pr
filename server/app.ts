@@ -441,7 +441,7 @@ export async function buildApp(
         const before = `${from?.user?.login ?? from?.organization?.login ?? owner}/${body.changes?.repository?.name?.from ?? name}`;
         const hit = (
           await c.query(
-            "SELECT id,repo,repo_revision,config_version FROM projects WHERE repo_id=$1 OR (repo_id IS NULL AND lower(repo)=lower($2)) ORDER BY repo_id NULLS LAST LIMIT 1",
+            "SELECT id,repo,repo_revision FROM projects WHERE repo_id=$1 OR (repo_id IS NULL AND lower(repo)=lower($2)) ORDER BY repo_id NULLS LAST LIMIT 1",
             [body.repository.id, before],
           )
         ).rows[0] as CheckedRepo | undefined;
@@ -1435,6 +1435,19 @@ export async function buildApp(
       const resetPending =
         old.enabled !== b.enabled || mode !== old.trigger_mode;
       // 啟用前累積的訊息不追溯判讀；移除專案時，已排程到該專案的工作改為待審核。
+      // 先取得觸發器與外鍵稍後需要的專案鎖。兩個群組互換專案時也依相同順序。
+      const changes = await c.query<{ id: string; removed: boolean }>(
+        `SELECT coalesce(old.project_id,wanted.id) AS id,wanted.id IS NULL AS removed
+         FROM (SELECT project_id FROM group_projects WHERE group_id=$1) old
+         FULL JOIN unnest($2::uuid[]) wanted(id) ON old.project_id=wanted.id
+         WHERE old.project_id IS NULL OR wanted.id IS NULL ORDER BY id`,
+        [id, ids],
+      );
+      for (const change of changes.rows) {
+        await c.query(change.removed
+          ? "SELECT id FROM projects WHERE id=$1 FOR UPDATE"
+          : "SELECT id FROM projects WHERE id=$1 FOR KEY SHARE", [change.id]);
+      }
       if (resetPending)
         await c.query("UPDATE messages SET processed=true WHERE group_id=$1", [
           id,
