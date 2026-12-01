@@ -47,6 +47,7 @@ async function autoScenario(
     buildOnly?: boolean;
     previousContent?: string;
     keepSetup?: boolean;
+    failCleanTest?: boolean;
     dotnet?: boolean;
     imageIds?: string[];
     modelText?: string;
@@ -149,7 +150,7 @@ async function autoScenario(
       if (body.phase === "test") {
         testCalls++;
         commands.push(body.command);
-        return { ...(queue.shift() ?? ok), imageId: opts.imageIds?.[testCalls - 1] ?? `sha256:${"1".repeat(64)}` } as T;
+        return { ...(opts.failCleanTest && testCalls>1 && !workspaceChanged ? redBaseline : queue.shift() ?? ok), imageId: opts.imageIds?.[testCalls - 1] ?? `sha256:${"1".repeat(64)}` } as T;
       }
       if (body.phase === "code") {
         coded++;
@@ -250,12 +251,20 @@ it.each([300,800])("修改後剩半秒，收集耗時 %i 毫秒時只接續已�
       if(!tracking)return;
       if(phase==="code"){now+=left-500;seen=true;}
       else if(seen&&phase==="collect"){now+=cost;seen=false;}
+      else if(phase==="test") now+=1000;
     }});
     tracking=true;
     await run.execution.execute(run.task.id);
     expect((await run.reload()).status).toBe(cost===300?"queued":"failed");
     expect(await db.query("SELECT id FROM runs WHERE task_id=$1 AND result->'candidate' IS NOT NULL",[run.task.id])).toHaveLength(cost===300?1:0);
   } finally {clock.mockRestore();}
+});
+
+it("快取命中時基底命令本會失敗、候選通過，仍只依候選測試發布",async()=>{
+  const run=await autoScenario([ok,ok],{keepSetup:true,failCleanTest:true});
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({coded:1,testCalls:2,published:1});
+  expect(run.observations[0]).toMatchObject({baselineStatus:"not_run",conclusion:null});
 });
 
 const modes = ["none", "commandPair"];
@@ -368,7 +377,7 @@ it.each(["基底", "命令"])("設定指紋命中但%s不同時，先前的成�
   expect(run.commands.at(-1)).toBe(change === "基底" ? "npm test" : "npm run test:all");
   const failure = parseFailure((await run.reload()).last_error);
   expect(failure?.plain).not.toBe("還沒修改前，目標分支本身就建置或測試失敗");
-  expect((await run.reload()).last_error).toContain("一次自動修復");
+  expect(failure?.plain).toBe("AI 修改後，測試或獨立審查仍沒有通過");
   expect(run.counts().feedback).toContain("StockTests");
 });
 
@@ -440,7 +449,7 @@ it.each([500, 120000])("補證剩餘 %i 毫秒時，不啟動超出剩餘時間�
     const run = await autoScenario([ok,ok,ok,ok], {
       additions:["docs/example.md","tests/ExampleTests.cs"],
       phaseStarted: (phase, timeout) => {
-        if (reviewing) durations.push(timeout);
+        if (reviewing && phase === "test") durations.push(timeout);
         if (phase === "review" && !reviewing) {
           offset += timeout - remaining;
           reviewing = true;

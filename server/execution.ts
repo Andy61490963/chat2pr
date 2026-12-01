@@ -1468,7 +1468,7 @@ export class Execution {
         );
         const markNotDispatched = await beforeDispatch?.();
         const phaseTimeoutMs = deadline - Date.now();
-        if (phaseTimeoutMs < 1000) {
+        if (beforeDispatch && phaseTimeoutMs < 1000) {
           await markNotDispatched?.();
           throw new AppError(408, `任務超過 ${s.task_minutes} 分鐘限制`);
         }
@@ -1479,7 +1479,7 @@ export class Execution {
               runId,
               image: project.image,
               phase: name,
-              timeoutMs: phaseTimeoutMs,
+              timeoutMs: Math.max(1000, phaseTimeoutMs),
               // 管理者選擇完全開放（或專案開啟完全存取）時，開發、測試、審查容器可直接連網際網路與公司內網。
               open: s.container_network === "open" || full,
               ...(full
@@ -1630,7 +1630,7 @@ export class Execution {
       let knownFailures = "";
       let baselineExitCode: number | null = null;
       let baselineImageId: string | null = null;
-      if (setup && task.mode !== "query") {
+      if (setup && !setup.cached && task.mode !== "query") {
         const baseline = await phase("test", { command: testCommand });
         assertTestEnvironment(baseline);
         baselineExitCode = baseline.exitCode;
@@ -2206,6 +2206,7 @@ ${querySummary(answer)}`,
                   baselineImageId, test.imageId, files, changes.manifest),
                 limitation: "僅比對同次執行的命令退出碼；仍須逐檔審查新增內容沒有改變測試選取或執行。未取得逐項報告，不證明略過項目相同。",
                 baselineExitCode,
+                baselineStatus: baselineExitCode === null ? "not_run" : baselineExitCode === 0 ? "passed" : "failed",
                 candidateExitCode: test.exitCode,
               } : null,
               diff: changes.diff,
