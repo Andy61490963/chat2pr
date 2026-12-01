@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { db, reset, fixture, confirmTask } from "./helpers.js";
 import {
   Execution,
@@ -41,6 +42,7 @@ async function autoScenario(
     path?: string;
     additions?: string[];
     keepSetup?: boolean;
+    dotnet?: boolean;
     imageIds?: string[];
     modelText?: string;
     excludedProof?: { path: string; content: string };
@@ -85,12 +87,19 @@ async function autoScenario(
       html_url: "https://github.com/test/repo/pull/2",
     } as Awaited<ReturnType<GitHub["publish"]>>;
   };
+  const projectFiles: Record<string, string> = opts.dotnet
+    ? { "tests/Example.Tests.csproj": '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /></ItemGroup></Project>' }
+    : { "package.json": '{"scripts":{"test":"vitest run"}}' };
   github.setupContext = async () => ({
-    files: { "package.json": '{"scripts":{"test":"vitest run"}}' },
+    files: projectFiles,
     locks: [],
   });
   const queue = [...tests];
   const observations: unknown[] = [];
+  const commands: (string | undefined)[] = [];
+  const content = (path: string) => Buffer.from(opts.dotnet
+    ? path.endsWith(".cs") ? "using Xunit; public class ExampleTests { [Fact] public void Example() => Assert.Equal(4, 2 + 2); }" : "# 示範驗收說明"
+    : "a");
   let workspaceChanged = false;
   let coded = 0,
     testCalls = 0,
@@ -107,6 +116,7 @@ async function autoScenario(
       const body = raw as {
         phase?: string;
         timeoutMs?: number;
+        command?: string;
         job?: { prompt?: string; feedback?: string; testObservation?: unknown };
       };
       const ok: PhaseResult = { exitCode: 0, stdout: "", stderr: "" };
@@ -115,11 +125,11 @@ async function autoScenario(
           ...ok,
           stdout: JSON.stringify({
             final: JSON.stringify({
-              install: "npm ci",
-              test: "npm test",
+              install: opts.dotnet ? "dotnet restore tests/Example.Tests.csproj" : "npm ci",
+              test: opts.dotnet ? "dotnet test tests/Example.Tests.csproj --no-restore" : "npm test",
               verification: "tests",
               explanation: "依實際套件設定執行測試",
-              evidence: [
+              evidence: opts.dotnet ? [{ path: "tests/Example.Tests.csproj", quote: "Microsoft.NET.Test.Sdk" }] : [
                 { path: "package.json", quote: '"test":"vitest run"' },
               ],
             }),
@@ -129,6 +139,7 @@ async function autoScenario(
       opts.phaseStarted?.(body.phase!, body.timeoutMs!);
       if (body.phase === "test") {
         testCalls++;
+        commands.push(body.command);
         return { ...(queue.shift() ?? ok), imageId: opts.imageIds?.[testCalls - 1] ?? `sha256:${"1".repeat(64)}` } as T;
       }
       if (body.phase === "code") {
@@ -143,8 +154,8 @@ async function autoScenario(
           ...ok,
           stdout: JSON.stringify({
             ...(opts.excludedProof ? { comparison: opts.excludedProof } : {}),
-            ...(workspaceChanged && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: null, after: { bytes: 1, mode: "100644", hash: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" } })) } : {}),
-            files: workspaceChanged && opts.additions ? opts.additions.map(path => ({ path, content: observations.length === opts.changedOnReview ? "Yg==" : "YQ==", mode: "100644" })) : workspaceChanged
+            ...(workspaceChanged && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: null, after: { bytes: content(path).length, mode: "100644", hash: createHash("sha256").update(content(path)).digest("hex") } })) } : {}),
+            files: workspaceChanged && opts.additions ? opts.additions.map(path => ({ path, content: observations.length === opts.changedOnReview ? "Yg==" : content(path).toString("base64"), mode: "100644" })) : workspaceChanged
               ? [
                   {
                     path: opts.path ?? "src/stock.ts",
@@ -193,6 +204,7 @@ async function autoScenario(
     setSha: (next: string) => (sha = next),
     counts: () => ({ coded, testCalls, published, prompt, feedback }),
     observations,
+    commands,
     restart: () => new Execution(db, github, new Line(db), new Budget(db), runner),
     reload: (id = task.id) =>
       db.one<Task>("SELECT * FROM tasks WHERE id=$1", [id]),
@@ -202,6 +214,7 @@ async function autoScenario(
 it("只新增說明與一項測試，兩次完整命令成功而有三十四項略過時，不重修且保留逐項狀態待確認", async () => {
   const output = (passed: number) => ({ exitCode: 0, stdout: `Passed!  - Failed: 0, Passed: ${passed}, Skipped: 34, Total: ${passed + 34}`, stderr: "" });
   const run = await autoScenario([output(10), output(10), output(11)], {
+    dotnet: true,
     keepSetup: true,
     additions: ["docs/example.md", "tests/ExampleTests.cs"],
     reviewObservation: observation => {
@@ -213,6 +226,7 @@ it("只新增說明與一項測試，兩次完整命令成功而有三十四項�
   });
   await run.execution.execute(run.task.id);
   expect(run.counts()).toMatchObject({ coded: 1, published: 1, testCalls: 3 });
+  expect(run.commands.slice(-2)).toEqual(Array(2).fill("dotnet test tests/Example.Tests.csproj --no-restore"));
   const task = await db.one<{ review_note: string }>("SELECT review_note FROM tasks WHERE id=$1", [run.task.id]);
   expect(task.review_note).toContain("略過的三十四項是否相同仍待人工確認");
 });
