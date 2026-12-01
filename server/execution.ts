@@ -51,6 +51,7 @@ import { parseConnectionCode } from "../shared/triage-diagnostic.js";
 import { parseUpstreamFailure, taskRetryDelays, upstreamFailureText, type UpstreamFailure } from "../shared/upstream-failure.js";
 import {
   classifyFailure,
+  type FailureExplanation,
   failureDigest,
   timeoutPlain,
   failureNotice,
@@ -123,6 +124,12 @@ const toolHint = (output: string) =>
 
 /** 專案 validation_error 裡，白話說明與原始輸出摘要之間的分隔行。 */
 export const validationOutputMark = "\n\n--- 原始輸出摘要 ---\n";
+
+class ReviewBlocked extends AppError {
+  constructor(readonly explanation: FailureExplanation) {
+    super(422, `${explanation.plain}。${explanation.action}。${explanation.detail}`);
+  }
+}
 
 /** 執行中系統被暫停：工作放回排隊，恢復派工後自動繼續，不算失敗。 */
 export class PausedStop extends AppError {
@@ -2198,18 +2205,23 @@ ${querySummary(answer)}`,
           const result = JSON.parse(JSON.parse(review.stdout).final);
           await stable();
           if (result?.blocker === "evidence" || result?.blocker === "environment") {
-            await settle();
             const reason = result.blocker === "evidence" ? "缺少可信測試證據" : "目前環境無法驗證必要條件";
             const next = result.blocker === "evidence" ? "請管理者核對基底與候選的測試紀錄後重試" : "請管理者確認必要的測試環境後重試";
             const detail = reviewVerdict(result).findings.join("；");
-            throw new AppError(422, `${reason}；未發布，也未進入程式修復。${next}。${redact(detail).slice(0, 800)}`);
+            throw new ReviewBlocked({
+              category: result.blocker === "evidence" ? "system" : "environment",
+              plain: `${reason}；修改已保留，未發布`, action: next,
+              group: `${reason}，請管理者確認後接續驗證`, detail: keyErrorLines(redact(detail), 3, 800),
+            });
           }
           if (result?.blocker !== undefined && !(
             (result.blocker === "none" && result.passed === true) ||
             (result.blocker === "change" && result.passed === false && !reviewVerdict(result).passed)
           )) {
-            await settle();
-            throw new AppError(422, "審查結果與阻擋原因不一致，未發布；請管理者核對審查紀錄後重試");
+            throw new ReviewBlocked({
+              category: "system", plain: "審查結果與阻擋原因不一致，未發布",
+              action: "請管理者核對審查紀錄後重試", group: "請管理者確認審查結果後接續驗證", detail: "",
+            });
           }
           const verdict = reviewVerdict(result);
           reviewNotes = verdict.notes;
@@ -2498,8 +2510,8 @@ ${querySummary(answer)}`,
       const timedOut = inference.failure
         ? inference.failure.kind === "phase_deadline"
         : classifyFailure(raw).plain === timeoutPlain;
-      const kept = timedOut ? pending : undefined;
-      const failure = images
+      const kept = timedOut && !(cause instanceof ReviewBlocked) ? pending : undefined;
+      const failure = cause instanceof ReviewBlocked ? cause.explanation : images
         ? imageFailure(images.blockers)
         : classifyFailure(
             kept
@@ -2566,7 +2578,7 @@ ${querySummary(answer)}`,
             [taskId, `%需求版本 ${current.version}，%`],
           ))!.n
         : 0;
-      const delay = taskRetryDelays(failure.category, inference.failure)[used];
+      const delay = cause instanceof ReviewBlocked ? undefined : taskRetryDelays(failure.category, inference.failure)[used];
       if (current && delay !== undefined) {
         const requeued = await this.db.transaction(async (client) => {
           const result = await client.query(
