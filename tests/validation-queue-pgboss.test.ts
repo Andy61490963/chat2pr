@@ -1,5 +1,5 @@
 import { PgBoss, type JobWithMetadata } from "pg-boss";
-import { afterAll, afterEach, beforeEach, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { db, fixture, reset } from "./helpers.js";
 import {
   ValidationQueue,
@@ -152,3 +152,66 @@ it("Codex 額度受阻時交接成等待額度的新工作，下一輪先確認�
   // 等額度期間再按驗證仍視為已在驗證中。
   expect(await queue.enqueue(id)).toBe(false);
 });
+
+it.each(["已啟用","已停用","第二次成功","最後更改設定","最後遺失","最後接回","新驗證完成","新驗證持鎖","原因寫入失敗","次數未知"])(
+  "實際佇列耗盡重試才保留可處理的原因，%s",async situation=>{
+    const id=await fixture();
+    if(situation==="已停用") await db.query("UPDATE projects SET enabled=false WHERE id=$1",[id]);
+    const before=await db.one("SELECT enabled,validated_at,setup_plan FROM projects WHERE id=$1",[id]);
+    const queue=new ValidationQueue(db,boss);
+    await boss.updateQueue("validate",{retryDelay:0,retryBackoff:false});
+    await queue.enqueue(id);
+    const sentinel=Object.assign(new Error("ExamplePrivateValue329"),{code:"57P01"});
+    const held=await db.pool.connect();
+    const query=db.query.bind(db);
+    let observations=0,calls=0;
+    const writes=vi.spyOn(db,"query").mockImplementation(async (sql,params)=>{
+      if(situation==="原因寫入失敗" && sql.includes("UPDATE projects SET") && sql.includes("validation_error") && calls===3){
+        observations++;throw new Error("範例儲存未完成");
+      }
+      return query(sql,params);
+    });
+    try {
+      for(let attempt=0;attempt<3;attempt++){
+        const [job]=await boss.fetch<ValidationJob>("validate",{includeMetadata:true});
+        expect(job?.retryCount).toBe(attempt);
+        expect(job?.retryLimit).toBe(2);
+        const current=await db.one("SELECT validation_error FROM projects WHERE id=$1",[id]);
+        expect(current.validation_error).toBeNull();
+        const work=queue.work(situation==="次數未知"?{...job!,retryLimit:undefined as unknown as number}:job!,{
+          validate:async()=>{
+            calls++;
+            if(situation==="第二次成功" && calls===2)return {ok:true};
+            if(calls===3){
+              if(situation==="最後更改設定")await db.query("UPDATE projects SET config_version=config_version+1,setup_status='範例設定已變更' WHERE id=$1",[id]);
+              if(situation==="最後遺失"||situation==="最後接回"){
+                await db.query("UPDATE projects SET repo_missing_at=now(),validation_error='範例儲存庫遺失' WHERE id=$1",[id]);
+                if(situation==="最後接回")await db.query("UPDATE projects SET repo_missing_at=NULL,validation_error=NULL,setup_status='範例專案已接回' WHERE id=$1",[id]);
+              }
+              if(situation==="新驗證完成") await db.query("UPDATE projects SET validated_at=now(),setup_status='範例驗證成功' WHERE id=$1",[id]);
+              if(situation==="新驗證持鎖")await held.query("SELECT pg_advisory_lock(hashtext($1))",["validate:"+id]);
+            }
+            throw sentinel;
+          }
+        });
+        if(situation==="第二次成功" && attempt===1){await work;await boss.complete("validate",job!.id);break;}
+        await expect(work).rejects.toThrow();
+        await boss.fail("validate",job!.id,{message:"範例暫時故障"});
+      }
+      expect(await boss.fetch("validate")).toHaveLength(0);
+      expect(calls).toBe(situation==="第二次成功"?2:3);
+      const saved=await db.one("SELECT enabled,validated_at,setup_plan,setup_status,validation_error FROM projects WHERE id=$1",[id]);
+      const history=await db.query("SELECT state,retry_count FROM pgboss.job WHERE name='validate'");
+      expect(history).toEqual([{state:situation==="第二次成功"?"completed":"failed",retry_count:calls-1}]);
+      if(situation!=="新驗證完成")expect(saved).toMatchObject(before);
+      if(["已啟用","已停用"].includes(situation)){
+        expect(saved.validation_error).toContain("資料庫");expect(saved.setup_status).toContain("重新驗證");
+        expect(saved.validation_error).not.toContain("ExamplePrivateValue329");
+      } else {
+        expect(saved.validation_error).toBe(situation==="最後遺失"?"範例儲存庫遺失":null);
+        if(situation==="原因寫入失敗") expect(observations).toBe(1);
+        if(situation==="新驗證完成")expect(saved.setup_status).toBe("範例驗證成功");
+      }
+    } finally {writes.mockRestore();await held.query("SELECT pg_advisory_unlock_all()");held.release();}
+  }
+);
