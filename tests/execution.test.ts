@@ -2617,6 +2617,19 @@ it.each(["change", "query"])(
   },
 );
 
+it("舊格式明確退回，即使意見寫未發現缺陷也不能改判通過", async () => {
+  const run = await scenario();
+  const orig = run.runner.call.bind(run.runner);
+  run.runner.call = async <T>(path:string,raw:unknown):Promise<T> => {
+    const result = await orig<T>(path, raw);
+    if ((raw as {phase?:string}).phase !== "review") return result;
+    return {...result, stdout:JSON.stringify({final:JSON.stringify({passed:false,findings:["未發現缺陷"]})})} as T;
+  };
+  await run.execution.execute(run.task.id);
+  expect((await db.one<Task>("SELECT * FROM tasks WHERE id=$1",[run.task.id])).status).toBe("failed");
+  expect(run.counts().codeCalls).toBe(1);
+});
+
 it("審查員把「未發現缺陷」寫進 findings 也不擋發布；人工驗收提醒寫進 PR 的待人工確認", async () => {
   const s = await scenario();
   let report = "";
