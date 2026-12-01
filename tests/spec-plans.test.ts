@@ -15,7 +15,7 @@ import { Line } from "../server/line.js";
 import { startJobs, recoverInterrupted } from "../server/jobs.js";
 import { checkStuckTasks } from "../server/stuck-tasks.js";
 import { Budget } from "../server/budget.js";
-import { db, fixture, reset, session } from "./helpers.js";
+import { confirmTask, db, fixture, reset, session } from "./helpers.js";
 import type {
   PlanItem,
   PlanSelection,
@@ -1181,21 +1181,26 @@ it("撤回一個附件會在同筆交易清空其他步驟的衍生文字", asyn
   expect(await db.one("SELECT status,draft_steps FROM spec_plans WHERE id=$1",[plan.id])).toEqual({status:"stale",draft_steps:[]});
 });
 
-it("暫停派工時較早的規劃仍讓同群組一般任務收到一則等待通知", async () => {
-  await start((await seed(1)).source);
-  await db.query("UPDATE tasks SET created_at=now()-interval '1 hour' WHERE spec_plan_id IS NOT NULL");
-  await db.query("INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,approved_version,dedupe_key) VALUES($1,'group-a','範例查詢','摘要','[]','queued','query',1,'samplequery')",[target.projectId]);
+it.each(["暫停派工","訂閱額度不足"].flatMap(reason=>["規劃較早","一般較早","只有規劃","一般對照"].map(order=>[reason,order])))("%s等待通知只送給一般成員工作：%s", async (reason,order) => {
+  if(order!=="一般對照") await start((await seed(1)).source);
+  let memberId:string|undefined;
+  if(order!=="只有規劃") {
+    const member=await db.one<{id:string}>(`INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,approved_version,dedupe_key)
+      VALUES($1,'group-a','範例查詢','摘要','[]','queued','query',1,'samplequery') RETURNING id`,[target.projectId]);
+    memberId=member.id;
+  }
+  await db.query("UPDATE tasks SET created_at=now()-interval '1 hour' WHERE (spec_plan_id IS NULL)=$1",[order==="一般較早"]);
   await db.query("UPDATE groups SET reply_mode='all'");
-  await db.query(`UPDATE settings SET value=value||'{"paused":true}'::jsonb`);
+  await db.query("UPDATE settings SET value=value||$1::jsonb",[JSON.stringify({paused:reason==="暫停派工",ai_mode:"subscription"})]);
   vi.stubEnv("DATABASE_URL",db.pool.options.connectionString!);
   vi.stubGlobal("fetch", async () => { throw new Error("測試禁止連外"); });
   try {
-    const jobs = await startJobs(db,{runner:{call:async()=>({removed:[]})} as unknown as Runner});
+    const runner={call:async()=>({removed:[]}),account:async()=>({allowed:false,checkedAt:new Date().toISOString()})} as unknown as Runner;
+    const jobs = await startJobs(db,{runner});
     await jobs.stop();
-    expect(await db.query("SELECT kind FROM notifications WHERE kind='group_waiting'")).toEqual([{kind:"group_waiting"}]);
+    expect(await db.query("SELECT task_id FROM notifications WHERE kind='group_waiting'")).toEqual(memberId?[{task_id:memberId}]:[]);
   } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
 });
-
 it.each(["超量", "未送出"])("圖片%s時，建立規劃回傳處理方式且不留下工作", async kind => {
   const list = await seed(1);
   const image = await sharp({create:{width:1,height:1,channels:3,background:"white"}}).png().toBuffer();
@@ -1454,4 +1459,24 @@ it("群組判讀收到一般任務清單，規劃工作不會成為可選的既�
   await triage.process("group-a");
   expect(seen).toEqual([[other.id]]);
   expect(seen.flat()).not.toContain(privateTask.id);
+});
+it.each(["規劃較早","一般較早","只有規劃","一般對照"])('排隊位置通知在選取代表前排除規劃工作：%s',async order=>{
+  const {notifyQueueWaits}=await import('../server/jobs.js');
+  await db.query("UPDATE groups SET reply_mode='all'");
+  await db.query(`UPDATE settings SET value=value||'{"max_runs":1,"paused":false,"group_replies":true}'::jsonb`);
+  const plan=await start((await seed(1)).source);
+  const active=await db.one<{id:string}>("UPDATE tasks SET status='running' WHERE spec_plan_id=$1 RETURNING id",[plan.id]);
+  const reservation=await new Budget(db).reserve(3,active.id);
+  await db.query("INSERT INTO runs(task_id,version,reservation_id,model,deadline) VALUES($1,1,$2,'sample',now()+interval '1 hour')",[active.id,reservation]);
+  if(order!=="一般對照") await db.query(`INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,spec_plan_id,dedupe_key,created_at)
+    SELECT $1,'group-a','規劃排隊','摘要','[]','queued','query',$2,'sample'||n,now()-interval '1 hour' FROM generate_series(1,21) n`,[target.projectId,plan.id]);
+  let memberId:string|undefined;
+  if(order!=="只有規劃"){
+    const member=await db.one<{id:string}>(`INSERT INTO tasks(project_id,group_id,target_branch,title,summary,acceptance,status,mode,approved_version,dedupe_key,created_at,updated_at)
+      VALUES($1,'group-a','main','一般查詢','摘要','[]','queued','query',1,'member',now()-$2::interval,now()-interval '2 minutes') RETURNING id`,[target.projectId,order==="一般較早"?"2 hours":"3 minutes"]);
+    memberId=member.id;
+    await confirmTask(member.id);
+  }
+  await notifyQueueWaits(db,1);
+  expect(await db.query("SELECT task_id FROM notifications WHERE kind='group_waiting'")).toEqual(memberId?[{task_id:memberId}]:[]);
 });

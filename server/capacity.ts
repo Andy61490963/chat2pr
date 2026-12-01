@@ -379,7 +379,8 @@ export async function queueSnapshot(db: Database, taskId?: string, rowLimit: num
   const memory = disk ? null : await hostHold(db.pool);
   const holdKind: HoldKind | null = disk ? "disk" : memory ? "memory" : null;
   const hold = disk ? DISK_HOLD_TEXT : memory;
-  let free = limit - running.length;
+  const { occupied } = await db.one<{occupied:number}>("SELECT count(*)::int AS occupied FROM runs WHERE completed_at IS NULL");
+  let free = limit - occupied;
   const entries = queued.map((t, i): QueuedEntry => {
     let reason: QueueReason | null = null;
     if (settings.paused)
@@ -429,7 +430,7 @@ export async function queueSnapshot(db: Database, taskId?: string, rowLimit: num
       ...reason,
     };
   });
-  return { limit, running, hold, holdKind, queued: entries };
+  return { limit, running, occupied, hold, holdKind, queued: entries };
 }
 
 /** 單一排隊中任務的排隊資訊（任務詳情用）；任務不在排隊中時為 null。 */
