@@ -710,7 +710,7 @@ describe("管理 API", () => {
     });
     try {
       const res = await app.inject({method:"POST",url:`/api/projects/${id}/validate`,headers});
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode).toBe(202);
       expect(await project(id)).toMatchObject({enabled:false,repo_missing_at:expect.anything(),validation_error:expect.stringContaining("找不到")});
       expect(await bindings()).toHaveLength(0);
     } finally { await app.close(); }

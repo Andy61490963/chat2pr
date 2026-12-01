@@ -1025,7 +1025,10 @@ it("GitHub 請求進行中取消任務，不會被完成回覆覆蓋，並通知
       .length,
   ).toBe(1);
 });
-it.each([true,false])("發布完成時儲存庫遺失後接回，取消成功 %s，不重複開 PR", async cleaned => {
+it.each([
+  { cleaned:true, remote:"原分支" }, { cleaned:false, remote:"原分支" },
+  { cleaned:true, remote:"來源不符" }, { cleaned:true, remote:"編號不符" },
+])("發布完成時儲存庫遺失後接回，取消成功 $cleaned、$remote，不重複開 PR", async ({cleaned,remote}) => {
   const s = await scenario();
   const publish = s.github.publish.bind(s.github);
   let publishedBranch: string | undefined;
@@ -1040,7 +1043,7 @@ it.each([true,false])("發布完成時儲存庫遺失後接回，取消成功 %s
   };
   const find = vi.spyOn(s.github, "findPr").mockImplementation(async (_p, branch) => {
     if (branch !== publishedBranch) return undefined!;
-    return {number:2,html_url:"https://github.com/test/repo/pull/2",state:"open",head:{ref:branch,repo:{full_name:"test/repo"}},base:{ref:"main",repo:{full_name:"test/repo"}}} as Awaited<ReturnType<GitHub["findPr"]>>;
+    return {number:remote==="編號不符"?3:2,html_url:"https://github.com/test/repo/pull/2",state:"open",head:{ref:branch,repo:{full_name:remote==="來源不符"?"example/other":"test/repo"}},base:{ref:"main",repo:{full_name:"test/repo"}}} as Awaited<ReturnType<GitHub["findPr"]>>;
   });
   const call = s.runner.call.bind(s.runner);
   s.runner.call = async <T>(path:string, raw:unknown, timeout?:number) => {
@@ -1059,7 +1062,10 @@ it.each([true,false])("發布完成時儲存庫遺失後接回，取消成功 %s
   expect(s.counts().published).toBe(1);
   if (cleaned) {
     expect(find.mock.calls.some(([,branch]) => branch===publishedBranch)).toBe(true);
-    expect(await db.one("SELECT pr_number,pr_url FROM tasks")).toEqual({pr_number:2,pr_url:"https://github.com/test/repo/pull/2"});
+    const saved=await db.one<Task>("SELECT * FROM tasks");
+    expect(saved).toMatchObject({status:"failed",approved_version:null,
+      pr_number:remote==="原分支"?2:null,pr_url:remote==="原分支"?"https://github.com/test/repo/pull/2":null});
+    expect(saved.last_error).toContain(remote==="原分支"?"先檢視":"無法核對");
   }
 });
 
@@ -1261,6 +1267,27 @@ it("已停用且驗證過的專案遇到無關變動，保存成功結果並保�
   };
   await expect(s.execution.validate(p)).resolves.toMatchObject({ ok: true });
   expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid FROM projects")).toEqual({ enabled: false, valid: true });
+});
+
+it("儲存已驗證的專案前驗證失敗，拒絕較早的啟用並保存失敗原因", async () => {
+  const s = await scenario();
+  const p = await db.one<Project>("SELECT * FROM projects");
+  const { buildApp } = await import("../server/app.js");
+  const app = await buildApp(db);
+  const headers = await session();
+  const transaction = db.transaction.bind(db);
+  const spy = vi.spyOn(db,"transaction").mockImplementationOnce(async work => {
+    s.github.archive=async () => { throw new Error("範例測試未通過"); };
+    await expect(s.execution.validate(p)).rejects.toThrow("範例測試未通過");
+    return transaction(work);
+  });
+  try {
+    const response=await app.inject({method:"PUT",url:`/api/projects/${p.id}`,headers,payload:{...p,enabled:true}});
+    expect(response.statusCode).toBe(409);
+    expect(await db.one("SELECT enabled,validated_at,validation_error FROM projects")).toMatchObject({
+      enabled:false,validated_at:null,validation_error:expect.stringContaining("範例測試未通過"),
+    });
+  } finally { spy.mockRestore(); await app.close(); }
 });
 
 it("已知儲存庫遺失又接回後停用，先前開始的成功驗證不得保存", async () => {
