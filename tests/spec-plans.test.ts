@@ -1620,3 +1620,14 @@ it.each(planLockCases)('$plan 與 $source 的交易交錯：$first',async scenar
   if(scenario.plan==='清除衍生文字') expect(await db.one('SELECT draft_steps,adjustments,work_id FROM spec_plans WHERE id=$1',[draft!.id])).toEqual({draft_steps:[],adjustments:[],work_id:null});
   expect(await db.query("SELECT id FROM runs")).toEqual([]);
 });
+it('舊檢索參照混入規劃時即時隱藏並由遷移清除，只保留一般任務',async()=>{
+  const plan=await start((await seed(1)).source);
+  const {work_id}=await db.one<{work_id:string}>('SELECT work_id FROM spec_plans WHERE id=$1',[plan.id]);
+  const member=await db.one<{id:string}>("INSERT INTO tasks(group_id,title,summary,acceptance,dedupe_key) VALUES('group-a','範例任務','摘要','[]','member') RETURNING id");
+  const row=await db.one<{id:string}>("INSERT INTO audit(task_id,kind,detail) VALUES($1,'retrieval','範例參照') RETURNING id",[member.id]);
+  await db.query('INSERT INTO rag_references(audit_id,message_ids,task_ids) VALUES($1,$2,$3)',[row.id,[],[member.id,work_id]]);
+  const {referencedSources}=await import('../server/retrieval.js');
+  expect.soft((await referencedSources(db,member.id,'group-a'))[0].tasks).toEqual([{id:member.id,title:'範例任務'}]);
+  await db.migrate();
+  expect(await db.one('SELECT task_ids FROM rag_references WHERE audit_id=$1',[row.id])).toEqual({task_ids:[member.id]});
+});

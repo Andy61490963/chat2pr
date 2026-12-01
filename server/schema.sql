@@ -304,6 +304,10 @@ CREATE TABLE IF NOT EXISTS spec_plan_claims (
  item_id uuid PRIMARY KEY, plan_id uuid NOT NULL REFERENCES spec_plans(id) ON DELETE CASCADE
 );
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS spec_plan_id uuid REFERENCES spec_plans(id);
+UPDATE rag_references r SET task_ids=ARRAY(
+ SELECT id FROM unnest(r.task_ids) WITH ORDINALITY AS ref(id,pos)
+ WHERE NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id=ref.id AND t.spec_plan_id IS NOT NULL) ORDER BY pos)
+WHERE EXISTS(SELECT 1 FROM tasks t WHERE t.id=ANY(r.task_ids) AND t.spec_plan_id IS NOT NULL);
 DELETE FROM embeddings e USING tasks t WHERE t.spec_plan_id IS NOT NULL AND e.kind IN ('task','outcome') AND e.ref_id=t.id::text;
 DELETE FROM rag_pending e USING tasks t WHERE t.spec_plan_id IS NOT NULL AND e.kind IN ('task','outcome') AND e.ref_id=t.id::text;
 CREATE OR REPLACE VIEW rag_sources AS
