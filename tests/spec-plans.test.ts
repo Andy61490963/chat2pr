@@ -480,6 +480,9 @@ it("有原因且未安排的項目排除後，驗收與缺件都移出缺口", a
   expect(r.json().exclusions[omitted.id]).toBe("由示範報表另案處理");
   expect(r.json().gaps).not.toContain("未安排項目：" + omitted.title);
   expect(r.json().gaps).toEqual([]);
+  const restored=await action(r.json(), {...edit, restoreExcluded:[omitted.id]});
+  expect(restored.statusCode,restored.body).toBe(200);
+  expect(restored.json().gaps).toEqual(expect.arrayContaining(["未安排項目："+omitted.title,"未對應驗收："+omitted.acceptance[0].text,...omitted.missing]));
 });
 
 it.each(["捨棄", "重新規劃"])(

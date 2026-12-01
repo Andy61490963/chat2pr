@@ -298,7 +298,7 @@ function Steps({
         ))}
       <h3 className="font-semibold">驗收對照</h3>
       <ul className="divide-y">
-        {plan.items.flatMap((i) =>
+        {plan.items.filter(i => !plan.exclusions[i.id]).flatMap((i) =>
           i.acceptance.map((a) => (
             <li className="py-2" key={a.id}>
               {a.text}
@@ -315,9 +315,11 @@ function Steps({
       {plan.items
         .filter((i) => plan.exclusions[i.id])
         .map((i) => (
-          <p key={i.id}>
-            已排除「{i.title}」：{plan.exclusions[i.id]}
-          </p>
+          <div key={i.id}>
+              <p>已排除「{i.title}」：{plan.exclusions[i.id]}</p>
+              <ul>{[...i.acceptance.map(a => a.text), ...i.missing, ...i.risks].map((text,n) => <li key={n}>{text}</li>)}</ul>
+              {editable && <Button type="button" variant="outline" className={touch} disabled={busy || changed} onClick={() => save({action:"edit", order:steps.map(({key,batch})=>({key,batch})), removed:{}, restoreExcluded:[i.id]})}>取消排除「{i.title}」</Button>}
+            </div>
         ))}
       {plan.gaps.length > 0 && (
         <div>
@@ -455,7 +457,8 @@ export function PlanDialog({
             </span>
           </div>
         )}
-        {plan?.detail && <p>{plan.detail}</p>}
+        {confirm && plan && <p>重新規劃會清空目前的排除項目與原因。</p>}
+          {plan?.detail && <p>{plan.detail}</p>}
         {confirm ? (
           <TargetForm
             state={state}

@@ -50,6 +50,7 @@ const action = z.discriminatedUnion("action", [
     action: z.literal("edit"),
     version,
     order: z.array(z.strictObject({ key: z.string(), batch: version })).max(20),
+    restoreExcluded: z.array(id).optional(),
     excluded: z
       .record(id, z.string().trim().min(1, "排除來源項目請填原因").max(500))
       .optional(),
@@ -438,9 +439,14 @@ export class SpecPlans {
           for (const item of s.itemIds)
             if (!p.draft_steps.some((k) => k.itemIds.includes(item)))
               p.exclusions[item] = redact(a.removed[s.key]);
+        for (const item of a.restoreExcluded ?? []) {
+          if (!Object.hasOwn(p.exclusions, item) || Object.hasOwn(a.excluded ?? {}, item))
+            throw new AppError(400, "只能取消已排除的來源項目。");
+          delete p.exclusions[item];
+        }
         for (const [item, reason] of Object.entries(a.excluded ?? {})) {
           if (
-            !input.snapshot[item] ||
+            !Object.hasOwn(input.snapshot, item) ||
             p.draft_steps.some((step) => step.itemIds.includes(item))
           )
             throw new AppError(400, "只能排除這份草稿中未安排的來源項目。");

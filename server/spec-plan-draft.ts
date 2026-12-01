@@ -23,8 +23,8 @@ export function checkBatches(steps: Pick<DraftStep, "batch">[]) {
     count = 0;
   for (const { batch } of steps) {
     if (batch !== last) {
-      if (batch !== last + 1 || (last > 0 && count < 2))
-        throw invalid("的批次須連續，每個非末批至少兩步");
+      if (batch !== last + 1)
+        throw invalid("的批次須由一開始連續排列，請調整步驟順序或批次");
       last = batch;
       count = 0;
     }
@@ -102,8 +102,8 @@ export function coverage(
 ) {
   const assigned = new Set(steps.flatMap((s) => s.itemIds));
   const covered = new Set(steps.flatMap((s) => s.covers));
-  return items.flatMap((i) => [
-    ...(!assigned.has(i.id) && !exclusions[i.id]
+  return items.filter(i => assigned.has(i.id) || !Object.hasOwn(exclusions, i.id) || !exclusions[i.id].trim()).flatMap((i) => [
+    ...(!assigned.has(i.id)
       ? ["未安排項目：" + i.title]
       : []),
     ...i.acceptance

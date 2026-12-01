@@ -37,7 +37,7 @@ it("合併二十四個來源為一步仍完整保留其條件、證據與風險"
   expect(coverage(items, steps, {})).toEqual([]);
 });
 
-it("列出模型遺漏的項目、條件與來源缺口，即使人工排除也列出未涵蓋條件", () => {
+it("列出模型遺漏的項目、條件與來源缺口，排除後仍在步驟中的項目照常列缺口", () => {
   const items = [item("甲"), { ...item("乙"), missing: ["待補欄位"] }];
   const { steps } = readDraft(
     JSON.stringify({ steps: [proposal(["甲"])] }),
@@ -50,12 +50,8 @@ it("列出模型遺漏的項目、條件與來源缺口，即使人工排除也�
       "待補欄位",
     ]),
   );
-  expect(coverage(items, steps, { 乙: "另案處理" })).not.toContain(
-    "未安排項目：乙",
-  );
-  expect(coverage(items, steps, { 乙: "另案處理" })).toContain(
-    "未對應驗收：驗收乙",
-  );
+  expect(coverage(items, steps, { 乙: "另案處理" })).toEqual([]);
+  expect(coverage(items, [{ ...steps[0], itemIds:["甲","乙"] }], { 乙:"另案處理" })).toEqual(["未對應驗收：驗收乙","待補欄位"]);
 });
 
 it.each([
@@ -124,3 +120,10 @@ it.each(specifications)(
     expect(coverage(items, steps, {})).toEqual(items.flatMap((i) => i.missing));
   },
 );
+
+it("非末批可只安排一步且批次必須連續", () => {
+  const items=[item("甲"),item("乙")];
+  const parse=(batch:number)=>readDraft(JSON.stringify({steps:[proposal(["甲"]),proposal(["乙"],"two",batch)]}),items);
+  expect(parse(2).steps.map(s=>s.batch)).toEqual([1,2]);
+  expect(()=>parse(3)).toThrow();
+});
