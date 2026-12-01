@@ -858,7 +858,10 @@ describe("自動排程：先存內容與圖片引用，可用才排程", () => {
         imageLimits.bytes = 1;
         return [explicitQuery(fresh)];
       });
-      expect(await approvals((await latestTask()).id)).toEqual(held);
+      const { id } = await latestTask();
+      expect(await approvals(id)).toEqual(held);
+      const [{ text }] = await db.query("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${id}:1`]);
+      expect(text).toContain(limitReason.replace("7 張", "1 張"));
     } finally {
       imageLimits.bytes = bytes;
     }
