@@ -1,5 +1,15 @@
 import { formatBytes, type ExcludedSummary } from "../shared/build-output.js";
 import type { InstallReport } from "../shared/install-plan.js";
+import { z } from "zod";
+
+const legacyReview = z.strictObject({passed:z.boolean(), findings:z.array(z.string()), notes:z.array(z.string()).optional()});
+export const currentReview = z.strictObject({
+  passed:z.boolean(), blocker:z.enum(["none","change","evidence"]),
+  evidenceRequest:z.enum(["none","candidateReplay","unavailable"]),
+  evidenceBasis:z.enum(["none","commandPair","selectionReviewed","individualCases"]),
+  findings:z.array(z.string()), notes:z.array(z.string()),
+});
+export const reviewFormat = z.union([currentReview, legacyReview]);
 
 // 組成給人閱讀的 PR 說明：先說做了什麼，再用一行交代測試結果，
 // 完整測試輸出收進可展開區塊並略過編譯警告，避免警告洗版蓋掉重點。

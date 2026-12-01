@@ -100,7 +100,7 @@ import {
   excludedSummary,
   type ExcludedSummary,
 } from "../shared/build-output.js";
-import { clip, failureSummary, prReport, reviewVerdict } from "./pr-body.js";
+import { clip, failureSummary, prReport, reviewFormat, reviewVerdict } from "./pr-body.js";
 import { noChangeInstruction, noChangeResult } from "./change-result.js";
 import { threadHistory } from "./followup.js";
 import { ENVIRONMENT_EXIT, environmentFailure, sqlServerTestCommand } from "./sqlserver-test.js";
@@ -2223,8 +2223,8 @@ ${querySummary(answer)}`,
               throw new Error(`獨立審查失敗：${redact(review.stderr).slice(-4000)}`);
             await stable();
             const verdict = JSON.parse(JSON.parse(review.stdout).final);
-            if (typeof verdict?.passed !== "boolean" || !Array.isArray(verdict.findings))
-              throw new ReviewBlocked({ category: "system", plain: "審查沒有回傳有效判決，未發布", action: "請核對審查紀錄及執行器版本，再接續驗證已保留的候選", group: "審查結果不完整，請管理者核對紀錄", detail: "缺少通過或退回判決，或問題清單格式不符" });
+            if (!reviewFormat.safeParse(verdict).success)
+              throw new ReviewBlocked({ category: "system", plain: "審查沒有回傳有效判決，未發布", action: "請核對審查紀錄及執行器版本，再接續驗證已保留的候選", group: "審查結果格式不符，請管理者核對紀錄", detail: "必要欄位、欄位型別或判決選項不符合執行器規格" });
             if (verdict.evidenceRequest !== undefined && verdict.evidenceRequest !== "none" &&
                 (verdict.passed || verdict.blocker !== "evidence" || !["candidateReplay", "unavailable"].includes(verdict.evidenceRequest)))
               throw new ReviewBlocked({ category: "system", plain: "補證要求與審查判決不一致，未發布", action: "請管理者核對審查判決與缺少的證據，再接續驗證已保留的候選", group: "審查判決不一致，請管理者核對紀錄", detail: "非阻擋的判決不應同時要求補證，或補證種類無法辨識" });

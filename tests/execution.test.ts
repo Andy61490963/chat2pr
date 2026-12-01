@@ -1,5 +1,6 @@
 import { beforeEach, afterAll, it, expect, vi } from "vitest";
-import { reviewVerdict } from "../server/pr-body.js";
+import { currentReview, reviewVerdict } from "../server/pr-body.js";
+import { z } from "zod";
 import { reviewDecision } from "./review-fixture.js";
 import { phaseEndEvents } from "../server/test-failures.js";
 import { transientFailure, claimAutoResume } from "../server/execution.js";
@@ -1047,11 +1048,13 @@ it.each([true,false])("預設審查替身的判決符合工作映像全部必要
   const verdict = JSON.parse(JSON.parse(response.stdout).final);
   const schemaPath = "../worker/review-prompt.mjs";
   const { reviewSchema } = await import(schemaPath);
+  const { $schema: _dialect, ...actual } = z.toJSONSchema(currentReview);
+  expect(actual).toEqual(reviewSchema);
   expect(Object.keys(verdict).sort()).toEqual([...reviewSchema.required].sort());
   expect(verdict).toMatchObject({passed,blocker:passed ? "none" : "change"});
 });
 
-it.each(["缺少備註", "備註不是文字", "多出欄位", "缺少問題清單", "未知的判決"]) ("新版審查格式不符時保留候選、不修復也不發布：%s", async invalid => {
+it.each(["缺少備註", "備註不是文字", "多出欄位", "缺少問題清單", "未知的判決"])("新版審查格式不符時保留候選、不修復也不發布：%s", async invalid => {
   const run = await scenario();
   const call = run.runner.call.bind(run.runner);
   run.runner.call = async <T>(path: string, body: unknown): Promise<T> => {
@@ -1613,7 +1616,7 @@ it("缺證停下後由管理者重試，沿用原修改而不再次寫程式", a
     if (path === "phase" && (raw as { phase?: string }).phase === "review" && missing) {
       missing = false;
       return { exitCode: 0, stdout: JSON.stringify({ final: JSON.stringify({
-        passed: false, blocker: "evidence", findings: ["缺少基底收據"], notes: [],
+        ...reviewDecision(), passed: false, blocker: "evidence", findings: ["缺少基底收據"],
       }) }), stderr: "" } as T;
     }
     return original<T>(path, raw);

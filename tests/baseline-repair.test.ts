@@ -177,11 +177,12 @@ async function autoScenario(
         } as T;
       if (body.phase === "review") {
         observations.push(body.job?.testObservation);
+        const decision = opts.reviewObservation?.(body.job?.testObservation) ?? opts.review ?? reviewDecision();
         return {
           ...ok,
           stdout: JSON.stringify({
             final: JSON.stringify(
-              opts.reviewObservation?.(body.job?.testObservation) ?? opts.review ?? reviewDecision(),
+              decision.blocker === undefined ? decision : {evidenceBasis:"none", evidenceRequest:"none", notes:[], ...decision},
             ),
           }),
         } as T;
@@ -573,7 +574,7 @@ it.each(["外部資料庫", "IIS", "實體設備", "三十四項略過的逐項�
 });
 
 it.each([
-  ["environment", true, "審查結果與阻擋原因不一致"],
+  ["environment", true, "審查沒有回傳有效判決"],
   [undefined, false, "審查結果與阻擋原因不一致"],
   ["none", false, "審查結果與阻擋原因不一致"],
   ["change", false, "審查結果與阻擋原因不一致"],
@@ -588,7 +589,7 @@ it.each(["candidateReplay", "unavailable", "未定義的請求"])("審查同時�
   const run = await autoScenario([ok, ok, ok], {review:{passed:true,blocker:"none",findings:[],evidenceBasis:"none",evidenceRequest:request}});
   await run.execution.execute(run.task.id);
   expect(run.counts()).toMatchObject({coded:1,published:0,testCalls:3});
-  expect((await run.reload()).last_error).toContain("補證要求與審查判決不一致");
+  expect((await run.reload()).last_error).toContain(request === "未定義的請求" ? "審查沒有回傳有效判決" : "補證要求與審查判決不一致");
 });
 
 it("審查未提供通過或退回判決時，即使問題清單空白仍保留候選且不發布", async () => {
