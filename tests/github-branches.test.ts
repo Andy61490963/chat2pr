@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { Octokit } from "@octokit/rest";
 import { GitHub, BranchUnavailable } from "../server/github.js";
-import type { Project } from "../shared/types.js";
+import type { Project, Task } from "../shared/types.js";
 const project: Project = {
   id: "branch-test",
   name: "分支測試",
@@ -32,6 +32,42 @@ function provider(handle: (url: URL) => Response) {
   github.client = async () => api;
   return { github, requests };
 }
+
+it.each(["需求單", "分支", "修改提案"])("探索：%s 已建立而回應遺失，在新執行物件找回同一份遠端成果", async lost => {
+  const task = {id:"sampleTask", version:1, title:"示範需求", summary:"更新標題", acceptance:["標題正確"], branch:"sample", base_sha:"base"} as Task;
+  const counts = {需求單:0, 分支:0, 修改提案:0};
+  let issue: {body:string;number:number;html_url:string} | undefined;
+  let head: string | undefined;
+  let pull: {number:number;html_url:string} | undefined;
+  const saved = <T>(kind: keyof typeof counts, result:T) => {
+    counts[kind]++;
+    if (kind === lost && counts[kind] === 1) throw new Error("替身遺失已完成操作的回應");
+    return {data:result};
+  };
+  const data = <T>(value:T) => async () => ({data:value});
+  const restart = () => {
+    const github = new GitHub();
+    github.client = async () => ({
+      paginate:{async *iterator(){yield {data:issue ? [issue] : []};}},
+      issues:{listForRepo:data([]), update:async () => ({data:issue}), create:async ({body}:{body:string}) => {
+        issue = {body,number:7,html_url:"示範需求單"}; return saved("需求單",issue);
+      }},
+      git:{getCommit:async ({commit_sha}:{commit_sha:string}) => ({data:{tree:{sha:commit_sha === "base" ? "baseTree" : "newTree"}}}),
+        createBlob:data({sha:"1".repeat(40)}),createTree:data({sha:"newTree"}),createCommit:data({sha:"2".repeat(40)}),
+        createRef:async ({sha}:{sha:string}) => {if (head) throw new Error("分支已存在"); head=sha;return saved("分支",{object:{sha}});},
+        getRef:async () => ({data:{object:{sha:head}}})},
+      pulls:{list:async () => ({data:pull ? [pull] : []}),create:async () => {pull={number:8,html_url:"示範提案"};return saved("修改提案",pull);}},
+    }) as unknown as Octokit;
+    return async () => {
+      const found = await github.ensureIssue(project, task);
+      return github.publish(project,{...task,issue_number:found.number},[{path:"example.txt",mode:"100644",content:"YQ=="}],"示範報告");
+    };
+  };
+  if (lost === "分支") expect((await restart()()).number).toBe(8);
+  else await expect(restart()()).rejects.toThrow("替身遺失已完成操作的回應");
+  expect((await restart()()).number).toBe(8);
+  expect(counts).toEqual({需求單:1, 分支:1, 修改提案:1});
+});
 it("分頁讀取真實分支與遠端預設，含斜線分支以分支 API 固定 commit", async () => {
   const { github, requests } = provider((url) => {
     const path = decodeURIComponent(url.pathname);

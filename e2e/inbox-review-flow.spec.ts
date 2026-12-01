@@ -157,6 +157,50 @@ for (const decision of [
   });
 }
 
+for (const [width, offset] of [[1440,400], [1440,600], [375,0]]) {
+  test(`探索：${width} 像素延後下一題詳情，從 ${offset} 鍵盤結束後保留閱讀位置並可重新整理`, async ({ page }, info) => {
+    await page.setViewportSize({width,height:width === 375 ? 812 : 900});
+    const {state,tasks} = await mockInboxReview(page);
+    const current = tasks[3], next = tasks[4];
+    await page.route(`**/api/tasks/${current.id}/actions`, async route => {
+      expect(route.request().postDataJSON()).toMatchObject({action:"reject",version:current.version});
+      const updated = {...current,status:"rejected" as const};
+      state.tasks = state.tasks.map(entry => entry.id === current.id ? updated : entry);
+      await route.fulfill({json:updated});
+    });
+    await page.goto(`/?review=${current.id}`);
+    const panel = width === 375 ? page.getByRole("dialog",{name:current.title}) : page.getByRole("region",{name:"審核面板"});
+    const action = panel.getByRole("button",{name:/^結束任務/});
+    await expect(action).toBeEnabled();
+    let ready!: () => void, release!: () => void;
+    const requested = new Promise<void>(resolve => {ready = resolve;});
+    const gate = new Promise<void>(resolve => {release = resolve;});
+    await page.route(`**/api/tasks/${next.id}`, async route => {ready();await gate;await route.fallback();});
+    const position = () => page.evaluate(() => ({top:window.scrollY,height:document.documentElement.scrollHeight,width:document.documentElement.scrollWidth}));
+    if (width !== 375) await page.evaluate(top => window.scrollTo(0,top), offset);
+    const before = await position();
+    if (width !== 375) expect(before.top).toBeGreaterThan(100);
+    await action.press("Enter");
+    const confirm = page.getByRole("dialog",{name:"結束任務？"});
+    await confirm.getByRole("radio",{name:"需求不清楚"}).check();
+    await confirm.getByRole("button",{name:"結束任務",exact:true}).press("Enter");
+    let waiting;
+    try {
+      await requested;
+      await expect(page.getByText("載入審核內容中…").filter({visible:true})).toBeVisible();
+      waiting = await position();
+    } finally { release(); }
+    const active = width === 375 ? page.getByRole("dialog",{name:next.title}) : page.getByRole("region",{name:"審核面板"});
+    await expect(active.getByRole("button",{name:/回答問題/})).toBeVisible();
+    const after = await position();
+    await info.attach("換題前等候中及完成後的位置",{body:JSON.stringify({before,waiting,after}),contentType:"application/json"});
+    expect(after.width).toBeLessThanOrEqual(width);
+    expect(after.top).toBeGreaterThanOrEqual(before.top-80);
+    await page.reload();
+    await expect(active.getByRole("button",{name:/回答問題/})).toBeVisible();
+  });
+}
+
 test("手機上捲動審核明細時，三個決定仍留在底部且可點擊", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   const { tasks } = await mockInboxReview(page);
