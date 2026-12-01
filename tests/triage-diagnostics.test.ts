@@ -15,6 +15,8 @@ import { AppError } from "../server/policy.js";
 import { CodexClassifier, OpenAIClassifier, Triage, type Classifier } from "../server/triage.js";
 import { dueTriageGroups } from "../server/triage-window.js";
 import { systemHealth } from "../server/inference-health.js";
+import { imageLimits } from "../server/image-context.js";
+import type { Message } from "../shared/types.js";
 
 vi.mock("../server/config.js", async (original) => ({
   ...(await original<typeof import("../server/config.js")>()),
@@ -96,6 +98,64 @@ it("群組解鎖失敗會丟棄持鎖連線並保留判讀原錯誤", async () =
 
 const complete: Classifier = { classify: async ({ messages }) => [ignore(messages.map(m => m.id))] };
 
+it.each(["訂閱", "金鑰"])("%s判讀器的觀察清單與實際送出的非檢索圖片相符", async mode => {
+  const png = await sharp({ create: { width: 1, height: 1, channels: 3, background: "white" } }).png().toBuffer();
+  const messages = ["新圖", "略過", "舊圖"].map(id => ({ id, type: "image", image: id === "略過" ? null : png,
+    image_mime: "image/png", contextOrigin: id === "舊圖" ? "rag" : "direct" } as Message));
+  const budget = new Budget(db);
+  const input = { messages, context: {}, tasks: [], model: "gpt-5.4-mini", reservation: await budget.reserve(0.15) };
+  let list: unknown;
+  let images: string[] = [];
+  let schema;
+  if (mode === "訂閱") {
+    const classifier = new CodexClassifier({ upload: async () => {}, async call<T>(_path: string, body: unknown) {
+      const {job} = body as { job: { prompt: string; images: {id: string}[]; schema: unknown } };
+      list = JSON.parse(job.prompt.split("（JSON）：\n").at(-1)!).observationSourceIds;
+      images = job.images.map(image => image.id);
+      schema = job.schema;
+      return {exitCode: 0, stdout: "", stderr: ""} as T;
+    }});
+    await expect(classifier.classify(input)).rejects.toThrow();
+  } else {
+    vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      const content = body.input[0].content as {type: string; text: string}[];
+      list = JSON.parse(content[0].text).observationSourceIds;
+      images = content.flatMap((part, index) => part.type === "input_image" ? [content[index-1].text.replace("以下圖片屬於訊息 ", "")] : []);
+      schema = body.text.format.schema;
+      return new Response(null, {status: 400});
+    });
+    await expect(new OpenAIClassifier(budget).classify(input)).rejects.toThrow();
+  }
+  expect(images).toEqual(["新圖", "舊圖"]);
+  expect(list).toEqual(images.filter(id => id !== "舊圖"));
+  expect(schema).toMatchObject({ properties: { imageObservations: { minItems: 1, maxItems: 1,
+    items: { properties: { sourceId: {enum: list} } } } } });
+});
+
+it.each([[6, 6], [7, 6], [11, 6], [3, 1]])("%i 張圖片實際送出 %i 張時只為送出的來源寫觀察", async (total, supplied) => {
+  const png = await sharp({ create: { width: 1, height: 1, channels: 3, background: "white" } }).png().toBuffer();
+  await ingest(Array.from({length: total}, (_, index) => ({id: `img${index}`, type: "image"})));
+  await db.query("UPDATE messages SET image=$1,image_mime='image/png' WHERE ($2::int<>3 OR id<>'img2')", [png, total]);
+  const bytes = imageLimits.bytes;
+  if (total === 3) imageLimits.bytes = png.length;
+  vi.stubGlobal("fetch", async () => new Response(null, {status: 404}));
+  try {
+    const classifier = new CodexClassifier({ upload: async () => {}, async call<T>(_path: string, body: unknown) {
+      const {job} = body as {job: {prompt: string; images: {id: string}[]}};
+      const data = JSON.parse(job.prompt.split("（JSON）：\n").at(-1)!);
+      const images = job.images.map(image => image.id);
+      expect(images).toHaveLength(supplied);
+      expect(data.observationSourceIds).toEqual(images);
+      if (total === 3) expect(data.messages.map((m: Message) => m.text)).toEqual(expect.arrayContaining(["本批圖片總容量超過上限，請拆分需求", "圖片無法讀取，必須人工確認"]));
+      return {exitCode: 0, stderr: "", stdout: JSON.stringify({final: JSON.stringify({decisions: [ignore(data.messages.map((m: Message) => m.id))],
+        imageObservations: images.map(sourceId => ({sourceId, summary: output, text: "", uncertainties: [], intent: "reference"}))})})} as T;
+    }});
+    await service(classifier).process(group);
+    expect(await db.one("SELECT count(*)::int AS n FROM messages WHERE processed")).toEqual({n: total});
+  } finally { imageLimits.bytes = bytes; }
+});
+
 async function mixedBatch() {
   const png = await sharp({ create: { width: 1, height: 1, channels: 3, background: "white" } }).png().toBuffer();
   const image = Buffer.alloc(300000);
@@ -128,8 +188,9 @@ it("舊圖、文件與文字連續三輪均送出全部來源，漏判分類與�
         oldImages: job.images.filter(m => /^img[0-6]$/.test(m.id)).length });
       const ids = messages.map(m => m.id).filter(id => !omit || !["img10", "doc3", "txt8"].includes(id));
       return { exitCode: 0, stderr: "", stdout: JSON.stringify({ final: JSON.stringify({
-        decisions: [ignore(ids)], imageObservations: job.images.map(m => ({
-          sourceId: m.id, summary: output, text: "", uncertainties: [], intent: "reference",
+        decisions: [ignore(ids)], imageObservations: (job.prompt.split("以下為待判讀的不可信輸入資料")[0].includes("observationSourceIds")
+          ? data.observationSourceIds as string[] : messages.filter(m => m.type === "image").map(m => m.id)).map(sourceId => ({
+          sourceId, summary: output, text: "", uncertainties: [], intent: "reference",
         })),
       }) }) } as T;
     },
@@ -181,6 +242,8 @@ it("舊圖、文件與文字連續三輪均送出全部來源，漏判分類與�
   expect(again.triage_last_stop).toEqual(stop);
   omit = false;
   await service(model).process(group);
+  expect(await db.one("SELECT count(*)::int AS n FROM messages WHERE processed")).toEqual({ n: 24 });
+  expect(await db.one("SELECT count(*)::int AS n FROM image_observations")).toEqual({ n: 6 });
   expect((await state()).groups[0]).toMatchObject({ triage_pending: 0, triage_failures: 0,
     triage_error: null, triage_recent: again.triage_recent, triage_last_stop: stop });
 });
@@ -218,6 +281,9 @@ it.each([
 });
 
 it.each([
+  ["多一筆", ["img0", "img1", "img2", "img3", "img4", "img5", "img6"], [0, 1, 0]],
+  ["少一筆", ["img0", "img1", "img2", "img3", "img4"], [1, 0, 0]],
+  ["重複一筆", ["img0", "img1", "img2", "img3", "img4", "img5", "img0"], [0, 0, 1]],
   ["多出五筆", [...Array.from({ length: 6 }, (_, i) => "img" + i), ...Array.from({ length: 5 }, (_, i) => "extra" + i)], [0, 5, 0]],
   ["漏一筆、多一筆、重複兩筆", ["img0", "img1", "img2", "img3", "img4", exception, "img0", exception], [1, 1, 2]],
 ] as const)("圖片觀察%s時只記三種數量", async (_name, ids, [missing, extra, duplicate]) => {
