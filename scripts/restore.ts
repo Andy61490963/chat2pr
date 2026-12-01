@@ -4,7 +4,7 @@ import { decodeBackup, backupTables } from "../server/maintenance.js";
 const file = process.argv[2];
 if (!file) throw Error("請指定加密備份路徑；還原只接受空白資料庫。");
 const snapshot = await decodeBackup(file);
-if (![1, 2, 3, 4, 5].includes(snapshot.version) || !snapshot.tables)
+if (![1, 2, 3, 4, 5, 6].includes(snapshot.version) || !snapshot.tables)
   throw Error("不支援的備份格式");
 const optionalInLegacy = new Set([
   "rag_references",
@@ -34,9 +34,19 @@ try {
         continue;
       if (table === "members" && withoutMembers) continue;
       if (table === "pick_lists" && snapshot.version < 5) continue;
+      if (table === "spec_plans" && snapshot.version < 6) continue;
       if (!Array.isArray(snapshot.tables[table]))
         throw Error("備份資料表不完整");
-      const rows = snapshot.tables[table];
+      const records: Record<string, unknown>[] = snapshot.tables[table];
+      const rows = table === "spec_plans" ? records.map((plan) => ({
+        ...plan,
+        status: plan.status === "discarded" ? "discarded" : "stale",
+        detail: "由備份還原，請重新提供規格並規劃。",
+        erased_risk: Boolean(plan.erased_risk || plan.has_model_risk ||
+          (plan.has_model_risk === undefined && Object.keys(plan.prior_risks ?? {}).length)),
+        work_id: null, failure: null, draft_steps: [], adjustments: [],
+        exclusions: {}, prior_risks: {}, has_model_risk: false,
+      })) : records;
       if (!rows.length) continue;
       // 只寫回快照當時的欄位。升級新增的欄位由目前資料表套用預設值。
       const { rows: columns } = await c.query<{ name: string }>(
@@ -63,6 +73,8 @@ try {
       "UPDATE settings SET value=$1::jsonb || value || '{\"paused\":true}'::jsonb",
       [defaults],
     );
+    await c.query(`UPDATE tasks SET status='cancelled',approved_version=NULL
+      WHERE spec_plan_id IS NOT NULL AND status IN ('awaiting_approval','queued','budget_wait','running','reviewing')`);
     await c.query("UPDATE groups SET enabled=false");
     await c.query("UPDATE projects SET enabled=false,validated_at=NULL");
     await c.query("UPDATE reservations SET released=true");

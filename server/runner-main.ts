@@ -3,13 +3,13 @@ import { maskCredentials } from "../shared/credentials.js";
 import { ObservationBuffer, RunnerResponseError, safeDetail } from "./observation.js";
 import { registerRunnerSecrets } from "./runner-secrets.js";
 import { registerRunnerAuth } from "./runner-auth.js";
-import Fastify from "fastify";
+import Fastify, { type FastifyRequest, type FastifyReply } from "fastify";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import { Containers, WorkerImageError, candidatePath } from "./containers.js";
+import { Containers, WorkerImageError, candidatePath, readOnlyWorkspace } from "./containers.js";
 import { FULL_ACCESS_ENV } from "./containers.js";
 import { ProbeTargets, probeTargets } from "./network-probe.js";
 import { SshLoginInput, testSshLogin } from "./ssh-login.js";
@@ -472,7 +472,7 @@ app.post("/derived-image", async (req) => {
   });
   return result;
 });
-app.post("/phase", async (req, reply) => {
+async function runPhase(req: FastifyRequest, reply: FastifyReply) {
   const b = Job.extend({
     phase: z.enum(["install", "test", "code", "review", "collect"]),
     command: z.string().max(8000).optional(),
@@ -497,8 +497,13 @@ app.post("/phase", async (req, reply) => {
     // 下載來源白名單；只在這個階段會經過套件出口時同步到 egress。
     egress: Domains.optional(),
   }).parse(req.body);
-  const observe = (e: Parameters<ObservationBuffer["add"]>[2]) =>
-    observations.add(b.runId, b.phase, e);
+  const planning = b.phase === "code" && b.job?.specPlan === true;
+  if (req.routeOptions.url === "/phase/spec-plan" && (!planning || b.full || b.open || b.env?.length || b.job?.packages || b.job?.open))
+    throw new AppError(400, "唯讀規劃的階段或權限設定不符。");
+  const observe = (e: Parameters<ObservationBuffer["add"]>[2]) => {
+    if (planning && e.kind !== "phase_start" && e.kind !== "phase_end") return;
+    observations.add(b.runId, b.phase, planning ? { kind: e.kind, exitCode: e.exitCode } : e);
+  };
   if (b.phase === "install" || (b.phase === "code" && b.job?.packages === true))
     await syncEgress(b.egress, observe);
   const ai = b.phase === "code" || b.phase === "review";
@@ -562,7 +567,7 @@ app.post("/phase", async (req, reply) => {
                 : "none",
           ai ? JSON.stringify(job) : undefined,
           Math.min(remaining, reviewDeadline?.remaining() ?? remaining),
-          b.phase === "review",
+          readOnlyWorkspace(b.phase, b.job),
           true,
           observe,
           {
@@ -571,6 +576,7 @@ app.post("/phase", async (req, reply) => {
               ? { output: "collect" as const }
               : {}),
             ...(b.phase === "install" ? { nugetFeed: true } : {}),
+            ...(planning ? { sensitive: true } : {}),
             onRejectedWorkerEvent: (kind, reason) =>
               observations.rejectWorkerEvent(b.runId, b.phase, kind, reason),
             ...(b.env?.length && b.phase !== "collect" ? { env: b.env } : {}),
@@ -601,7 +607,9 @@ app.post("/phase", async (req, reply) => {
   } finally {
     reviewDeadline?.close();
   }
-});
+}
+app.post("/phase", runPhase);
+app.post("/phase/spec-plan", runPhase);
 // 需求辨識：不掛載任何儲存庫的一次性容器。
 app.post("/environment", async (req) => {
   const { image } = z

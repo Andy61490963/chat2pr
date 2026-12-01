@@ -428,7 +428,7 @@ export async function progressTasks(
   const rows = (
     await c.query<ProgressTask & { total: string }>(
       `SELECT CASE WHEN $3::text IS NULL AND r.thread_id IS NOT NULL THEN t.title||' <#'||substr(r.thread_id,9)||'>' ELSE t.title END AS title,t.status,(t.status='awaiting_approval' AND t.question IS NOT NULL) AS asking,count(*) OVER() AS total
-       FROM tasks t LEFT JOIN discord_request_threads r ON r.group_id=t.group_id AND r.thread_id=t.discord_thread_id WHERE t.group_id=$1 AND (t.discord_thread_id IS NOT DISTINCT FROM $3::text OR ($3::text IS NULL AND r.thread_id IS NOT NULL))
+       FROM tasks t LEFT JOIN discord_request_threads r ON r.group_id=t.group_id AND r.thread_id=t.discord_thread_id WHERE t.spec_plan_id IS NULL AND t.group_id=$1 AND (t.discord_thread_id IS NOT DISTINCT FROM $3::text OR ($3::text IS NULL AND r.thread_id IS NOT NULL))
        AND (t.status NOT IN ('merged','answered','closed','rejected','cancelled') OR t.updated_at>now()-interval '7 days')
        ORDER BY t.updated_at DESC,t.id LIMIT $2`,
       [groupId, limit, threadId],
@@ -489,7 +489,7 @@ export async function tellGroupWaiting(
   await c.query(
     `INSERT INTO notifications(task_id,kind,dedupe_key,text,group_id)
      SELECT t.id,'group_waiting',${waitNotificationKey},$2,g.id FROM tasks t JOIN groups g ON g.id=t.group_id
-     WHERE t.id=$3 AND g.left_at IS NULL AND ${groupRepliesOn} AND g.reply_mode IN ('results','all')
+     WHERE t.id=$3 AND t.spec_plan_id IS NULL AND g.left_at IS NULL AND ${groupRepliesOn} AND g.reply_mode IN ('results','all')
      ON CONFLICT DO NOTHING`,
     [waitNotificationBucket(), text, taskId],
   );

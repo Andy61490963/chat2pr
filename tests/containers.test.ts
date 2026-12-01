@@ -1,8 +1,28 @@
 import { describe, it, expect } from "vitest";
 import { randomUUID } from "node:crypto";
-import { Containers } from "../server/containers.js";
+import { Containers, readOnlyWorkspace } from "../server/containers.js";
 import { execFileSync } from "node:child_process";
 describe("實際工作容器隔離", () => {
+  it("唯讀規劃容器讀得到固定快照，建立或覆寫專案檔案均遭拒", async () => {
+    const c = new Containers("verify-spec-plan-" + randomUUID().slice(0, 8));
+    const id = randomUUID();
+    const image = process.env.ACCEPTANCE_WORKER_IMAGE ?? "line-agentflow-worker:local";
+    try {
+      const archive = execFileSync("git", ["archive", "--format=tar", "--prefix=fixture/", "HEAD", "README.md"]);
+      await c.prepare(id, image, archive);
+      const result = await c.phase(id, image, ["node", "-e", `
+        const fs = require('node:fs');
+        if (!fs.readFileSync('README.md').length) process.exit(1);
+        for (const file of ['README.md','sample.txt']) {
+          try { fs.writeFileSync(file,'範例'); process.exit(2); }
+          catch (error) { if (error.code !== 'EROFS') throw error; }
+        }
+      `], "none", undefined, 10000, readOnlyWorkspace("code",{query:true,specPlan:true}));
+      expect(result.exitCode, result.stderr).toBe(0);
+    } finally {
+      await c.dispose(id);
+    }
+  }, 30000);
   it("超時會停止容器，並清除該階段程序", async () => {
     const c = new Containers(),
       id = randomUUID();

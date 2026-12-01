@@ -99,8 +99,8 @@ async function repeatedFailures(db: Database, now: Date) {
        SELECT r.id,r.task_id,r.version,r.outcome,r.started_at,r.completed_at,r.reservation_id,r.status AS phase,coalesce(r.change_project_id,t.project_id) AS project_id,
          row_number() OVER (PARTITION BY coalesce(r.change_project_id,t.project_id) ORDER BY r.completed_at DESC,r.id DESC) AS pos
        FROM runs r JOIN tasks t ON t.id=r.task_id
-       WHERE r.completed_at BETWEEN $1::timestamptz-interval '24 hours' AND $1 AND r.started_at>message_retention_cutoff()
-         AND EXISTS (SELECT 1 FROM tasks f WHERE f.status='failed' AND f.project_id=coalesce(r.change_project_id,t.project_id))
+       WHERE t.spec_plan_id IS NULL AND r.completed_at BETWEEN $1::timestamptz-interval '24 hours' AND $1 AND r.started_at>message_retention_cutoff()
+         AND EXISTS (SELECT 1 FROM tasks f WHERE f.spec_plan_id IS NULL AND f.status='failed' AND f.project_id=coalesce(r.change_project_id,t.project_id))
      ), streaks AS (
        SELECT r.project_id,(array_agg(r.task_id ORDER BY pos))[1] AS task_id,(array_agg(r.version ORDER BY pos))[1] AS version,
          json_agg(json_build_object('detail',e.detail,'category',a.category) ORDER BY pos) AS evidence
@@ -141,10 +141,10 @@ async function observe(db: Database, now: Date) {
        CASE WHEN t.status='budget_wait' THEN t.last_error END AS last_error,r.id AS run_id,
        r.deadline <= $1::timestamptz-interval '2 minutes' AS overdue
      FROM tasks t LEFT JOIN runs r ON r.task_id=t.id AND r.completed_at IS NULL
-     WHERE (t.status IN ('queued','budget_wait') AND t.updated_at <= $1::timestamptz-interval '10 minutes')
+     WHERE t.spec_plan_id IS NULL AND ((t.status IN ('queued','budget_wait') AND t.updated_at <= $1::timestamptz-interval '10 minutes')
        OR (t.status IN ('awaiting_approval','ready') AND t.updated_at <= $1::timestamptz-interval '1 day')
        OR (t.status IN ('running','reviewing') AND (r.deadline <= $1::timestamptz-interval '2 minutes'
-         OR coalesce(r.heartbeat_at,t.updated_at) < $1::timestamptz-$2::int*interval '1 millisecond'))`,
+         OR coalesce(r.heartbeat_at,t.updated_at) < $1::timestamptz-$2::int*interval '1 millisecond')))`,
     [now, HEARTBEAT_STALE_MS],
   );
   const queue = rows.some((row) => row.status === "queued") ? await queueConditions(db, now) : null;

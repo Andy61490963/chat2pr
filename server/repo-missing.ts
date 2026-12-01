@@ -48,7 +48,7 @@ export async function markRepoMissing(
   ).rows as { id: string; name: string }[];
   const waiting = (
     await c.query(
-      "UPDATE tasks SET status='awaiting_approval',approved_version=NULL,version=version+1,project_id=NULL,last_error=$2,updated_at=now() WHERE project_id=$1 AND status IN ('awaiting_approval','queued','budget_wait','failed') RETURNING id",
+      "UPDATE tasks SET status='awaiting_approval',approved_version=NULL,version=version+1,project_id=NULL,last_error=$2,updated_at=now() WHERE spec_plan_id IS NULL AND project_id=$1 AND status IN ('awaiting_approval','queued','budget_wait','failed') RETURNING id",
       [
         project.id,
         `專案「${project.name}」的儲存庫找不到了，請重新指定專案、拒絕，或等儲存庫接回`,

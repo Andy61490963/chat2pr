@@ -13,6 +13,7 @@ export function PickListForm({
   group,
   busy,
   resolve,
+  plan,
   onPrimaryMount,
   mobile,
 }: {
@@ -20,6 +21,7 @@ export function PickListForm({
   group: string;
   busy: boolean;
   resolve: (ids: string[]) => unknown;
+  plan: () => void;
   onPrimaryMount: (button: HTMLButtonElement | null) => void;
   mobile: boolean;
 }) {
@@ -39,6 +41,7 @@ export function PickListForm({
       >
         建立選取的任務
       </Button>
+      <Button type="button" variant="outline" className={actionClass} disabled={busy} onClick={plan}>整理成計畫</Button>
       <ConfirmButton
         variant="outline"
         className={`${actionClass} border-muted-foreground dark:border-muted-foreground`}

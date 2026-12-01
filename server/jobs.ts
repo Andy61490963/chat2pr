@@ -48,6 +48,28 @@ import {
 import { tunnelReading } from "./tunnel-provider.js";
 import { diskMaintenance } from "./docker-disk.js";
 import type { Project, Settings, Task } from "../shared/types.js";
+export async function notifyQueueWaits(db: Database, limit: number) {
+  const candidates = await db.query<{id: string; destination: string}>(
+    `SELECT t.id,COALESCE(t.discord_thread_id,t.group_id) AS destination
+     FROM tasks t JOIN groups g ON g.id=t.group_id
+     WHERE t.spec_plan_id IS NULL AND t.status='queued' AND (t.retry_at IS NULL OR t.retry_at<=now())
+       AND t.updated_at<now()-interval '1 minute' AND t.approved_version=t.version
+       AND g.left_at IS NULL AND g.reply_mode IN ('results','all') AND task_project_confirmed(t.id)
+       AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.dedupe_key=${waitNotificationKey})
+     ORDER BY t.created_at,t.id LIMIT 20`, [waitNotificationBucket()],
+  );
+  if (!candidates.length) return;
+  const snapshot = await queueSnapshot(db);
+  const destinations = new Map(candidates.map(t => [t.id, t.destination]));
+  const told = new Set<string>();
+  for (const t of snapshot.queued) {
+    const destination = destinations.get(t.id);
+    if (destination && !told.has(destination) && (t.code === 'changing' || (t.code === 'waiting' && snapshot.occupied >= limit))) {
+      await tellGroupWaiting(db, t.id, 'busy', await queueEstimate(db.pool, t.id, limit));
+      told.add(destination);
+    }
+  }
+}
 export async function recoverInterrupted(
   db: Database,
   runner: Runner,
@@ -116,11 +138,15 @@ async function recoverRun(
   );
   await budget.recoverExpired(r.reservation_id);
   const failed = await db.query(
-    "UPDATE tasks SET status='failed',last_error='服務曾中斷；重試前會先核對 GitHub PR',updated_at=now() WHERE id=$1 AND status IN ('running','reviewing') RETURNING id",
+    "UPDATE tasks SET status='failed',last_error=CASE WHEN spec_plan_id IS NULL THEN '服務曾中斷；重試前會先核對 GitHub PR' ELSE '規劃工作已中斷，請重新規劃。' END,updated_at=now() WHERE id=$1 AND status IN ('running','reviewing') RETURNING spec_plan_id",
     [r.task_id],
   );
   // 任務已經完成（已回答、待合併…）就只是收尾，不叫管理者重試；仍維持人工重試，不自動重跑。
   if (!failed.length) return;
+  if (failed[0].spec_plan_id) {
+    await db.audit(r.task_id, "interrupted", "規劃工作已中斷並回收，管理者可重新規劃。");
+    return;
+  }
   await db.audit(
     r.task_id,
     "interrupted",
@@ -431,7 +457,7 @@ export async function startJobs(
       if (s.paused) {
         // 暫停期間有排隊的工作就告訴群組一聲；同一群組每 6 小時最多一則。
         for (const t of await db.query<{ id: string }>(
-          "SELECT DISTINCT ON (group_id) id FROM tasks WHERE status='queued' ORDER BY group_id,created_at",
+          "SELECT DISTINCT ON (group_id) id FROM tasks WHERE spec_plan_id IS NULL AND status='queued' ORDER BY group_id,created_at",
         ))
           await tellGroupWaiting(db, t.id, "paused");
         return;
@@ -441,10 +467,10 @@ export async function startJobs(
           await subscriptionGate.ensure();
         } catch (error) {
           if (!(error instanceof SubscriptionBlocked)) throw error;
-          const held = await db.query<{ id: string; group_id: string }>(
+          const held = await db.query<{ id: string; group_id: string; spec_plan_id: string | null }>(
             `UPDATE tasks SET status='budget_wait',last_error=$1,updated_at=now() WHERE status='queued'
              AND EXISTS(SELECT 1 FROM settings WHERE id=1 AND revision=$2 AND value->>'ai_mode'<>'api' AND NOT (value->>'paused')::boolean)
-             RETURNING id,group_id`,
+             RETURNING id,group_id,spec_plan_id`,
             [error.message, snapshot.revision],
           );
           await db.query(
@@ -455,7 +481,7 @@ export async function startJobs(
           );
           const told = new Set<string>();
           for (const t of held)
-            if (!told.has(t.group_id)) {
+            if (!t.spec_plan_id && !told.has(t.group_id)) {
               told.add(t.group_id);
               await tellGroupWaiting(db, t.id, quotaWaitReason(error.kind));
             }
@@ -481,26 +507,20 @@ export async function startJobs(
           { singletonKey: `knowledge:${k.project_id}`, singletonSeconds: 300 },
         );
       for (const t of await db.query<{ id: string }>(
-        "SELECT id FROM tasks WHERE (issue_version IS NULL OR issue_version<version) AND status='queued' AND missing='[]'::jsonb AND project_id IS NOT NULL AND task_project_confirmed(id) ORDER BY created_at LIMIT 10",
+        "SELECT id FROM tasks WHERE spec_plan_id IS NULL AND (issue_version IS NULL OR issue_version<version) AND status='queued' AND missing='[]'::jsonb AND project_id IS NOT NULL AND task_project_confirmed(id) ORDER BY created_at LIMIT 10",
       ))
         await boss.send(
           "issues",
           { taskId: t.id },
           { singletonKey: t.id, singletonSeconds: 300 },
         );
-      const queued = await db.query<Pick<Task, "id" | "project_id" | "mode"> & { pending: boolean; notify: string | null }>(
+      const queued = await db.query<Pick<Task, "id" | "project_id" | "mode"> & { pending: boolean }>(
         `SELECT t.id,t.project_id,t.mode,
            EXISTS (SELECT 1 FROM pgboss.job j WHERE j.name='execute' AND j.singleton_key=t.id::text
              AND (j.state<'active' OR (j.state='active' AND j.started_on>=t.updated_at
-               AND j.started_on>now()-interval '10 seconds'))) AS pending,
-           CASE WHEN $2 AND t.updated_at<now()-interval '1 minute' AND t.approved_version=t.version
-             AND g.left_at IS NULL AND g.reply_mode IN ('results','all') AND task_project_confirmed(t.id)
-             AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.dedupe_key=${waitNotificationKey})
-             THEN COALESCE(t.discord_thread_id,t.group_id) END AS notify
-         FROM tasks t JOIN groups g ON g.id=t.group_id
-         WHERE t.status='queued' AND (t.retry_at IS NULL OR t.retry_at<=now())
+               AND j.started_on>now()-interval '10 seconds'))) AS pending
+         FROM tasks t WHERE t.status='queued' AND (t.retry_at IS NULL OR t.retry_at<=now())
          ORDER BY pending,t.created_at,t.id LIMIT 20`,
-        [waitNotificationBucket(), s.group_replies !== false],
       );
       // 有工作要派、或正在暫停派工時讀主機資源：可用記憶體不足就暫停派新工作（執行中的不受影響），
       // 原因顯示在系統頁。暫停中佇列清空也繼續讀，回升的穩定期與異常通知的計時才不會中斷。
@@ -520,18 +540,7 @@ export async function startJobs(
       if (tasks.some((t) => !t.pending))
         for (const id of executeWorkers) boss.notifyWorker(id);
       // 等待中的修改仍由 pg-boss 保管，尚未領件的任務也要能收到原有的排隊提醒。
-      if (tasks.some((t) => t.notify)) {
-        const snapshot = await queueSnapshot(db);
-        const destinations = new Map(tasks.map((t) => [t.id, t.notify]));
-        const told = new Set<string>();
-        for (const t of snapshot.queued) {
-          const destination = destinations.get(t.id);
-          if (destination && !told.has(destination) && (t.code === "changing" || (t.code === "waiting" && snapshot.running.length >= limit))) {
-            await tellGroupWaiting(db, t.id, "busy", await queueEstimate(db.pool, t.id, limit));
-            told.add(destination);
-          }
-        }
-      }
+      if (tasks.length && s.group_replies !== false) await notifyQueueWaits(db, limit);
       if (s.ai_mode === "api")
         await db.query(
           "UPDATE tasks SET status='queued',last_error=NULL WHERE status='budget_wait' AND (updated_at AT TIME ZONE 'Asia/Taipei')::date<((now() AT TIME ZONE 'Asia/Taipei')::date)",

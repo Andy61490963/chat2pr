@@ -148,7 +148,7 @@ export function registerChat(app: FastifyInstance, db: Database) {
           THEN CASE WHEN m.image IS NOT NULL THEN 'ready' WHEN m.content_attempts>=3 THEN 'failed' ELSE 'pending' END END AS image_state,
         CASE WHEN m.trigger_mode='chat' THEN 'chat' WHEN m.processed THEN 'processed' ELSE 'pending' END AS routing,
         COALESCE((SELECT jsonb_agg(jsonb_build_object('id',t.id,'title',t.title,'status',t.status) ORDER BY t.created_at)
-          FROM tasks t WHERE t.group_id=m.group_id AND m.id=ANY(t.source_ids)),'[]'::jsonb) AS tasks
+          FROM tasks t WHERE t.spec_plan_id IS NULL AND t.group_id=m.group_id AND m.id=ANY(t.source_ids)),'[]'::jsonb) AS tasks
       FROM messages m
         -- 引用內容只在兩則訊息都還能顯示（未撤回、未到期）時才帶出。
         LEFT JOIN messages q ON q.id=m.quoted_id AND q.group_id=m.group_id

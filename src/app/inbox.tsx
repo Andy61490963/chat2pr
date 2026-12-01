@@ -1,5 +1,6 @@
 import {
   groupPlatformLabels,
+  planStatusLabels,
   inboxStatusLabels,
   taskListLabels,
   taskStatusFilterLabels,
@@ -23,6 +24,7 @@ import {
 } from "../../shared/activity-groups.js";
 import { useEffect, useId, useRef, useState } from "react";
 import type { PickList } from "../../shared/pick-list.js";
+import { PlanDialog, type PlanEntry } from "./spec-plan";
 import { ReviewWorkbench, type ReviewActions } from "./review-workbench";
 import { ReviewKeyboardHint } from "./review-queue-list";
 import { BudgetRetry, EndReasonFields } from "./task-actions";
@@ -210,6 +212,8 @@ export function InboxView({
   open,
   act,
   endTasks,
+  request,
+  refreshPlans,
   resolvePickList,
   reviewId,
   setReview,
@@ -232,6 +236,8 @@ export function InboxView({
     choice: { end_reason?: EndReason; reason: string },
     notify: boolean,
   ) => Promise<boolean>;
+  request: import("./shared").Request;
+  refreshPlans: () => Promise<boolean>;
   resolvePickList: (list: PickList, ids: string[]) => Promise<boolean>;
   reviewId: string | null;
   setReview: (id: string | null, push?: boolean) => void;
@@ -246,6 +252,7 @@ export function InboxView({
   const activeTab = reviewId ? "decisions" : tab;
   const guard = useGuard();
   const [selected, setSelected] = useState(new Map<string, EndTaskSelection>());
+  const [planEntry, setPlanEntry] = useState<PlanEntry | null>(null);
   const [confirmEnd, setConfirmEnd] = useState(false);
   const [endReason, setEndReason] = useState<EndReason | null>(null);
   const [missingReason, setMissingReason] = useState(false);
@@ -350,6 +357,9 @@ export function InboxView({
     { value: "ready", label: statusLabels.ready, count: readyCount },
     { value: "activity", label: "動態", count: state.totals?.activity ?? state.activity.length },
   ];
+  const planTasks = needs.filter(t =>
+    selected.has(t.id) && t.mode === "change" && t.status === "awaiting_approval" && t.approved_version === null
+  );
   const batchControls =
     canBatch && selected.size > 0 && (
       <div role="group" aria-label="批次操作" className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -390,6 +400,18 @@ export function InboxView({
         >
           結束選取的 {selected.size} 張任務
         </Button>
+        {planTasks.length === selected.size && planTasks.every(t => t.group_id === planTasks[0].group_id) && (
+          <Button
+            className={batchControl}
+            variant="outline"
+            onClick={() => setPlanEntry({
+              groupId: planTasks[0].group_id,
+              source: { kind: "tasks", tasks: planTasks.map(({ id, version }) => ({ id, version })) },
+            })}
+          >
+            整理選取的任務成計畫
+          </Button>
+        )}
       </div>
     );
   const onboarding = left.length > 0 && (
@@ -485,8 +507,29 @@ export function InboxView({
           </div>
         )}
       </div>
+      {admin && planEntry && (
+        <PlanDialog
+          entry={planEntry}
+          state={state}
+          request={request}
+          close={() => setPlanEntry(null)}
+          changed={refreshPlans}
+          bind={() => { setPlanEntry(null); go("groups"); }}
+        />
+      )}
       {!items.length && !stuckTasks.length && onboarding}
       <TabsContent value="decisions" className="grid min-w-0 gap-3 md:gap-4">
+        {admin && !!state.specPlans?.length && (
+          <section className="grid gap-2" aria-label="規格計畫草稿">
+            <h2 className="font-semibold">規格計畫草稿</h2>
+            {state.specPlans.map(p => (
+              <Button key={p.id} className="min-h-11 justify-start whitespace-normal" variant="outline"
+                onClick={() => setPlanEntry({ id: p.id, groupId: p.groupId })}>
+                檢查草稿：{state.groups.find(g => g.id === p.groupId)?.name}，{p.branch}，版本 {p.version}，上次檢查為{planStatusLabels[p.status]}
+              </Button>
+            ))}
+          </section>
+        )}
       <section
         ref={decisionSection}
         tabIndex={-1}
@@ -506,6 +549,7 @@ export function InboxView({
           actionError={reviewError}
           loadTaskDetail={loadTaskDetail}
           actions={reviewActions}
+          openPlan={setPlanEntry}
           resolvePickList={resolvePickList}
           empty={
             !items.length ? (

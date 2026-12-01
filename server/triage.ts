@@ -717,7 +717,7 @@ export class Triage {
             )
           : [];
         const existing = await this.db.query<Task>(
-          "SELECT * FROM tasks t WHERE group_id=$1 AND discord_thread_id IS NOT DISTINCT FROM $2::text AND (project_id IS NULL OR EXISTS (SELECT 1 FROM group_projects gp WHERE gp.group_id=$1 AND gp.project_id=t.project_id)) AND (status NOT IN ('rejected','cancelled','merged','closed') OR updated_at>now()-interval '90 days') ORDER BY created_at DESC LIMIT 201",
+          "SELECT * FROM tasks t WHERE spec_plan_id IS NULL AND group_id=$1 AND discord_thread_id IS NOT DISTINCT FROM $2::text AND (project_id IS NULL OR EXISTS (SELECT 1 FROM group_projects gp WHERE gp.group_id=$1 AND gp.project_id=t.project_id)) AND (status NOT IN ('rejected','cancelled','merged','closed') OR updated_at>now()-interval '90 days') ORDER BY created_at DESC LIMIT 201",
           [groupId, threadId],
         );
         const tasksTruncated = existing.length > 200;
@@ -1633,7 +1633,7 @@ export class Triage {
         if (d.relatedTaskId) {
           related = (
             await c.query(
-              "SELECT * FROM tasks WHERE id=$1 AND group_id=$2 AND discord_thread_id IS NOT DISTINCT FROM $3::text",
+              "SELECT * FROM tasks WHERE spec_plan_id IS NULL AND id=$1 AND group_id=$2 AND discord_thread_id IS NOT DISTINCT FROM $3::text",
               [d.relatedTaskId, group.id, threadId],
             )
           ).rows[0];

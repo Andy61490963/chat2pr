@@ -89,10 +89,15 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
       image: null,
       user_id: null,
     });
+    const plan = await db.one<{ id: string }>(
+      `INSERT INTO spec_plans(group_id,project_id,branch,base_sha,config_version,binding_version,selection,snapshot,status,draft_steps,exclusions,prior_risks)
+       VALUES('group-a',$1,'main','abcdef',1,1,'{"kind":"tasks","tasks":[]}','{}','ready','[{"title":"不保留的草稿引文"}]','{"例":"人工引文"}','{"例":["風險引文"]}') RETURNING id`, [project]);
     const file = join(dir, "backups", await backup(db));
     expect((await readFile(file)).toString()).not.toContain("保留的驗收摘要");
     const decoded = await decodeBackup(file);
-    expect(decoded.version).toBe(5);
+    expect(decoded.version).toBe(6);
+    expect(decoded.tables.spec_plans).toEqual([expect.objectContaining({ id: plan.id, status: "stale", draft_steps: [], exclusions: {}, prior_risks: {} })]);
+    expect(JSON.stringify(decoded.tables)).not.toContain("引文");
     // 第 5 版納入待挑選清單。
     expect(decoded.tables.pick_lists).toEqual([]);
     expect(decoded.tables.tasks[0].question).toEqual(question);
@@ -127,6 +132,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
     };
     await emptyDestination();
     await restore(file);
+    expect(await db.one("SELECT status FROM spec_plans WHERE id=$1", [plan.id])).toEqual({status: "stale"});
     expect(await db.one("SELECT question,assumptions FROM tasks")).toEqual({
       question,
       assumptions: ["保留原有欄位順序"],
@@ -190,6 +196,20 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
       return path;
     };
 
+    const legacyPlan = structuredClone(decoded);
+    Object.assign(legacyPlan.tables.spec_plans[0], {
+      status: "ready", draft_steps: [{ title: "虛構備份步驟" }],
+      exclusions: { sample: "虛構備份原因" }, adjustments: [{ reason: "虛構備份調整" }],
+      prior_risks: { sample: ["虛構備份風險"] }, has_model_risk: true,
+      detail: "虛構備份說明",
+    });
+    await emptyDestination();
+    Object.assign(legacyPlan.tables.tasks[0], { spec_plan_id: plan.id, mode: "query", status: "budget_wait", approved_version: 1 });
+    await restore(await encrypt("legacyplan.afbackup", legacyPlan));
+    expect(await db.one("SELECT status,approved_version FROM tasks WHERE spec_plan_id=$1", [plan.id])).toEqual({ status: "cancelled", approved_version: null });
+    const restored = await db.one("SELECT * FROM spec_plans WHERE id=$1", [plan.id]);
+    expect(restored).toMatchObject({ status: "stale", work_id: null, draft_steps: [], exclusions: {}, adjustments: [], prior_risks: {}, erased_risk: true });
+    expect(JSON.stringify(restored)).not.toContain("虛構備份");
     // 納入成員名單之前產生的備份仍可還原：其餘資料照舊，成員名單留空並提示重新加入。
     const previous = structuredClone(decoded);
     previous.version = 2;

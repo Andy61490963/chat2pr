@@ -270,12 +270,12 @@ export async function taskImageEvidence(
 }
 
 async function validRefs(
-  db: Database,
+  c: DbClient,
   taskId: string,
   version: number,
   bytes: boolean,
 ) {
-  const { rows, blockers, ready } = await inspect(db.pool, taskId, version, bytes);
+  const { rows, blockers, ready } = await inspect(c, taskId, version, bytes);
   if (blockers.length) throw new ImagesBlocked(blockers);
   // 執行與發布期間，群組和綁定也必須有效；failure.ts 會把這段說明歸為設定問題。
   if (!ready)
@@ -287,7 +287,7 @@ export async function validateTaskImages(
   taskId: string,
   version: number,
 ): Promise<void> {
-  await validRefs(db, taskId, version, false);
+  await validRefs(db.pool, taskId, version, false);
 }
 /** 實際採用的文字來源跟隨需求版本，候選命中不會自動成為核准來源。 */
 export async function validateTaskSources(
@@ -305,9 +305,10 @@ export async function getTaskImages(
   db: Database,
   taskId: string,
   version: number,
+  c: DbClient = db.pool,
 ): Promise<TaskImage[]> {
   return Promise.all(
-    (await validRefs(db, taskId, version, true)).map(async (r) => {
+    (await validRefs(c, taskId, version, true)).map(async (r) => {
       const model = await modelImageContent(r.image!, r.mime);
       return {
         id: r.id,

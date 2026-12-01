@@ -493,7 +493,7 @@ export class Line {
       await c.query(
         `SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM r.completed_at-r.started_at)) AS seconds
          FROM (SELECT r.completed_at,r.started_at FROM runs r JOIN tasks t ON t.id=r.task_id
-           WHERE t.mode='query' AND t.status='answered' AND r.completed_at IS NOT NULL AND t.project_id=(
+           WHERE t.spec_plan_id IS NULL AND t.mode='query' AND t.status='answered' AND r.completed_at IS NOT NULL AND t.project_id=(
              SELECT q.project_id FROM notifications n JOIN tasks q ON q.id=n.task_id
              WHERE n.sent_message_id=$1 AND n.group_id=$2 AND q.mode='query' LIMIT 1)
            ORDER BY r.completed_at DESC LIMIT 20) r`,

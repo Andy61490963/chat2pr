@@ -36,7 +36,7 @@ export async function frictionMetrics(
   const r = await db.one<Record<string, string | number | null>>(
     `WITH scope AS (
        SELECT t.* FROM tasks t
-       WHERE t.created_at>now()-make_interval(days=>$1) AND ($2::text IS NULL OR t.group_id=$2)
+       WHERE t.spec_plan_id IS NULL AND t.created_at>now()-make_interval(days=>$1) AND ($2::text IS NULL OR t.group_id=$2)
          AND (t.group_id IS NULL OR NOT (t.group_id=ANY($5::text[])))
      ),
      human AS (

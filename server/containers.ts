@@ -106,9 +106,13 @@ export class WorkerImageError extends AppError {
   }
 }
 /** 執行器接受的最低工作映像版本；與 worker/Dockerfile 的 io.agentflow.worker-rev 同步。 */
-export const WORKER_REV = "2026-11-30.1";
+export const WORKER_REV = "2026-11-30.3";
 /** 完全存取時唯一允許傳進工作容器的環境變數：專案登記的資料庫連線與 SSH 主機。 */
 export const FULL_ACCESS_ENV = /^AGENTFLOW_(DB_[A-Z]+|SSH_HOSTS)=/;
+export function readOnlyWorkspace(phase: string, job?: Record<string, unknown>) {
+  return phase === "review" || (phase === "code" && job?.specPlan === true);
+}
+
 export const containerPolicy = (
   volume: string,
   network: string,
@@ -132,7 +136,7 @@ export class Containers {
   private creations = new Map<string, Set<Promise<Docker.Container>>>();
   private active = new Map<string, Set<ContainerDeadline>>();
   private provided = new Set<string>();
-  constructor(instance = instanceName()) {
+  constructor(instance = instanceName(), private readonly attachTransport = request) {
     this.instance = instanceName(instance);
     this.docker = new Docker(
       process.platform === "win32"
@@ -644,7 +648,7 @@ export class Containers {
         () =>
           input
             ? new Promise<Duplex>((resolve, reject) => {
-                const req = request({
+                const req = this.attachTransport({
                   socketPath:
                     process.platform === "win32"
                       ? "//./pipe/dockerDesktopLinuxEngine"

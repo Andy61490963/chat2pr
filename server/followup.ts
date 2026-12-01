@@ -271,7 +271,7 @@ export async function createFollowupInTransaction(
     retainedRisk?: string;
   } = {},
 ) {
-  if (parent.mode !== "query" || parent.status !== "answered")
+  if (parent.spec_plan_id || parent.mode !== "query" || parent.status !== "answered")
     throw new AppError(409, "只有已回答的查詢可以追問");
   const usable = (
     await c.query(

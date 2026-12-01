@@ -188,7 +188,7 @@ export class Retrieval {
     const eligible = `FROM embeddings e JOIN tasks t ON t.id::text=e.ref_id AND t.project_id=e.project_id
       JOIN group_projects source ON source.group_id=t.group_id AND source.project_id=t.project_id
       JOIN group_projects target ON target.group_id=$3 AND target.project_id=e.project_id
-      WHERE e.kind='outcome' AND e.project_id=$1 AND t.id<>$2 AND t.target_branch=coalesce($4,(SELECT base_branch FROM projects WHERE id=$1)) AND t.status IN ('failed','ready','merged') AND ${enabled}
+      WHERE t.spec_plan_id IS NULL AND e.kind='outcome' AND e.project_id=$1 AND t.id<>$2 AND t.target_branch=coalesce($4,(SELECT base_branch FROM projects WHERE id=$1)) AND t.status IN ('failed','ready','merged') AND ${enabled}
       AND (t.discord_thread_id IS NULL OR (t.group_id=$3 AND t.discord_thread_id=$5))`;
     const scope = [
       task.project_id,
@@ -381,7 +381,7 @@ export async function referencedSources(
     ARRAY(SELECT m.received_at FROM unnest(r.message_ids) mid JOIN messages m ON m.id=mid
       WHERE m.group_id=$2 AND NOT m.revoked AND m.text IS NOT NULL AND m.received_at>message_retention_cutoff()) messages,
     ARRAY(SELECT jsonb_build_object('id',t.id,'title',t.title) FROM unnest(r.task_ids) tid JOIN tasks t ON t.id=tid
-      WHERE t.group_id=$2 AND (t.project_id IS NULL OR EXISTS(SELECT 1 FROM group_projects gp WHERE gp.group_id=$2 AND gp.project_id=t.project_id))) tasks
+      WHERE t.spec_plan_id IS NULL AND t.group_id=$2 AND (t.project_id IS NULL OR EXISTS(SELECT 1 FROM group_projects gp WHERE gp.group_id=$2 AND gp.project_id=t.project_id))) tasks
     FROM rag_references r JOIN audit a ON r.audit_id=a.id WHERE a.task_id=$1 ORDER BY a.id DESC`,
     [task, group],
   );
