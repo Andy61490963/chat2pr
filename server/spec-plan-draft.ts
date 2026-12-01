@@ -29,7 +29,7 @@ export function checkBatches(steps: Pick<DraftStep, "batch">[]) {
       last = batch;
       count = 0;
     }
-    if (++count > 5) throw invalid("每批最多五步");
+    if (++count > 5) throw new AppError(422, "規劃結果每批最多五步，請將多出的步驟移入下一批。");
   }
 }
 

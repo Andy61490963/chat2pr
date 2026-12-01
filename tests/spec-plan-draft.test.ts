@@ -125,7 +125,9 @@ it("非末批可只安排一步且批次必須連續", () => {
   const items=[item("甲"),item("乙")];
   const parse=(batch:number)=>readDraft(JSON.stringify({steps:[proposal(["甲"]),proposal(["乙"],"two",batch)]}),items);
   expect(parse(2).steps.map(s=>s.batch)).toEqual([1,2]);
-  expect(()=>parse(3)).toThrow();
+  expect(()=>parse(3)).toThrow(/調整步驟順序或批次/);
+  const six = Array.from({length: 6}, (_, i) => proposal(["甲"], "s" + i));
+  expect(() => readDraft(JSON.stringify({steps: six}), items)).toThrow(/將多出的步驟移入下一批/);
 });
 
 it.each(["__proto__", "constructor", "prototype"])("拒絕保留名稱 %s 作為步驟識別", key => {
