@@ -131,3 +131,8 @@ it("非末批可只安排一步且批次必須連續", () => {
 it.each(["__proto__", "constructor", "prototype"])("拒絕保留名稱 %s 作為步驟識別", key => {
   expect(()=>readDraft(JSON.stringify({steps:[proposal(["甲"],key)]}),[item("甲")])).toThrow();
 });
+it("只有步驟理由提到敏感功能時，固定風險仍只歸到該步採用的項目",()=>{
+  const {steps}=readDraft(JSON.stringify({steps:[{...proposal(["甲"]),reason:"調整登入認證"},proposal(["乙"],"second")]}),[item("甲"),item("乙")]);
+  expect(steps[0].risks).toContain("涉及敏感功能，必須人工審核");
+  expect(steps[1].risks).not.toContain("涉及敏感功能，必須人工審核");
+});

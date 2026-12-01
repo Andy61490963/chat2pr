@@ -6,7 +6,9 @@ import { RunnerResponseError } from "../server/observation.js";
 import { AppError } from "../server/policy.js";
 import type { TaskImage } from "../server/image-context.js";
 import { GitHub, BranchUnavailable } from "../server/github.js";
-import { Execution, type Runner } from "../server/execution.js";
+import { frictionMetrics } from "../server/friction.js";
+import { progressTasks } from "../server/group-replies.js";
+import { Execution, PausedStop, type Runner } from "../server/execution.js";
 import { queueSnapshot } from "../server/capacity.js";
 import { Line } from "../server/line.js";
 import { startJobs, recoverInterrupted } from "../server/jobs.js";
@@ -159,6 +161,7 @@ async function work(
     [plan.id],
   );
   const github = new GitHub();
+  const lookup = vi.spyOn(github,"findPr").mockRejectedValue(new Error("規劃不應查詢修改分支"));
   github.archive = async () => new Blob(["範例基底"]).stream();
   const issue = vi
     .spyOn(github, "ensureIssue")
@@ -221,6 +224,7 @@ async function work(
     new Execution(db, github, new Line(db), new Budget(db), runner).execute(id);
   await Promise.all(twice ? [run(), run()] : [run()]);
   if (twice) await run();
+  expect(lookup).not.toHaveBeenCalled();
   expect(issue).not.toHaveBeenCalled();
   return calls;
 }
@@ -1368,4 +1372,46 @@ it("完整存取專案的規劃經執行器送達容器建立邊界，只掛載�
     expect(container.Env).toEqual(["HOME=/tmp/home","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null"]);
     expect(extraNetworks).toEqual([]);
   });
+});
+it("規劃不影響群組進度與使用摩擦統計，也不能經一般工作入口同步或結束", async () => {
+  const metrics = () => frictionMetrics(db, 7, "group-a");
+  const progress = () => db.transaction(c=>progressTasks(c,"group-a"));
+  const before = {metrics:await metrics(),progress:await progress()};
+  const plan = await start((await seed(1)).source);
+  const task = await db.one<{id:string}>("SELECT work_id AS id FROM spec_plans WHERE id=$1",[plan.id]);
+  expect.soft(await progress()).toEqual(before.progress);
+  expect.soft(await metrics()).toEqual(before.metrics);
+  const github=new GitHub();
+  const remote=vi.spyOn(github,"ensureIssue").mockRejectedValue(new Error("測試禁止遠端寫入"));
+  await expect(new Execution(db,github,new Line(db),new Budget(db),{} as Runner).syncIssue(task.id)).rejects.toThrow(/不建立遠端/);
+  expect(remote).not.toHaveBeenCalled();
+  await db.query("UPDATE tasks SET status='failed' WHERE id=$1",[task.id]);
+  const response=await post("/api/tasks/batch-end",{tasks:[{id:task.id,version:1,status:"failed"}],end_reason:"duplicate",reason:"範例重複",notify:false});
+  expect(response.json()).toEqual({ended:0,skipped:1});
+  expect(await db.one("SELECT status FROM tasks WHERE id=$1",[task.id])).toEqual({status:"failed"});
+});
+
+it.each(["暫停","額度"]) ("執行中的規劃遇到%s會保留原工作，恢復後可完成",async cause=>{
+  const plan=await start((await seed(1)).source);
+  await work(plan,()=>{throw cause==="暫停"?new PausedStop():new AppError(429,"虛構額度暫停")});
+  const row=await db.one("SELECT id,status FROM tasks WHERE spec_plan_id=$1",[plan.id]);
+  expect(row.status).toBe(cause==="暫停"?"queued":"budget_wait");
+  expect((await get(plan.id)).status).toBe("planning");
+  if(cause==="額度") await db.query("UPDATE tasks SET status='queued' WHERE id=$1 AND status='budget_wait'",[row.id]);
+  const calls=await work(plan,({items})=>output(items));
+  const ready=await get(plan.id);
+  expect({calls,status:ready.status}).toEqual({calls:1,status:"ready"});
+});
+
+it("人工調整拒絕跳號批次，排除原因在呈現與調整歷史都已遮蔽",async()=>{
+  const plan=await start((await seed(2)).source);
+  await work(plan,({items})=>output(items.slice(0,1)));
+  const draft=await get(plan.id);
+  const omitted=draft.items.find(i=>!draft.steps[0].itemIds.includes(i.id))!;
+  const params={action:"edit",removed:{},order:[{key:draft.steps[0].key,batch:2}]};
+  expect((await action(draft,params)).statusCode).toBe(422);
+  const result=await action(draft,{...params,order:[{...params.order[0],batch:1}],excluded:{[omitted.id]:"postgres://sample:fictional303@sample.invalid/test"}});
+  expect(result.statusCode).toBe(200);
+  expect(result.body).not.toContain("fictional303");
+  expect(JSON.stringify(await db.one("SELECT exclusions,adjustments FROM spec_plans WHERE id=$1",[plan.id]))).not.toContain("fictional303");
 });

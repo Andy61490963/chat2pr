@@ -1200,7 +1200,7 @@ export class Execution {
         return;
       // 專案設定提供執行環境；本次來源與 PR 基底只使用任務已確認的分支。
       project.base_branch = task.target_branch!;
-      if (task.branch && task.branch.endsWith(`-v${task.version}`)) {
+      if (!planWork && task.branch && task.branch.endsWith(`-v${task.version}`)) {
         const pr = await this.github.findPr(project, task.branch);
         if (pr) {
           await this.db.query(
