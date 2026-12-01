@@ -196,6 +196,20 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
       return path;
     };
 
+    const legacyPlan = structuredClone(decoded);
+    Object.assign(legacyPlan.tables.spec_plans[0], {
+      status: "ready", draft_steps: [{ title: "虛構備份步驟" }],
+      exclusions: { sample: "虛構備份原因" }, adjustments: [{ reason: "虛構備份調整" }],
+      prior_risks: { sample: ["虛構備份風險"] }, has_model_risk: true,
+      detail: "虛構備份說明",
+    });
+    await emptyDestination();
+    Object.assign(legacyPlan.tables.tasks[0], { spec_plan_id: plan.id, mode: "query", status: "budget_wait", approved_version: 1 });
+    await restore(await encrypt("legacyplan.afbackup", legacyPlan));
+    expect(await db.one("SELECT status,approved_version FROM tasks WHERE spec_plan_id=$1", [plan.id])).toEqual({ status: "cancelled", approved_version: null });
+    const restored = await db.one("SELECT * FROM spec_plans WHERE id=$1", [plan.id]);
+    expect(restored).toMatchObject({ status: "stale", work_id: null, draft_steps: [], exclusions: {}, adjustments: [], prior_risks: {}, erased_risk: true });
+    expect(JSON.stringify(restored)).not.toContain("虛構備份");
     // 納入成員名單之前產生的備份仍可還原：其餘資料照舊，成員名單留空並提示重新加入。
     const previous = structuredClone(decoded);
     previous.version = 2;
