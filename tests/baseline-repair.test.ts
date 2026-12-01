@@ -870,7 +870,7 @@ it("修復任務結束時仍有測試失敗（包含原本就失敗的）：自�
 
 it("修復任務的獨立審查照常：審查不通過就不發布", async () => {
   const s = await autoScenario([ok, redBaseline, redBaseline], {
-    review: { passed: false, findings: ["刪除了失敗的測試，不是修好"] },
+    review: reviewDecision(["刪除了失敗的測試，不是修好"]),
   });
   const repair = await repairFrom(s);
   await s.execution.execute(repair.id);
@@ -983,7 +983,7 @@ it("舊版保存、未遮蔽的基底失敗說明，建立修復任務時一樣�
 it("獨立審查意見引述連線字串：修復提示、候選的審查意見、稽核與失敗說明都不含密碼", async () => {
   const s = await autoScenario([], {
     review: {
-      passed: false,
+      ...reviewDecision(["測試設定含有不應出現的憑證"]),
       findings: [`測試設定寫死了 postgres://demoUser:${leakedPass}@db.demo.test/demo_shop`],
     },
   });

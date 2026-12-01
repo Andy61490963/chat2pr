@@ -2325,8 +2325,7 @@ it("審查失敗摘要先顯示原因，不被成功建置的長日誌截斷", a
         exitCode: 0,
         stdout: JSON.stringify({
           final: JSON.stringify({
-            passed: false,
-            findings: ["新增測試未執行，缺少通過證據"],
+            ...reviewDecision(["新增測試未執行，缺少通過證據"]),
           }),
         }),
         stderr: "",
