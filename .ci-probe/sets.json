@@ -1,0 +1,5 @@
+{
+ "new": [["repo-missing", "改名或轉移事件等綁定表時"], ["validation-queue-pgboss", "真正的佇列與驗證用完重試"], ["unsent-images", "判讀鎖定多個專案"], ["retrieval", "X1"], ["pick-lists", "清單項目的專案順序"]],
+ "locks": [["unsent-images", "判讀鎖定多個專案"], ["retrieval", "X1"], ["pick-lists", "清單項目的專案順序"]],
+ "full": [["repo-missing", null], ["validation-queue", null], ["validation-queue-pgboss", null], ["unsent-images", null], ["retrieval", null], ["pick-lists", null]]
+}
