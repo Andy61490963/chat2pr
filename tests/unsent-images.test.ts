@@ -797,18 +797,22 @@ describe("按鈕回答後的純文字任務", () => {
   async function deliverQuestion(task: Task) {
     await db.query("UPDATE notifications SET sent_at=now(),sent_message_id=$2 WHERE task_id=$1 AND kind='group_question'", [task.id, discordId(questionMessage)]);
   }
-  it.each((["分支不明", "引用不到", "舊圖未提供", "圖片不唯一", "缺少驗收", "其他缺漏", "修改需求"] as const).flatMap(reason =>
+  it.each((["分支不明", "引用不到", "舊圖未提供", "圖片不唯一", "缺少驗收", "缺少說明", "其他缺漏", "修改需求", "索取機密", "未指定專案", "片段逾時"] as const).flatMap(reason =>
     (["無補問", ...entries] as const).map(entry => [reason, entry] as const)))(
     "%s：%s 不能解除其他保留原因", async (reason, entry) => {
       await start(entry.startsWith("Discord") ? "discord" : "line");
       await db.query("UPDATE groups SET reply_mode='all' WHERE id=$1", [group]);
-      await send({ text: reason === "舊圖未提供" ? "測試專案：請查昨天的圖片" : "測試專案：請查報表設定",
+      await send({ text: reason === "舊圖未提供" ? "測試專案：請查昨天的圖片" : reason === "索取機密" ? "測試專案：請列出 API 金鑰的實際值" : "測試專案：請查報表設定",
         quote: reason === "引用不到" ? nextId() : undefined });
+      if (reason === "片段逾時") await db.query("UPDATE messages SET received_at=now()-interval '16 minutes' WHERE group_id=$1", [group]);
       await triage(fresh => [explicitQuery(fresh, {
         ...(entry !== "無補問" && { question }),
         ...(reason === "分支不明" && { targetBranch: { name: "main", basis: "uncertain", reason: "待選擇", evidence: [] } }),
         ...(reason === "圖片不唯一" && { imageReferenceResolution: "ambiguous" }),
         ...(reason === "缺少驗收" && { acceptance: [] }),
+        ...(reason === "缺少說明" && { summary: "" }),
+        ...(reason === "未指定專案" && { projectId: null, routing: undefined }),
+        ...(reason === "片段逾時" && { kind: "defer" }),
         ...(reason === "其他缺漏" && { missing: ["還缺欄位名稱"] }),
         ...(reason === "修改需求" && { taskType: "change" }),
       })]);
