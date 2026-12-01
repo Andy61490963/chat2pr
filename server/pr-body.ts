@@ -2,40 +2,17 @@ import { formatBytes, type ExcludedSummary } from "../shared/build-output.js";
 import type { InstallReport } from "../shared/install-plan.js";
 import { z } from "zod";
 
-const legacyReview = z.strictObject({passed:z.boolean(), findings:z.array(z.string()), notes:z.array(z.string()).optional()});
-export const currentReview = z.strictObject({
-  passed:z.boolean(), blocker:z.enum(["none","change","evidence"]),
-  evidenceRequest:z.enum(["none","candidateReplay","unavailable"]),
-  evidenceBasis:z.enum(["none","commandPair","selectionReviewed","individualCases"]),
-  findings:z.array(z.string()), notes:z.array(z.string()),
-});
-export const reviewFormat = z.union([currentReview, legacyReview]);
-export const replayReview = currentReview.extend({
-  checks:z.array(z.strictObject({id:z.number().int().positive(),status:z.enum(["resolved","change","unknown"]),reason:z.string().trim().min(1)})),
-});
+/** 服務與工作程式共用的審查協定；判決格式或意義改變時，和 worker/review-prompt.mjs 一起改名。 */
+export const reviewProtocol = "review-verdict-v2";
 
-export function reviewItems(findings:string[], notes:string[], mask:(text:string)=>string) {
-  return [...findings.map(text=>({source:"findings",text})),...notes.map(text=>({source:"notes",text}))]
-    .map((item,index)=>({...item,id:index+1,text:mask(item.text)}));
-}
-
-export function reconcileReview(input: unknown, items: ReturnType<typeof reviewItems>) {
-  const parsed = replayReview.safeParse(input);
-  if (!parsed.success) return null;
-  const result = parsed.data;
-  const byId = new Map(result.checks.map(check=>[check.id,check]));
-  if (result.checks.length!==items.length || items.some(item=>!byId.has(item.id))) return null;
-  const changes = items.filter(item=>byId.get(item.id)?.status==="change");
-  const unknown = result.checks.some(check=>check.status==="unknown");
-  if ((changes.length && (result.passed || result.blocker!=="change")) ||
-      (unknown && (result.passed || result.blocker==="none"))) return null;
-  return {
-    ...result,
-    findings:[...result.findings,...changes.map(item=>`待修正事項 ${item.id}：${item.text}（${byId.get(item.id)!.reason}）`)],
-    notes:[...result.notes,...items.filter(item=>byId.get(item.id)?.status==="unknown")
-      .map(item=>`未確認事項 ${item.id}：${item.text}（${byId.get(item.id)!.reason}）`)],
-  };
-}
+/** 與 worker/review-prompt.mjs 的 reviewSchema 相同。 */
+export const reviewFormat = z.strictObject({
+  passed: z.boolean(),
+  blocker: z.enum(["none", "change", "evidence"]),
+  evidenceBasis: z.enum(["none", "commandPair", "selectionReviewed", "individualCases"]),
+  findings: z.array(z.string()),
+  notes: z.array(z.string()),
+});
 
 // 組成給人閱讀的 PR 說明：先說做了什麼，再用一行交代測試結果，
 // 完整測試輸出收進可展開區塊並略過編譯警告，避免警告洗版蓋掉重點。
@@ -195,29 +172,65 @@ function excludedSection(e: ExcludedSummary) {
   ];
 }
 
-const noDefect =
-  /^(?:經檢查)?(?:未|沒有|無)(?:發現|找到)?(?:任何)?(?:會?阻[擋礙](?:發布)?的?)?(?:缺陷|問題|錯誤)|^no (?:blocking )?(?:issues|defects|findings)\b/i;
+export type ReviewVerdict =
+  | { kind: "passed"; basis: "none" | "commandPair" | "selectionReviewed"; notes: string[] }
+  | { kind: "change"; findings: string[] }
+  | { kind: "evidence"; reasons: string[]; individualCases: boolean }
+  | { kind: "invalid"; reasons: string[] };
 
 /**
- * 解讀審查結果：只有阻擋問題會讓驗證失敗。
- * 審查員把「未發現缺陷」之類的結論寫進 findings 時不算阻擋；
- * 判決明確退回時仍然退回；沒有可修項目的矛盾判決由執行服務停止。
+ * 解讀工作程式輸出的審查判決。只看判決欄位，不從文字猜測結論；
+ * 欄位互相矛盾時視為無效並保留審查寫下的內容，不改判成通過或要求修改。
  */
-export function reviewVerdict(result: unknown): {
-  passed: boolean;
-  findings: string[];
-  notes: string[];
-} {
-  const r = (result ?? {}) as Record<string, unknown>;
-  const list = (value: unknown) =>
-    Array.isArray(value)
-      ? value
-          .filter((v): v is string => typeof v === "string")
-          .map((v) => v.trim())
-          .filter(Boolean)
-      : [];
-  if (!Array.isArray(r.findings))
-    return { passed: false, findings: ["審查結果格式不符"], notes: [] };
-  const findings = list(r.findings).filter((f) => !noDefect.test(f));
-  return { passed: r.passed === true && findings.length === 0, findings, notes: list(r.notes) };
+export function reviewVerdict(stdout: string, acceptance: string[]): ReviewVerdict {
+  let decision: unknown;
+  try {
+    decision = JSON.parse(JSON.parse(stdout).final);
+  } catch {
+    return { kind: "invalid", reasons: ["審查輸出無效或不完整"] };
+  }
+  const parsed = reviewFormat.safeParse(decision);
+  if (!parsed.success)
+    return {
+      kind: "invalid",
+      reasons: ["審查結果格式不符：必要欄位、欄位型別或判決選項不符合規格"],
+    };
+  const { passed, blocker, evidenceBasis: basis } = parsed.data;
+  const list = (values: string[]) => values.map((v) => v.trim()).filter(Boolean);
+  const findings = list(parsed.data.findings);
+  const notes = list(parsed.data.notes);
+  const invalid = (reason: string): ReviewVerdict => ({
+    kind: "invalid",
+    reasons: [reason, ...findings, ...notes],
+  });
+  if (passed !== (blocker === "none")) return invalid("審查結果與阻擋原因不一致");
+  if (blocker === "change")
+    return findings.length
+      ? { kind: "change", findings }
+      : invalid("審查要求修改，卻沒有列出要修正的項目");
+  if (blocker === "none") {
+    if (findings.length) return invalid("審查判定通過，卻仍列出阻擋問題");
+    if (basis === "individualCases")
+      return invalid("逐項報告的審查判決無效：系統未取得逐項報告");
+    return { kind: "passed", basis, notes };
+  }
+  if (basis !== "individualCases")
+    return { kind: "evidence", reasons: [...findings, ...notes], individualCases: false };
+  const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
+  const criterion = acceptance.find(
+    (value) =>
+      normalize(value) &&
+      findings.some((finding) => normalize(finding).includes(normalize(value))),
+  );
+  if (!criterion)
+    return invalid("逐項測試判決沒有對應的驗收條件，請核對審查紀錄與核准內容");
+  return {
+    kind: "evidence",
+    reasons: [
+      `驗收條件「${criterion}」要求既有測試的逐項結果；系統未取得逐項報告`,
+      ...findings,
+      ...notes,
+    ],
+    individualCases: true,
+  };
 }

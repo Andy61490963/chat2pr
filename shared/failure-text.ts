@@ -35,7 +35,7 @@ export const failureLabels: Record<FailureCategory, string> = {
  * 看板靠它在失敗卡片提供「請 AI 修好目標分支」（#248）。
  */
 export const baselineFailurePlain = "還沒修改前，目標分支本身就建置或測試失敗";
-export const reviewAmendPlain = "缺少可信測試證據或逐項確認，未發布";
+export const reviewAmendPlain = "缺少必要的系統證據，未發布";
 export const reviewRetryPlain = "審查沒有回傳有效判決，未發布";
 
 export interface ParsedFailure {

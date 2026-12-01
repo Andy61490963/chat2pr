@@ -1036,7 +1036,7 @@ export function TaskReviewPanel({
             retryButton}
           {amendButton}
           {t.status === "failed" &&
-            !amendEvidence && (!inWorkbench || fix.kind !== "retry") &&
+            (!inWorkbench || fix.kind !== "retry") &&
             retryButton}
           {!imagesBlocked && endButton}
           {/* 等待額度會自動繼續：不放「重試」主按鈕；API 模式才給次要的「已提高預算，立即再試」。 */}

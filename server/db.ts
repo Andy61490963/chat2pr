@@ -88,9 +88,3 @@ export class Database {
     return this.pool.end();
   }
 }
-
-// audit.detail 在這兩種紀錄保存可查詢的補測識別碼；看板與任務歷程只傳回中文說明。
-export const auditDisplayColumns = `a.id,a.task_id,a.kind,a.created_at,CASE a.kind
-  WHEN 'candidate_replay' THEN '已登記同一候選與命令的單次補測'
-  WHEN 'candidate_replay_not_started' THEN '期限不足，本次補測未派送'
-  ELSE a.detail END AS detail`;

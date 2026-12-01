@@ -16,15 +16,17 @@ export function comparisonConclusion(
   return allowed ? "兩邊完整命令成功，差異僅新增一般檔案" : null;
 }
 
-export function unsupportedComparison(basis: unknown, passed: boolean, request: unknown, findings: unknown[], acceptance: string[]) {
-  if (basis === "individualCases") {
-    if (passed || request !== "unavailable") return {invalid:true,detail:"逐項報告的審查判決無效：系統未取得逐項報告"};
-    const normalize = (value:string) => value.trim().replace(/\s+/g," ");
-    const criterion = acceptance.find(value=>normalize(value) && findings.some(finding=>typeof finding==="string" && normalize(finding).includes(normalize(value))));
-    if (!criterion)
-      return {invalid:true, detail:"逐項測試判決沒有對應的驗收條件，請核對審查紀錄與核准內容"};
-    return {invalid:false, detail:`驗收條件「${criterion}」要求既有測試的逐項結果；系統未取得逐項報告`};
-  }
-  if (basis !== undefined && basis !== "none" && basis !== "commandPair" && basis !== "selectionReviewed") return {invalid:true, detail:"審查使用了系統無法核對的測試依據"};
-  return null;
+/** 通過審查後列在 PR 的系統觀測限制；只有系統比對有結論時，才能採用審查核對過的較強說法。 */
+export function observationLimits(
+  basis: "none" | "commandPair" | "selectionReviewed", conclusion: string | null, hasTests: boolean,
+) {
+  if (basis === "none") return [];
+  return [
+    basis === "selectionReviewed" && conclusion
+      ? "已核對新增內容的測試選取與執行，沒有觀察到既有測試由通過變成失敗"
+      : hasTests
+        ? "候選命令成功；現有觀測不能證明既有測試未受影響"
+        : "未取得完整測試命令比對，不能證明既有測試未受影響",
+    "未取得逐項報告，略過項目是否相同仍待人工確認",
+  ];
 }
