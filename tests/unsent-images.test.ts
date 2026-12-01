@@ -1356,8 +1356,8 @@ it("兩個成員同時核准同一版本，只有一筆核准與稽核", async (
   const task = await ready("change", 0);
   const body = { ...await actionBody(task.id), action: "approve" };
   const approve = () => post(task, "actions", body).then(r => r.statusCode);
-  expect(await queuedAt("SELECT pg_backend_pid() AS pid FROM tasks WHERE id=$1 FOR UPDATE", task.id, approve, approve))
-    .toEqual([200, 409]);
+  const results = await queuedAt("SELECT pg_backend_pid() AS pid FROM tasks WHERE id=$1 FOR UPDATE", task.id, approve, approve);
+  expect(results.toSorted()).toEqual([200, 409]);
   expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='approve'", [task.id])).toHaveLength(1);
   expect(await approvals(task.id)).toMatchObject([{ status: "queued", approved_version: task.version, confirmed: 1 }]);
 });
@@ -1507,8 +1507,10 @@ it("綁定並指定先等綁定表，同版本只會一次更改群組並保留�
   await db.query("UPDATE tasks SET project_id=NULL,project_routing=$2 WHERE id=$1", [task.id,
     JSON.stringify({ unboundSuggestions: [{ projectId: other.id, configVersion: other.config_version }] })]);
   const bind = () => post(task, "actions", { action: "bind_assign", project_id: other.id }).then(r => r.statusCode);
-  expect(await queuedAt("LOCK TABLE group_projects IN SHARE MODE", null, bind, bind,
-    () => db.query("SELECT id FROM groups WHERE id=$1 FOR UPDATE NOWAIT", [group]))).toEqual([200, 409]);
+  const results = await queuedAt("LOCK TABLE group_projects IN SHARE MODE", null, bind, bind,
+    () => db.query("SELECT id FROM groups WHERE id=$1 FOR UPDATE NOWAIT", [group]));
+  // 兩個綁定寫入者的表鎖相容，放行後由先取得群組列的請求完成指定。
+  expect(results.toSorted()).toEqual([200, 409]);
   expect(await db.query("SELECT group_id FROM group_projects WHERE project_id=$1", [other.id])).toEqual([{ group_id: group }]);
   expect((await detail(task.id)).task).toMatchObject({ project_id: other.id, approved_version: null, status: "awaiting_approval" });
   expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='bind_assign'", [task.id])).toHaveLength(1);
@@ -1522,7 +1524,7 @@ it.each(["變更環境", "刪除專案"])("專案設定的%s先等群組，才�
     : { method: "DELETE", url: `/api/projects/${projectId}`, headers }).then(r => r.statusCode);
   const results = await queuedAt(groupGate, group, update, update,
     () => db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT", [projectId]));
-  expect(results).toEqual([200, way === "變更環境" ? 409 : 404]);
+  expect(results.toSorted()).toEqual([200, way === "變更環境" ? 409 : 404]);
   if (way === "變更環境") {
     expect(await db.one("SELECT enabled,validated_at,base_branch FROM projects WHERE id=$1", [projectId]))
       .toEqual({ enabled: false, validated_at: null, base_branch: "example" });
