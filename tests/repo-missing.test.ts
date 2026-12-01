@@ -94,6 +94,32 @@ const webhook = (app: Awaited<ReturnType<typeof buildApp>>) => {
 };
 
 describe("儲存庫找不到時先停用並記下原狀", () => {
+  it("儲存庫版本由身分與遺失狀態決定，重跑遷移與指定版本都不能覆寫", async () => {
+    const id = await fixture();
+    const version = () => db.one("SELECT repo_revision FROM projects WHERE id=$1", [id]);
+    expect(await version()).toEqual({ repo_revision: 1 });
+    for (const [assignment, expected] of [
+      ["repo_id=17", 1], ["description='補充說明',repo_revision=77", 1],
+      ["repo_id=18", 2], ["repo_missing_at=now()", 3], ["repo_missing_at=now()", 3],
+      ["repo_missing_at=NULL", 4], ["repo='example/renamed',repo_revision=1", 5],
+    ] as const) {
+      await db.query(`UPDATE projects SET ${assignment} WHERE id=$1`, [id]);
+      expect(await version()).toEqual({ repo_revision: expected });
+    }
+    await db.migrate();
+    await db.migrate();
+    expect(await version()).toEqual({ repo_revision: 5 });
+  });
+  it.each(["遺失", "接回"])("更新說明不影響同時盤點的%s結果", async transition => {
+    const id = await fixture();
+    if (transition === "接回") await syncProjectRepos(db, gone);
+    await syncProjectRepos(db, { locateRepo: async repo => {
+      await db.query("UPDATE projects SET description='新說明' WHERE id=$1", [id]);
+      return transition === "遺失" ? null : { id: 17, full_name: repo };
+    } });
+    expect((await project(id)).enabled).toBe(transition === "接回");
+    expect(await bindings()).toHaveLength(transition === "接回" ? 1 : 0);
+  });
   it("解除一個專案的綁定，只讓同群組的舊核准失效", async () => {
     const lost = await fixture();
     const other = await db.one<{ id: string }>(

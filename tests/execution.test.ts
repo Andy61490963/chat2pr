@@ -1188,6 +1188,54 @@ it("驗證時其他已整理過的錯誤照原文保存，只去掉 Error: 前�
   expect(error.startsWith("尚未設定測試命令")).toBe(true);
   expect(error).not.toContain("系統發生預期外的錯誤");
 });
+const unrelatedEdits = {
+  說明: "description='新的使用說明'", 權限: "full_access=NOT full_access",
+  補登編號: "repo_id=17", 排隊: "validation_error=NULL",
+};
+it.each(["成功", "失敗", "補問"].flatMap(result =>
+  Object.entries({ 對照: "", ...unrelatedEdits }).map(([change, edit]) => ({ result, change, edit }))))(
+  "儲存庫身分相同，驗證期間$change仍保存$result", async ({ result, edit }) => {
+    const s = await scenario();
+    const original = await db.one<Project>("SELECT * FROM projects");
+    s.github.archive = async () => {
+      if (edit) await db.query(`UPDATE projects SET ${edit} WHERE id=$1`, [original.id]);
+      if (result === "失敗") throw new Error("範例指令失敗");
+      if (result === "補問") throw new NeedsProjectInput("請說明範例指令");
+      return new Blob(["archive"]).stream();
+    };
+    const checking = s.execution.validate(original);
+    if (result === "失敗") await expect(checking).rejects.toThrow("範例指令失敗");
+    else await expect(checking).resolves.toMatchObject(result === "補問" ? { waiting: true } : { ok: true });
+    const saved = await db.one<Project>("SELECT * FROM projects");
+    expect(saved.enabled).toBe(result === "成功");
+    expect(!!saved.validated_at).toBe(result === "成功");
+    expect(!!saved.setup_input).toBe(result === "補問");
+    if (result === "失敗") expect(saved.validation_error).toContain("範例指令失敗");
+  });
+
+it("已停用且驗證過的專案遇到無關變動，保存成功結果並保留停用", async () => {
+  const s = await scenario();
+  await db.query("UPDATE projects SET enabled=false");
+  const p = await db.one<Project>("SELECT * FROM projects");
+  s.github.archive = async () => {
+    await db.query("UPDATE projects SET description='新說明'");
+    return new Blob(["archive"]).stream();
+  };
+  await expect(s.execution.validate(p)).resolves.toMatchObject({ ok: true });
+  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid FROM projects")).toEqual({ enabled: false, valid: true });
+});
+
+it("載入後才遺失，暫時連線錯誤保留遺失原因並交還佇列重試", async () => {
+  const s = await scenario();
+  const p = await db.one<Project>("SELECT * FROM projects");
+  await syncProjectRepos(db, { locateRepo: async () => null });
+  const before = await db.one("SELECT validation_error FROM projects");
+  s.github.archive = async () => { throw Object.assign(new Error("範例連線中斷"), { status: 503 }); };
+  const failure = await s.execution.validate(p).catch(error => error);
+  expect(isTransientValidationFailure(failure)).toBe(true);
+  expect(await db.one("SELECT validation_error FROM projects")).toEqual(before);
+});
+
 it("驗證期間管理者停用專案，成功結果保留較新的停用選擇", async () => {
   const s = await scenario();
   const project = await db.one<Project>("SELECT * FROM projects");

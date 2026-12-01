@@ -49,6 +49,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
   process.env.TEST_BACKUP_DIR = dir;
   try {
     const project = await fixture();
+    await db.query("UPDATE projects SET repo='example/restored' WHERE id=$1", [project]);
     await db.query(
       "INSERT INTO messages(id,group_id,type,text,image,user_id,received_at) VALUES('expired','group-a','image','不應保留的原文',$1,'使用者',now()-interval '31 days')",
       [Buffer.from("image")],
@@ -127,6 +128,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
     };
     await emptyDestination();
     await restore(file);
+    expect(await db.one("SELECT repo_revision FROM projects")).toEqual({ repo_revision: 2 });
     expect(await db.one("SELECT question,assumptions FROM tasks")).toEqual({
       question,
       assumptions: ["保留原有欄位順序"],
@@ -233,10 +235,12 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
       delete old.tables[key];
     old.tables.groups[0].project_id = project;
     delete old.tables.projects[0].config_version;
+    delete old.tables.projects[0].repo_revision;
     delete old.tables.settings[0].value.rag_enabled;
     const legacyFile = await encrypt("legacy.afbackup", old);
     await emptyDestination();
     await restore(legacyFile);
+    expect(await db.one("SELECT repo_revision FROM projects")).toEqual({ repo_revision: 1 });
     expect(
       await db.query("SELECT group_id,project_id FROM group_projects"),
     ).toEqual([{ group_id: "group-a", project_id: project }]);
