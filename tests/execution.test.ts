@@ -1033,6 +1033,17 @@ it("原先有風險理由也不代表核准所有敏感檔案", async () => {
   expect(task.pending_paths).toEqual(["server/auth.ts"]);
   expect(s.counts().published).toBe(0);
 });
+it.each([true,false])("預設審查替身的判決符合工作映像全部必要欄位（通過：%s）", async passed => {
+  const run = await scenario();
+  run.change({failReviews:passed ? 0 : 1});
+  const response = await run.runner.call<PhaseResult>("phase", {phase:"review"});
+  const verdict = JSON.parse(JSON.parse(response.stdout).final);
+  const schemaPath = "../worker/review-prompt.mjs";
+  const { reviewSchema } = await import(schemaPath);
+  expect(Object.keys(verdict).sort()).toEqual([...reviewSchema.required].sort());
+  expect(verdict).toMatchObject({passed,blocker:passed ? "none" : "change"});
+});
+
 it("安裝與基底測試都通過後才自動啟用專案，清除舊錯誤", async () => {
   const s = await scenario();
   await db.query(
