@@ -1565,6 +1565,28 @@ it("獨立審查時系統暫停：恢復後沿用已收集的修改，從測試�
     "沿用上一次已收集的修改，從測試與獨立審查接續",
   ]);
 });
+it("缺證停下後由管理者重試，沿用原修改而不再次寫程式", async () => {
+  const run = await scenario();
+  const original = run.runner.call.bind(run.runner);
+  let missing = true;
+  run.runner.call = async <T>(path: string, raw: unknown): Promise<T> => {
+    if (path === "phase" && (raw as { phase?: string }).phase === "review" && missing) {
+      missing = false;
+      return { exitCode: 0, stdout: JSON.stringify({ final: JSON.stringify({
+        passed: false, blocker: "evidence", findings: ["缺少基底收據"], notes: [],
+      }) }), stderr: "" } as T;
+    }
+    return original<T>(path, raw);
+  };
+  await run.execution.execute(run.task.id);
+  expect((await db.one<Task>("SELECT * FROM tasks")).status).toBe("failed");
+  expect(run.counts().published).toBe(0);
+  await new Tasks(db).action(run.task.id, "retry", 1, "管理者");
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toEqual({ published: 1, testCalls: 2, codeCalls: 1 });
+  expect(run.applied).toHaveLength(1);
+});
+
 it("修復後的審查逾時：自動接續一次，沿用修復結果接續審查，不再多修一次", async () => {
   const s = await scenario();
   s.change({ failReviews: 1 });
