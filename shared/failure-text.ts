@@ -35,6 +35,7 @@ export const failureLabels: Record<FailureCategory, string> = {
  * 看板靠它在失敗卡片提供「請 AI 修好目標分支」（#248）。
  */
 export const baselineFailurePlain = "還沒修改前，目標分支本身就建置或測試失敗";
+/** 審查停下時的固定說明：只缺必要證據、判決無效。按鈕直接比對這兩句，不看審查寫的原因。 */
 export const reviewAmendPlain = "缺少必要的系統證據，未發布";
 export const reviewRetryPlain = "審查沒有回傳有效判決，未發布";
 
@@ -131,7 +132,7 @@ export const fixPageLabels: Record<FixPage, string> = {
 /**
  * 失敗卡片的主動作（收件匣與任務詳情共用）：
  * - retry：主按鈕「重試」。
- * - amend：主按鈕「縮小需求範圍」，打開補充需求編輯；重試留作次要。
+ * - amend：主按鈕「縮小需求範圍」，打開補充需求編輯；重試留作次要。審查只缺證據時（reviewEvidence）顯示「補充需求」。
  * - page：主按鈕前往建議指向的頁面（只有管理者看得到，成員改用「詳情」）。
  * - detail：要先處理，但建議沒有指向任何頁面，主按鈕是「詳情」。
  * - repair：目標分支基底本身就沒過，主按鈕「請 AI 修好目標分支」（#248）。
