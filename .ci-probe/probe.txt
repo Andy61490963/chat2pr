@@ -1,0 +1,192 @@
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
+import { AppError } from "../server/policy.js";
+import { subscriptionGateName } from "../server/subscription-gate.js";
+import { parseFailure, primaryFix } from "../shared/failure-text.js";
+import { dashboardAction, db, reset } from "./helpers.js";
+import { reviewDecision } from "./review-fixture.js";
+import { reviewRun } from "./review-run.js";
+
+beforeEach(reset);
+afterEach(() => vi.restoreAllMocks());
+afterAll(() => db.close());
+
+const defect = "扣帳會刪除其他庫位";
+const verdict = (passed: boolean, blocker: string, findings: string[], evidenceBasis = "none", notes: string[] = []) =>
+  ({ passed, blocker, evidenceBasis, findings, notes });
+const say = (group: string, name: string, data: unknown) =>
+  console.log(`PROBE|${group}|${name}|${JSON.stringify(data)}`);
+async function outcome(run: Awaited<ReturnType<typeof reviewRun>>) {
+  const task = await run.reload();
+  const parsed = parseFailure(task.last_error);
+  return {
+    status: task.status,
+    counts: Object.values(run.counts).join("/"),
+    plain: parsed?.plain,
+    detail: parsed?.detail.split("\n")[0].slice(0, 60),
+    fix: task.status === "failed" ? primaryFix(parsed).kind : undefined,
+  };
+}
+
+// T：120 種組合；第一次審查用這個判決，之後都通過。
+const lists: [string, string[]][] = [
+  ["空的", []],
+  ["空白", [" ", "\n"]],
+  ["結論", ["未發現缺陷。"]],
+  ["缺陷", [defect]],
+  ["兩者", ["未發現缺陷。", defect]],
+];
+const table = lists.flatMap(([name, findings]) =>
+  [true, false].flatMap((passed) =>
+    ["none", "change", "evidence"].flatMap((blocker) =>
+      ["none", "commandPair", "selectionReviewed", "individualCases"].map(
+        (basis) => ({ name: `${name},${passed},${blocker},${basis}`, decision: verdict(passed, blocker, findings, basis) }),
+      ),
+    ),
+  ),
+);
+it.each(table)("PROBE T $name", async ({ name, decision }) => {
+  const run = await reviewRun({ review: (nth) => (nth === 1 ? decision : reviewDecision()) });
+  await run.execute();
+  expect(run.counts.reviewed).toBeGreaterThan(0);
+  const saw = decision.findings.filter((f) => f.trim()).map((f) => (run.feedback[1] ?? "").includes(f));
+  say("T", name, { ...(await outcome(run)), repairSaw: run.counts.coded > 1 ? saw : undefined });
+});
+
+// N：兩個欄位都通過、只有一項 findings；第二次審查通過。
+it.each([
+  "未發現缺陷，但扣帳會刪除其他庫位",
+  "未發現缺陷。但扣帳會刪除其他庫位",
+  "未發現缺陷\n但扣帳會刪除其他庫位",
+  "未發現缺陷（但扣帳會刪除其他庫位）",
+  "未發現缺陷：已核對全部差異",
+  "未發現缺陷 測試通過",
+  "未發現問題處理",
+  "沒有錯誤，會刪除資料",
+  "沒有錯誤處理，會刪除資料",
+  "未發現阻擋發布的缺陷或問題。",
+  "NO ISSUES FOUND",
+  "No issues found. Stock data is deleted",
+  "No issues: all good",
+  "No issues。",
+])("PROBE N %j", async (text) => {
+  const run = await reviewRun({ review: (nth) => (nth === 1 ? verdict(true, "none", [text]) : reviewDecision()) });
+  await run.execute();
+  expect(run.counts.reviewed).toBeGreaterThan(0);
+  say("N", JSON.stringify(text), { ...(await outcome(run)), shown: run.report().includes(text.replace(/\s+/g, " ")) });
+});
+
+// R：每次審查都回覆同一份判決，比較能不能完成。
+const real = "未發現阻擋發布的缺陷。已核對全部 8 檔完整差異；建置與 412 項單元測試通過。";
+it.each([
+  ["通過＋其他寫法的結論", verdict(true, "none", ["未發現阻擋發布的缺陷或問題。"])],
+  ["通過＋冒號結論", verdict(true, "none", ["未發現缺陷：已核對全部差異"])],
+  ["退回 change＋既有測試的句子", verdict(false, "change", [real])],
+  ["退回 none＋結論", verdict(false, "none", ["未發現缺陷。"])],
+  ["退回 none＋空白", verdict(false, "none", [])],
+  ["通過 change＋空白", verdict(true, "change", [])],
+])("PROBE R %s", async (name, decision) => {
+  const run = await reviewRun({ review: () => decision });
+  await run.execute();
+  expect(run.counts.reviewed).toBeGreaterThan(0);
+  say("R", name, await outcome(run));
+});
+
+// K：結論附加到備註後，PR 看不看得到。
+const tail = "但扣帳會刪除其他庫位";
+it.each([
+  ["10 項備註", 10, `未發現缺陷。${tail}`],
+  ["9 項備註", 9, `未發現缺陷。${tail}`],
+  ["結論很長", 0, `未發現缺陷。${"已核對差異，".repeat(90)}${tail}`],
+])("PROBE K %s", async (name, count, text) => {
+  const notes = Array.from({ length: count }, (_, i) => `請人工核對示範項目 ${i + 1}`);
+  const run = await reviewRun({ review: () => verdict(true, "none", [text], "commandPair", notes) });
+  await run.execute();
+  expect(run.counts.published).toBe(1);
+  const items = run.report().split("\n").filter((line) => line.startsWith("- [ ] "));
+  const { review_note } = await db.one<{ review_note: string }>("SELECT review_note FROM tasks");
+  say("K", name, {
+    items: items.length,
+    notesKept: notes.filter((note) => items.includes(`- [ ] ${note}`)).length,
+    tailInPr: run.report().includes(tail),
+    tailInNote: review_note.includes(tail),
+  });
+});
+
+// I：結論和缺陷混在一起交給修復，修復途中中斷後接續。
+it.each(["系統暫停", "額度用完", "逾時", "連線中斷"])("PROBE I %s", async (kind) => {
+  const findings = ["未發現缺陷。", defect];
+  const run = await reviewRun({ review: (nth) => (nth === 1 ? verdict(true, "none", findings) : reviewDecision()) });
+  const call = run.runner.call.bind(run.runner);
+  let stopped = false;
+  run.runner.call = async <T>(path: string, raw: unknown, ...rest: number[]): Promise<T> => {
+    if (path === "phase" && (raw as { phase?: string }).phase === "code" && run.counts.coded === 1 && !stopped) {
+      stopped = true;
+      if (kind === "系統暫停") {
+        await db.query("UPDATE settings SET value=jsonb_set(value,'{paused}','true')");
+        throw new AppError(409, "工作已取消");
+      }
+      if (kind === "額度用完") throw new AppError(429, "Codex 訂閱額度已達上限");
+      if (kind === "逾時") {
+        const { deadline } = await db.one<{ deadline: Date }>("SELECT deadline FROM runs ORDER BY started_at DESC LIMIT 1");
+        vi.spyOn(Date, "now").mockReturnValue(deadline.getTime() + 1000);
+        throw new AppError(408, "執行超過時間限制");
+      }
+      throw new Error("執行器連線失敗（ECONNREFUSED）");
+    }
+    return call<T>(path, raw, ...rest);
+  };
+  await run.execute();
+  const between = (await run.reload()).status;
+  expect(stopped).toBe(true);
+  vi.restoreAllMocks();
+  await db.query("UPDATE settings SET value=jsonb_set(value,'{paused}','false')");
+  await db.query("DELETE FROM service_health WHERE name=$1", [subscriptionGateName]);
+  await db.query("UPDATE tasks SET status='queued',retry_at=NULL,last_error=NULL WHERE status IN ('queued','budget_wait')");
+  await run.execute();
+  expect(run.feedback.at(-1)).toContain(defect);
+  say("I", kind, { between, ...(await outcome(run)), repairSaw: findings.map((f) => run.feedback.at(-1)!.includes(f)) });
+});
+
+// V：管理者通知、群組訊息與失敗說明的原文，再按一次重試。
+it.each<[string, Parameters<typeof reviewRun>[0]]>([
+  ["缺證", { review: () => verdict(false, "evidence", ["外部驗證逾時，修改已保留"], "none", ["缺少量測"]) }],
+  ["缺證且引用條件", {
+    acceptance: ["交付既有測試各項的前後結果"],
+    review: () => verdict(false, "evidence", ["無法取得交付既有測試各項的前後結果"], "individualCases"),
+  }],
+  ["矛盾", { review: () => verdict(false, "none", [], "none", ["原因寫在備註"]) }],
+  ["輸出截斷", { review: () => reviewDecision(), reply: (r) => ({ ...r, stdout: r.stdout.slice(0, -5) }) }],
+  ["協定不同", {
+    review: () => reviewDecision(),
+    reply: () => ({ exitCode: 1, stdout: JSON.stringify({ reviewProtocol: "review-example-next" }), stderr: "示範停止" }),
+  }],
+])("PROBE V %s", async (name, opts) => {
+  const run = await reviewRun(opts);
+  await run.execute();
+  const first = await outcome(run);
+  const task = await run.reload();
+  const notices = await db.query<{ kind: string; text: string }>("SELECT kind,text FROM notifications ORDER BY created_at");
+  let again: unknown = "沒有失敗";
+  if (task.status === "failed") {
+    await dashboardAction(task.id, "retry", task.version);
+    await run.execute();
+    again = await outcome(run);
+  }
+  expect(run.counts.reviewed).toBeGreaterThan(0);
+  say("V", name, {
+    first,
+    error: task.last_error?.slice(0, 420),
+    notices: notices.map(({ kind, text }) => `${kind}：${text.slice(0, 160)}`),
+    again,
+  });
+});
+
+// X：真正的結論和缺陷同時出現時，一定要修復。
+it("PROBE X 結論和缺陷混在一起", async () => {
+  const run = await reviewRun({
+    review: (nth) => (nth === 1 ? verdict(true, "none", ["未發現缺陷。", defect]) : reviewDecision()),
+  });
+  await run.execute();
+  say("X", "混合", await outcome(run));
+  expect(run.counts.coded).toBe(2);
+});
