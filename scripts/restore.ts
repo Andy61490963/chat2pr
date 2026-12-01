@@ -41,8 +41,8 @@ try {
       // 只寫回快照當時的欄位。升級新增的欄位由目前資料表套用預設值。
       const { rows: columns } = await c.query<{ name: string }>(
         "SELECT quote_ident(attname) AS name FROM pg_attribute WHERE attrelid=$1::regclass AND attnum>0 AND NOT attisdropped AND attname=ANY($2::text[]) ORDER BY attnum",
-        [table, table === "tasks" && rows.some(row => "auto_continue_version" in row)
-          ? [...Object.keys(rows[0]), "auto_continue_version"] : Object.keys(rows[0])],
+        [table, [...Object.keys(rows[0]), ...(table === "tasks"
+          ? ["auto_continue_version", "review_holds"].filter(name => rows.some(row => name in row)) : [])]],
       );
       if (!columns.length) throw Error("備份資料表缺少必要欄位");
       const fields = columns.map((col) => col.name).join(",");
@@ -92,6 +92,8 @@ try {
 } catch (error) {
   if (error instanceof Error && "constraint" in error && error.constraint === "tasks_auto_continue_version_check")
     throw new Error("備份中的自動繼續許可超過需求版本，已取消還原。");
+  if (error instanceof Error && "constraint" in error && error.constraint === "tasks_review_holds_check")
+    throw new Error("備份中的等待原因格式不正確，已取消還原。");
   throw error;
 } finally {
   await db.close();

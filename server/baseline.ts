@@ -135,8 +135,8 @@ export async function createBaselineRepair(
     const branch = parent.target_branch;
     const t = (
       await c.query<Task>(
-        `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,dedupe_key,suggestions,mode,discord_thread_id,baseline_repair,target_branch)
-         VALUES($1,$2,$3,$4,$5,'[]','[]','{}','awaiting_approval',$6,'[]','change',$7,true,$8) RETURNING *`,
+        `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,dedupe_key,suggestions,mode,discord_thread_id,baseline_repair,target_branch,review_holds)
+         VALUES($1,$2,$3,$4,$5,'[]','[]','{}','awaiting_approval',$6,'[]','change',$7,true,$8,'{}') RETURNING *`,
         [
           parent.project_id,
           parent.group_id,

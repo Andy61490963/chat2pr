@@ -63,9 +63,9 @@ const clear = {
 /** 一個等回答的需求，並在群組發出補問（LINE 已給訊息 ID）。 */
 async function waiting(mode: "query" | "change", sentId = "bot-q-1") {
   const t = await db.one<Task>(
-    `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,missing,question,project_routing,dedupe_key,auto_continue_version)
+    `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,missing,question,project_routing,dedupe_key,auto_continue_version,review_holds)
      VALUES($1,'group-a','匯出問題','匯出怪怪的','["說明匯出問題"]','awaiting_approval',$2,'["是按了沒下載，還是內容不對？"]',
-     '{"text":"是按了沒下載，還是內容不對？","choices":["沒有下載","內容不對"]}',$3,$4,1) RETURNING *`,
+     '{"text":"是按了沒下載，還是內容不對？","choices":["沒有下載","內容不對"]}',$3,$4,1,'{}') RETURNING *`,
     [project, mode, JSON.stringify(clear), randomUUID()],
   );
   await askInGroup(db.pool, t);

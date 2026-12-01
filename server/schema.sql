@@ -855,6 +855,13 @@ ALTER TABLE groups ADD COLUMN IF NOT EXISTS discord_reply_location text NOT NULL
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS discord_thread_warning text;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS auto_continue_version integer
   CONSTRAINT tasks_auto_continue_version_check CHECK (auto_continue_version IS NULL OR auto_continue_version <= version);
+-- 只能由人處理、或由成員明確指定分支才能解決的原因，值是開始未解決的需求版本（shared/review-holds.ts）。
+-- 不設預設值也不回填：NULL 是不知道，{} 是已知沒有。漏寫的新增入口會等人確認。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_holds jsonb
+  CONSTRAINT tasks_review_holds_check CHECK (review_holds IS NULL OR CASE WHEN jsonb_typeof(review_holds)='object'
+    THEN review_holds - ARRAY['mode','source','branch','attachment'] = '{}'::jsonb
+      AND NOT jsonb_path_exists(review_holds,'$.* ? (@.type() != "number" || @ < 1 || @ > $version)',jsonb_build_object('version',version))
+    ELSE false END);
 CREATE TABLE IF NOT EXISTS discord_request_threads (
   thread_id text PRIMARY KEY, group_id text NOT NULL REFERENCES groups(id) ON DELETE CASCADE, source_id text NOT NULL UNIQUE
 );

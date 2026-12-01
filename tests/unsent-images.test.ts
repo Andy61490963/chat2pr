@@ -1276,7 +1276,6 @@ describe("按鈕回答後的純文字任務", () => {
       }
       const task = await latestTask();
       expect(task.auto_continue_version).toBeNull();
-      if (reason === "先前併入的來源需要確認" && entry === "無補問") return;
       expect(task.status).toBe("awaiting_approval");
       if (entry !== "無補問") {
         await deliverQuestion(task);

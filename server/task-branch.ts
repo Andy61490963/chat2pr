@@ -41,10 +41,9 @@ export function assessBranch(
   ) => ({
     name,
     automatic: basis === "default" || basis === "explicit",
+    unresolved: basis === "uncertain",
     selection: { basis, reason, sourceIds },
   });
-  if (!project)
-    return result(null, "uncertain", "請先選擇專案，再確認目標分支");
   const roots = messages.filter(
     (m) => !m.contextOnly && d.sourceIds.includes(m.id),
   );
@@ -61,6 +60,13 @@ export function assessBranch(
     /分支|\bbranch\b|refs\/heads\/|主線|主幹/iu.test(m.text ?? ""),
   );
   const parsed = BranchChoice.safeParse(d.targetBranch);
+  // 沒有專案就無法選分支，這是專案不明，不算分支不明；需求已提到分支時才另外保留，
+  // 否則之後只補專案，就會改用預設分支。
+  if (!project)
+    return {
+      ...result(null, "uncertain", "請先選擇專案，再確認目標分支"),
+      unresolved: branchWords || parsed.data?.basis === "explicit",
+    };
   // 舊版判讀資料只可沿用沒有分支指示的專案預設，不能把未知指示默默降級。
   const choice = parsed.success
     ? parsed.data

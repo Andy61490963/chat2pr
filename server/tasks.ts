@@ -28,6 +28,7 @@ import { AppError, assertTransition, canEndTask, containsCredential } from "./po
 import { assertContextText } from "./project-context.js";
 import { notifyGroup } from "./group-replies.js";
 import { taskQueue } from "./capacity.js";
+import { hasContinuePermit, nextReviewHolds } from "../shared/review-holds.js";
 import {
   taskGroups,
   UNFINISHED_LIMIT,
@@ -391,7 +392,7 @@ export class Tasks {
         if (checked?.repo !== p.repo || checked.branch !== target_branch)
           throw new AppError(409, "目標專案或綁定已變更，請重新檢視");
         await c.query(
-          "UPDATE tasks SET target_branch=$2,branch_selection=$3,version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,issue_version=NULL,pr_number=NULL,pr_url=NULL,status='awaiting_approval',last_error=NULL,updated_at=now() WHERE id=$1",
+          "UPDATE tasks SET target_branch=$2,branch_selection=$3,review_holds=$4,version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,issue_version=NULL,pr_number=NULL,pr_url=NULL,status='awaiting_approval',last_error=NULL,updated_at=now() WHERE id=$1",
           [
             id,
             target_branch,
@@ -400,6 +401,7 @@ export class Tasks {
               reason: `已選擇目標分支「${target_branch}」，請確認需求、專案與分支`,
               sourceIds: [],
             }),
+            nextReviewHolds(t.review_holds, version + 1, {}, "branch"),
           ],
         );
       } else if (action === "assign" || binding) {
@@ -466,7 +468,7 @@ export class Tasks {
         await c.query(
           `UPDATE tasks SET project_id=$2,version=version+$3,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,issue_number=NULL,issue_url=NULL,issue_version=NULL,status='awaiting_approval',updated_at=now(),
              auto_continue_version=CASE WHEN auto_continue_version=version AND project_id=$2 AND target_branch IS NOT NULL AND $4 THEN version+$3 END WHERE id=$1`,
-          [id, a.project_id, binding ? 0 : 1, !binding && !relatedIds?.length && !t.project_routing?.relatedProjects?.length],
+          [id, a.project_id, binding ? 0 : 1, !binding && !relatedIds?.length && !t.project_routing?.relatedProjects?.length && hasContinuePermit(t)],
         );
         if (binding)
           await c.query(
@@ -485,8 +487,8 @@ export class Tasks {
           .object({ mode: z.enum(["change", "query"]) })
           .parse(body);
         await c.query(
-          "UPDATE tasks SET mode=$2,version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,status='awaiting_approval',updated_at=now() WHERE id=$1",
-          [id, mode],
+          "UPDATE tasks SET mode=$2,review_holds=$3,version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,status='awaiting_approval',updated_at=now() WHERE id=$1",
+          [id, mode, nextReviewHolds(t.review_holds, version + 1, { mode: t.mode !== mode })],
         );
       } else if (action === "assumption") {
         const a = z

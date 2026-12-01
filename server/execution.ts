@@ -39,6 +39,7 @@ import {
   validateTaskSources,
 } from "./image-context.js";
 import { recordContextEvidence, sourcesUnchanged } from "./task-context.js";
+import { nextReviewHolds } from "../shared/review-holds.js";
 import { scheduleRepoIndex } from "./repo-index.js";
 import { validatedWhileMissing } from "./repo-missing.js";
 import { GitHub, BranchUnavailable } from "./github.js";
@@ -2351,7 +2352,7 @@ ${querySummary(answer)}`,
             ? (await c.query<Task>("SELECT * FROM tasks WHERE id=$1 AND mode='query'", [taskId])).rows[0]
             : undefined;
           let intact = false;
-          if (current && await sourcesUnchanged(c, current)) {
+          if (current?.review_holds && await sourcesUnchanged(c, current)) {
             try {
               intact = !(await imageBlockersFor(c, current)).length;
             } catch (error) {
@@ -2415,9 +2416,19 @@ ${querySummary(answer)}`,
         return;
       }
       if (e instanceof BranchUnavailable) {
+        // 原因只會和版本一起變更；下面仍核對執行版本，讀到後若已升版就不會寫入。
+        const current = await this.db.one<Task>(
+          "SELECT version,review_holds FROM tasks WHERE id=$1",
+          [taskId],
+        );
         const pending = await this.db.one<Task>(
-          "UPDATE tasks SET status='awaiting_approval',version=version+1,approved_version=NULL,target_branch=NULL,base_sha=NULL,branch=NULL,approved_paths='{}',pending_paths='{}',branch_selection=jsonb_build_object('basis','uncertain','reason',$2::text,'sourceIds','[]'::jsonb),last_error=$2,updated_at=now() WHERE id=$1 AND status IN ('running','reviewing') AND version=(SELECT version FROM runs WHERE id=$3) RETURNING *",
-          [taskId, e.message, runId],
+          "UPDATE tasks SET status='awaiting_approval',version=version+1,review_holds=$4,approved_version=NULL,target_branch=NULL,base_sha=NULL,branch=NULL,approved_paths='{}',pending_paths='{}',branch_selection=jsonb_build_object('basis','uncertain','reason',$2::text,'sourceIds','[]'::jsonb),last_error=$2,updated_at=now() WHERE id=$1 AND status IN ('running','reviewing') AND version=(SELECT version FROM runs WHERE id=$3) RETURNING *",
+          [
+            taskId,
+            e.message,
+            runId,
+            nextReviewHolds(current.review_holds, current.version + 1, { branch: true }),
+          ],
         );
         if (pending) {
           await this.db.query(

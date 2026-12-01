@@ -57,6 +57,7 @@ import {
   imageBlockerReason,
   imageBlockerText,
   inboxStatusLabels,
+  reviewHoldReasons,
   taskAcceptanceLabels,
   taskClarificationLabels,
   unavailableMessageLabels,
@@ -228,6 +229,7 @@ export function TaskReviewPanel({
   const notes = riskNotes([
     ...t.risk_reasons,
     ...(t.question ? [] : t.missing),
+    ...(t.status === "awaiting_approval" ? reviewHoldReasons(t) : []),
   ]);
   const reopenHintId = useId();
   const editable = [
