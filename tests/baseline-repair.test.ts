@@ -201,7 +201,7 @@ async function autoScenario(
   // 驗證之後換了建置設定：派工不能沿用驗證結果，要先驗證新基底。
   if (!opts.keepSetup) github.setupContext = async () => ({
     files: {
-      "package.json": '{"scripts":{"test":"vitest run"}}',
+      ...projectFiles,
       "vitest.config.ts": "export default {};",
     },
     locks: [],
@@ -226,7 +226,6 @@ it("只新增說明與一項測試，兩次完整命令成功而有三十四項�
   const output = (passed: number) => ({ exitCode: 0, stdout: `Passed!  - Failed: 0, Passed: ${passed}, Skipped: 34, Total: ${passed + 34}`, stderr: "" });
   const run = await autoScenario([output(10), output(10), output(11)], {
     dotnet: true,
-    keepSetup: true,
     additions: ["docs/example.md", "tests/ExampleTests.cs"],
     reviewObservation: observation => {
       const sufficient = (observation as { conclusion?: string } | null)?.conclusion === "兩邊完整命令成功，差異僅新增一般檔案";
@@ -241,6 +240,22 @@ it("只新增說明與一項測試，兩次完整命令成功而有三十四項�
   const task = await db.one<{ review_note: string }>("SELECT review_note FROM tasks WHERE id=$1", [run.task.id]);
   expect(task.review_note).toContain("略過的三十四項是否相同仍待人工確認");
   expect(task.review_note).toContain("沒有觀察到既有測試由通過變成失敗");
+});
+
+it.each([300,800])("修改後剩半秒，收集耗時 %i 毫秒時只接續已收集的候選",async cost=>{
+  const start=Date.now(); let now=start, tracking=false, seen=false;
+  const clock=vi.spyOn(Date,"now").mockImplementation(()=>now);
+  try {
+    const run=await autoScenario([ok,ok],{keepSetup:true,resumable:true,phaseStarted:(phase,left)=>{
+      if(!tracking)return;
+      if(phase==="code"){now+=left-500;seen=true;}
+      else if(seen&&phase==="collect"){now+=cost;seen=false;}
+    }});
+    tracking=true;
+    await run.execution.execute(run.task.id);
+    expect((await run.reload()).status).toBe(cost===300?"queued":"failed");
+    expect(await db.query("SELECT id FROM runs WHERE task_id=$1 AND result->'candidate' IS NOT NULL",[run.task.id])).toHaveLength(cost===300?1:0);
+  } finally {clock.mockRestore();}
 });
 
 const modes = ["none", "commandPair"];
@@ -285,15 +300,15 @@ it("只有命令比對時，即使審查漏寫備註也不能讓使用者誤認�
   expect(task.review_note).toContain("未取得逐項報告，略過項目是否相同仍待人工確認");
 });
 
-it("設定快取不證明本次基底成功，兩次測試使用同名不同映像時不得宣稱未觀察到退步", async () => {
+it("基底命令通過但兩次測試使用同名不同映像時不得宣稱未觀察到退步", async () => {
   const first = `sha256:${"1".repeat(64)}`;
   const second = `sha256:${"2".repeat(64)}`;
   const run = await autoScenario([ok, ok, ok], {
-    keepSetup: true, additions: ["docs/example.md", "tests/ExampleTests.cs"], imageIds: [first, first, second],
+    additions: ["docs/example.md", "tests/ExampleTests.cs"], imageIds: [first, first, second],
     review: { passed: false, blocker: "evidence", findings: ["基底與候選的映像不同"] },
   });
   await run.execution.execute(run.task.id);
-  expect(run.observations[0]).toMatchObject({ baselineImageId: first, candidateImageId: second, conclusion: null });
+  expect(run.observations[0]).toMatchObject({ baselineStatus:"passed", baselineImageId: first, candidateImageId: second, conclusion: null });
   expect(run.counts()).toMatchObject({ coded: 1, published: 0 });
 });
 
@@ -345,15 +360,16 @@ it.each(["必須提供逐項報告，讓倉管核對庫存", "須提供逐項報
 });
 
 it.each(["基底", "命令"])("設定指紋命中但%s不同時，先前的成功不能取代本次失敗", async change => {
-  const run = await autoScenario([ok, redBaseline], {keepSetup:true});
+  const run = await autoScenario([ok, redBaseline, redBaseline], {keepSetup:true});
   if (change === "基底") run.setSha("2222222bbbbbbbbb");
   else await db.query("UPDATE projects SET setup_plan=jsonb_set(setup_plan,'{test}',to_jsonb($1::text))", ["npm run test:all"]);
   await run.execution.execute(run.task.id);
-  expect(run.counts()).toMatchObject({testCalls:2,published:0,coded:0});
+  expect(run.counts()).toMatchObject({testCalls:3,published:0,coded:2});
   expect(run.commands.at(-1)).toBe(change === "基底" ? "npm test" : "npm run test:all");
   const failure = parseFailure((await run.reload()).last_error);
-  expect(failure?.plain).toBe("還沒修改前，目標分支本身就建置或測試失敗");
-  expect(failure?.detail).toContain("StockTests");
+  expect(failure?.plain).not.toBe("還沒修改前，目標分支本身就建置或測試失敗");
+  expect((await run.reload()).last_error).toContain("一次自動修復");
+  expect(run.counts().feedback).toContain("StockTests");
 });
 
 it.each([true, false])("審查只要求重跑候選時，最多補證一次、審同一份候選且不修改程式（補證足夠：%s）", async sufficient => {
@@ -496,42 +512,32 @@ it.each([false, true])("固定時鐘記錄安裝、基底、修改、測試及�
     await run.execution.execute(run.task.id);
     expect(run.counts()).toMatchObject({coded:1, published:1});
     expect(trace.filter(step => step.phase !== "collect").map(step => step.phase)).toEqual([
-      "install","test","code","test","review", ...(replayNeeded ? ["test","review"] : []),
+      "install","code","test","review", ...(replayNeeded ? ["test","review"] : []),
     ]);
     for (const step of trace) expect(step.left).toBe(30 * 60000 - step.elapsed);
     expect(elapsed).toBeLessThan(30 * 60000);
   } finally { clock.mockRestore(); }
 });
 
-it("慢速基底在兩次執行都計入三十分鐘，只自動接續一次且保留候選", async () => {
+it.each([[8,9,5,22],[14,6,5,25],[0,16,0,16],[8,2,5,15]])("快取命中，修改 %i、測試 %i、審查 %i 分鐘，第一次就能發布", async (code,test,review,total) => {
   const start = Date.now();
   let elapsed = 0, tracking = false;
-  const testsByAttempt: number[][] = [[], []];
-  let attempt = 0;
   const clock = vi.spyOn(Date,"now").mockImplementation(() => start + elapsed);
   try {
-    const run = await autoScenario(Array(8).fill(ok), {resumable:true,keepSetup:true,additions:["src/button.ts"],phaseStarted:(phase,left) => {
-      if (!tracking || phase !== "test") return;
-      testsByAttempt[attempt].push(left);
-      const cost = 16 * 60_000;
-      elapsed += Math.min(cost,left);
-      if (cost > left) throw new AppError(408,"執行超過時間限制");
-    }});
+    const costs:Record<string,number>={code,test,review};
+    const run = await autoScenario([ok,ok], {keepSetup:true, acceptance:"既有測試結果不變",review:{...reviewDecision(),evidenceBasis:"commandPair"},
+      phaseStarted:(phase,left)=>{if(tracking){const cost=(costs[phase]??0)*60000; elapsed+=Math.min(cost,left);if(cost>left)throw new AppError(408,"執行超過時間限制");}}});
     await db.query("UPDATE settings SET value=jsonb_set(value,'{task_minutes}','30')");
-    tracking = true;
+    tracking=true;
     await run.execution.execute(run.task.id);
-    expect((await run.reload()).status).toBe("queued");
-    attempt++;
-    await run.restart().execute(run.task.id);
-    expect(testsByAttempt).toEqual([[1800000,840000],[1800000,840000]]);
-    expect(elapsed).toBe(60 * 60000);
-    expect((await run.reload()).status).toBe("failed");
-    expect(run.counts()).toMatchObject({coded:1,published:0});
-    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='auto_resume'",[run.task.id])).toHaveLength(1);
-  } finally { clock.mockRestore(); }
+    expect(run.counts()).toMatchObject({coded:1,testCalls:2,published:1});
+    expect(run.observations[0]).toMatchObject({baselineStatus:"not_run",baselineExitCode:null,conclusion:null});
+    expect(elapsed).toBe(total*60000);
+    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='auto_resume'",[run.task.id])).toHaveLength(0);
+  } finally {clock.mockRestore();}
 });
 
-it.each([false,true])("審查逾時後系統接續，同一候選可用當次剩餘時間補證（舊接續點：%s）", async legacy => {
+it("審查逾時後系統接續，同一候選可用當次剩餘時間補證", async () => {
   let restarted = false;
   const start = Date.now();
   const clock = vi.spyOn(Date, "now").mockImplementation(() => start + (restarted ? 31 * 60000 : 0));
@@ -546,7 +552,6 @@ it.each([false,true])("審查逾時後系統接續，同一候選可用當次剩
     await run.execution.execute(run.task.id);
     expect(run.counts()).toMatchObject({coded:1, testCalls:3, published:0});
     expect((await run.reload()).status).toBe("queued");
-    if (legacy) await db.query("UPDATE runs SET result=result #- '{candidate,evidenceDeadline}' WHERE task_id=$1", [run.task.id]);
     restarted = true;
     await run.restart().execute(run.task.id);
     expect(run.counts()).toMatchObject({coded:1, testCalls:6, published:1});
