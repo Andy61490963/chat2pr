@@ -1258,15 +1258,15 @@ it.each(["批次結束", "遺失"])(
   async (first) => {
     const a = await ready("change", 0);
     await db.query(
-      "INSERT INTO groups(id,name) VALUES('group-b','第二範例群組')",
+      "INSERT INTO groups(id,name) VALUES('group-0','第二範例群組')",
     );
     await db.query(
-      "INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)",
+      "INSERT INTO group_projects(group_id,project_id) VALUES('group-0',$1)",
       [projectId],
     );
     const b = await db.one<Task>(
       `INSERT INTO tasks(group_id,project_id,title,summary,status,dedupe_key)
-    VALUES('group-b',$1,'第二範例任務','整理範例資料','awaiting_approval','Batch329') RETURNING *`,
+    VALUES('group-0',$1,'第二範例任務','整理範例資料','awaiting_approval','Batch329') RETURNING *`,
       [projectId],
     );
     const end = () =>
@@ -1293,7 +1293,24 @@ it.each(["批次結束", "遺失"])(
       first === "批次結束"
         ? ([end, deletedRepoEvent] as const)
         : ([deletedRepoEvent, end] as const);
-    const result = await queuedAt(groupGate, "group-a", pair[0], pair[1]);
+    expect(
+      await db.query(
+        "SELECT id FROM groups WHERE id IN ('group-a','group-0') ORDER BY ctid",
+      ),
+    ).toEqual([{ id: "group-a" }, { id: "group-0" }]);
+    const result = await queuedOperations(
+      groupGate,
+      "group-a",
+      pair,
+      async () => {
+        expect(
+          await db.query(
+            "SELECT id FROM groups WHERE id='group-0' FOR UPDATE SKIP LOCKED",
+          ),
+        ).toEqual([]);
+      },
+      true,
+    );
     expect(result[first === "批次結束" ? 0 : 1]).toEqual(
       first === "批次結束"
         ? { ended: 2, skipped: 0 }

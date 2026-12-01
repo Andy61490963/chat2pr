@@ -1,6 +1,7 @@
 import {
   groupGate,
   queuedAt,
+  queuedOperations,
   withTransactionOrder,
 } from "./transaction-order.js";
 import {
@@ -319,6 +320,31 @@ describe("接錯題時改正", () => {
     expect(after.version).toBe(t.version + 1);
     expect(after.project_routing?.followupOf?.id).toBe(right.id);
   });
+  it("改接等候子題時仍允許群組外鍵讀取", async () => {
+    const t = await wrong(),
+      right = await answered("範例父題", "範例說明");
+    await queuedOperations(
+      "SELECT id FROM tasks WHERE id=$1 FOR UPDATE",
+      t.id,
+      [() => relink(t, right.id)],
+      async () => {
+        expect(
+          await db.query(
+            "SELECT id FROM groups WHERE id='group-a' FOR KEY SHARE SKIP LOCKED",
+          ),
+        ).toEqual([{ id: "group-a" }]);
+        expect(
+          await db.query(
+            "SELECT id FROM groups WHERE id='group-a' FOR SHARE SKIP LOCKED",
+          ),
+        ).toEqual([]);
+      },
+    );
+    expect(
+      (await db.one("SELECT parent_id FROM tasks WHERE id=$1", [t.id]))
+        .parent_id,
+    ).toBe(right.id);
+  });
   it("兩題同時互相改接，只有一題變更，另一題收到不能接到後續追問的原因", async () => {
     const left = await wrong();
     const right = await wrong();
@@ -385,6 +411,28 @@ describe("在看板追問", () => {
       payload: { text },
     });
 
+  it("追問等待父題時仍可讀群組，但不能同時改群組設定", async () => {
+    await queuedOperations(
+      "SELECT id FROM tasks WHERE id=$1 FOR UPDATE",
+      parent.id,
+      [() => ask(parent.id, "還有哪些示範欄位？")],
+      async () => {
+        expect(
+          await db.query(
+            "SELECT id FROM groups WHERE id='group-a' FOR NO KEY UPDATE SKIP LOCKED",
+          ),
+        ).toEqual([]);
+        expect(
+          await db.query(
+            "SELECT id FROM groups WHERE id='group-a' FOR SHARE SKIP LOCKED",
+          ),
+        ).toEqual([{ id: "group-a" }]);
+      },
+    );
+    expect(
+      await db.query("SELECT id FROM tasks WHERE parent_id=$1", [parent.id]),
+    ).toHaveLength(1);
+  });
   it("建立新的一題、自動排程，原回答保留，兩題的詳情都看得到對話串", async () => {
     const r = await withTransactionOrder(
       () => ask(parent.id, "那 ch3 呢？"),

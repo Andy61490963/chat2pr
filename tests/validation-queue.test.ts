@@ -40,7 +40,16 @@ const job = {
 function scenario() {
   const active = { pending: false, revision: 17 };
   const transactionQuery = vi.fn(async (sql: string) => {
-    if (sql.includes("SELECT config_version")) return { rows: [project] };
+    if (sql.includes("SELECT config_version"))
+      return {
+        rows: [
+          {
+            ...project,
+            repo_revision: active.revision,
+            validation: "ExampleValidation329",
+          },
+        ],
+      };
     if (sql.includes("UPDATE projects SET validated_at=now()"))
       return { rows: [project], rowCount: 1 };
     if (sql.includes("SELECT 1 FROM pgboss.job"))
@@ -186,9 +195,20 @@ it("同一專案重複驗證時，只在交易內排入一個工作", async () =
   const s = scenario();
   await expect(s.queue.enqueue(project.id)).resolves.toBe(true);
   await expect(s.queue.enqueue(project.id)).resolves.toBe(false);
-  expect(s.send).toHaveBeenCalledExactlyOnceWith("validate", job.data, {
-    db: { executeSql: expect.any(Function) },
-  });
+  expect(s.send).toHaveBeenCalledExactlyOnceWith(
+    "validate",
+    {
+      ...job.data,
+      original: {
+        repo: project.repo,
+        revision: 17,
+        validation: "ExampleValidation329",
+      },
+    },
+    {
+      db: { executeSql: expect.any(Function) },
+    },
+  );
 });
 
 it("等舊驗證釋放鎖時保存等待原因與剩餘重試次數", async () => {

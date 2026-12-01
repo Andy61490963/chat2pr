@@ -1,5 +1,9 @@
 import { syncProjectRepos } from "../server/repo-missing.js";
-import { queuedAt, withTransactionOrder } from "./transaction-order.js";
+import {
+  queuedOperations,
+  queuedAt,
+  withTransactionOrder,
+} from "./transaction-order.js";
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { pack } from "tar-stream";
 import { gzipSync } from "node:zlib";
@@ -638,4 +642,37 @@ it("多個專案同時命中時各自保留參考資料且序列化後符合字�
         hit.line_start + hit.content.split("\n").length - 1,
       );
   }
+});
+
+it("向量尚未寫入前，儲存庫索引已保護專案身分", async () => {
+  const p = await loadProject(await fixture());
+  await on();
+  const gh = new GitHub();
+  gh.archive = async () => tar({ "src/example.ts": "範例內容" });
+  await scheduleRepoIndex(db, p, "sample");
+  await queuedOperations(
+    "LOCK TABLE embeddings IN SHARE MODE",
+    null,
+    [() => new RepoIndexer(db, gh, model).work()],
+    async () => {
+      expect(
+        await db.query(
+          "SELECT id FROM projects WHERE id=$1 FOR UPDATE SKIP LOCKED",
+          [p.id],
+        ),
+      ).toEqual([]);
+      expect(
+        await db.query(
+          "SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE SKIP LOCKED",
+          [p.id],
+        ),
+      ).toHaveLength(1);
+    },
+  );
+  expect(
+    await db.query(
+      "SELECT id FROM embeddings WHERE kind='repo' AND project_id=$1",
+      [p.id],
+    ),
+  ).toHaveLength(1);
 });

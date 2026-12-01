@@ -1,11 +1,15 @@
 import { afterAll, beforeEach, it, expect, vi } from "vitest";
-import { db, reset, fixture, session } from "./helpers.js";
+import { db, reset, fixture, session, confirmTask } from "./helpers.js";
 import {
   Retrieval,
   requestBackfill,
   referencedSources,
 } from "../server/retrieval.js";
-import { queuedAt, waitForBlockedStatement } from "./transaction-order.js";
+import {
+  queuedAt,
+  queuedOperations,
+  waitForBlockedStatement,
+} from "./transaction-order.js";
 import { cleanup } from "../server/maintenance.js";
 import { Line } from "../server/line.js";
 import { Triage, type Classifier } from "../server/triage.js";
@@ -465,60 +469,246 @@ it("候選依相似度排序，排除未綁定知識，遵守各類筆數及序�
   expect(JSON.stringify(await get()).length).toBeLessThanOrEqual(20000);
 });
 
-it.each(["設定","索引"].flatMap(first=>["最後一個","仍有其他群組","同時增減"].map(mode=>({first,mode}))))(
-  "群組解除綁定與知識索引同時進行，$first先開始，$mode", async ({first,mode})=>{
-    const p=await fixture();
-    const another=await db.one<{id:string}>("INSERT INTO projects(name,repo) VALUES('第二示範專案','sample/other') RETURNING id");
-    const added=await db.one<{id:string}>("INSERT INTO projects(name,repo) VALUES('新示範專案','sample/new') RETURNING id");
-    const removed= mode==="同時增減" ? [p,another.id] : [p];
-    if(removed.length>1) await db.query("INSERT INTO group_projects VALUES('group-a',$1)",[another.id]);
-    if(mode==="仍有其他群組"){
-      await db.query("INSERT INTO groups(id,name) VALUES('group-b','第二群組')");
-      await db.query("INSERT INTO group_projects VALUES('group-b',$1)",[p]);
+it.each(
+  ["設定", "索引"].flatMap((first) =>
+    ["最後一個", "仍有其他群組", "同時增減"].map((mode) => ({ first, mode })),
+  ),
+)(
+  "群組解除綁定與知識索引同時進行，$first先開始，$mode",
+  async ({ first, mode }) => {
+    const p = await fixture();
+    const another = await db.one<{ id: string }>(
+      "INSERT INTO projects(name,repo) VALUES('第二示範專案','sample/other') RETURNING id",
+    );
+    const added = await db.one<{ id: string }>(
+      "INSERT INTO projects(name,repo) VALUES('新示範專案','sample/new') RETURNING id",
+    );
+    const removed = mode === "同時增減" ? [p, another.id] : [p];
+    if (removed.length > 1)
+      await db.query("INSERT INTO group_projects VALUES('group-a',$1)", [
+        another.id,
+      ]);
+    if (mode === "仍有其他群組") {
+      await db.query(
+        "INSERT INTO groups(id,name) VALUES('group-b','第二群組')",
+      );
+      await db.query("INSERT INTO group_projects VALUES('group-b',$1)", [p]);
     }
-    const refs=new Map<string,string>();
+    const waiting = await db.one<{ id: string; version: number }>(
+      "INSERT INTO tasks(project_id,group_id,title,summary,status,approved_version,dedupe_key) VALUES($1,'group-a','範例任務','等待執行','queued',1,'Binding329') RETURNING id,version",
+      [p],
+    );
+    await confirmTask(waiting.id);
+    const refs = new Map<string, string>();
     await turnOn();
-    for(const id of [...removed,added.id]){
-      const k=await db.one<{id:string}>("INSERT INTO project_knowledge(project_id,content,source) VALUES($1,'示範知識','manual') RETURNING id",[id]);
-      refs.set(id,k.id);
+    for (const id of [...removed, added.id]) {
+      const k = await db.one<{ id: string }>(
+        "INSERT INTO project_knowledge(project_id,content,source) VALUES($1,'示範知識','manual') RETURNING id",
+        [id],
+      );
+      refs.set(id, k.id);
     }
-    const api=await buildApp(db);
-    const headers=await session();
-    const retrieval=new Retrieval(db,model());
-    const kept=mode==="同時增減"?[added.id]:[];
-    const settings=async()=>{const r=await api.inject({method:"PUT",url:"/api/groups/group-a",headers,
-      payload:{name:"示範群組",enabled:false,project_ids:kept}});expect(r.statusCode,r.body).toBe(200);};
-    const index=()=>retrieval.indexBatch();
+    const api = await buildApp(db);
+    const headers = await session();
+    const retrieval = new Retrieval(db, model());
+    const kept = mode === "同時增減" ? [added.id] : [];
+    const settings = async () => {
+      const r = await api.inject({
+        method: "PUT",
+        url: "/api/groups/group-a",
+        headers,
+        payload: { name: "示範群組", enabled: false, project_ids: kept },
+      });
+      expect(r.statusCode, r.body).toBe(200);
+    };
+    const index = () => retrieval.indexBatch();
     try {
-      const pinned=await db.one<{id:string}>("SELECT project_id AS id FROM project_knowledge WHERE project_id=ANY($1) ORDER BY created_at,id LIMIT 1",[removed]);
-      await queuedAt("SELECT id FROM projects WHERE id=$1 FOR UPDATE",pinned.id,
-        first==="設定"?settings:index,first==="設定"?index:settings);
-      await index(); await index();
-      const visible=mode==="仍有其他群組"?[p]:kept;
-      expect((await db.query<{project_id:string}>("SELECT project_id FROM group_projects ORDER BY project_id")).map(r=>r.project_id)).toEqual(visible);
-      expect((await db.query<{ref_id:string}>("SELECT ref_id FROM embeddings WHERE kind='knowledge'")).map(r=>r.ref_id)).toEqual(visible.map(id=>refs.get(id)));
+      const pinned = await db.one<{ id: string }>(
+        "SELECT project_id AS id FROM project_knowledge WHERE project_id=ANY($1) ORDER BY created_at,id LIMIT 1",
+        [removed],
+      );
+      await queuedAt(
+        "SELECT id FROM projects WHERE id=$1 FOR UPDATE",
+        pinned.id,
+        first === "設定" ? settings : index,
+        first === "設定" ? index : settings,
+      );
+      await index();
+      await index();
+      const visible = mode === "仍有其他群組" ? [p] : kept;
+      expect(
+        (
+          await db.query<{ project_id: string }>(
+            "SELECT project_id FROM group_projects ORDER BY project_id",
+          )
+        ).map((r) => r.project_id),
+      ).toEqual(visible);
+      expect(
+        (
+          await db.query<{ ref_id: string }>(
+            "SELECT ref_id FROM embeddings WHERE kind='knowledge'",
+          )
+        ).map((r) => r.ref_id),
+      ).toEqual(visible.map((id) => refs.get(id)));
       expect(await db.query("SELECT 1 FROM rag_pending")).toEqual([]);
       expect(await db.query("SELECT id FROM projects")).toHaveLength(3);
-    } finally {await api.close();}
-  }
+      expect(
+        await db.one(
+          "SELECT status,project_id,approved_version,version FROM tasks WHERE id=$1",
+          [waiting.id],
+        ),
+      ).toMatchObject({
+        status: "awaiting_approval",
+        project_id: null,
+        approved_version: null,
+        version: waiting.version + removed.length + kept.length,
+      });
+    } finally {
+      await api.close();
+    }
+  },
 );
-it("解除多個專案前已鎖住每個待解除專案，其他專案仍可取得外鍵",async()=>{
-  const p=await fixture();
-  const q=await db.one<{id:string}>("INSERT INTO projects(name,repo) VALUES('另一範例','sample/also') RETURNING id");
-  const free=await db.one<{id:string}>("INSERT INTO projects(name,repo) VALUES('未變更範例','sample/free') RETURNING id");
-  await db.query("INSERT INTO group_projects VALUES('group-a',$1)",[q.id]);
+it("解除多個專案前已鎖住每個待解除專案，其他專案仍可取得外鍵", async () => {
+  const p = await fixture();
+  const q = await db.one<{ id: string }>(
+    "INSERT INTO projects(name,repo) VALUES('另一範例','sample/also') RETURNING id",
+  );
+  const free = await db.one<{ id: string }>(
+    "INSERT INTO projects(name,repo) VALUES('未變更範例','sample/free') RETURNING id",
+  );
+  await db.query("INSERT INTO group_projects VALUES('group-a',$1)", [q.id]);
   await turnOn();
-  const k=await db.one<{id:string}>("INSERT INTO project_knowledge(project_id,content,source) VALUES($1,'沒有其他綁定','manual') RETURNING id",[p]);
-  const api=await buildApp(db), headers=await session();
-  const gate=await db.pool.connect();
-  let pending:PromiseLike<{statusCode:number}>|undefined;
+  const k = await db.one<{ id: string }>(
+    "INSERT INTO project_knowledge(project_id,content,source) VALUES($1,'沒有其他綁定','manual') RETURNING id",
+    [p],
+  );
+  const api = await buildApp(db),
+    headers = await session();
+  const gate = await db.pool.connect();
+  let pending: PromiseLike<{ statusCode: number }> | undefined;
   try {
     await gate.query("BEGIN");
-    const owner=(await gate.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-    await gate.query("SELECT ticket FROM rag_pending WHERE kind='knowledge' AND ref_id=$1 FOR UPDATE",[k.id]);
-    pending=Promise.resolve(api.inject({method:"PUT",url:"/api/groups/group-a",headers,payload:{name:"範例",enabled:false,project_ids:[]}}));
-    await waitForBlockedStatement(owner,/DELETE FROM group_projects/);
-    const unlocked=await db.query("SELECT id FROM projects WHERE id=ANY($1) FOR KEY SHARE SKIP LOCKED",[[p,q.id,free.id]]);
-    expect(unlocked).toEqual([{id:free.id}]);
-  } finally {await gate.query("ROLLBACK");gate.release();try{expect((await pending)?.statusCode).toBe(200);}finally{await api.close();}}
+    const owner = (await gate.query("SELECT pg_backend_pid() AS pid")).rows[0]
+        .pid;
+    await gate.query(
+      "SELECT ticket FROM rag_pending WHERE kind='knowledge' AND ref_id=$1 FOR UPDATE",
+      [k.id],
+    );
+    pending = Promise.resolve(
+      api.inject({
+        method: "PUT",
+        url: "/api/groups/group-a",
+        headers,
+        payload: { name: "範例", enabled: false, project_ids: [] },
+      }),
+    );
+    await waitForBlockedStatement(owner, /DELETE FROM group_projects/);
+    const unlocked = await db.query(
+      "SELECT id FROM projects WHERE id=ANY($1) FOR KEY SHARE SKIP LOCKED",
+      [[p, q.id, free.id]],
+    );
+    expect(unlocked).toEqual([{ id: free.id }]);
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+    try {
+      expect((await pending)?.statusCode).toBe(200);
+    } finally {
+      await api.close();
+    }
+  }
+});
+
+it("兩群組互換專案時，新增與解除綁定依同一個識別碼順序", async () => {
+  const a = await fixture();
+  const b = (
+    await db.one(
+      "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('示範乙','example/swap',true,now()) RETURNING id",
+    )
+  ).id as string;
+  await db.query("INSERT INTO groups(id,name) VALUES('group-b','範例乙群組')");
+  await db.query("INSERT INTO group_projects VALUES('group-b',$1)", [b]);
+  const app = await buildApp(db),
+    headers = await session();
+  const save = async (group: string, project: string) => {
+    const r = await app.inject({
+      method: "PUT",
+      url: "/api/groups/" + group,
+      headers,
+      payload: { name: "範例", enabled: false, project_ids: [project] },
+    });
+    expect(r.statusCode, r.body).toBe(200);
+  };
+  try {
+    const [small, large] = [a, b].sort();
+    const first =
+      a === small ? () => save("group-a", b) : () => save("group-b", a);
+    const second =
+      a === small ? () => save("group-b", a) : () => save("group-a", b);
+    await queuedAt(
+      "SELECT id FROM projects WHERE id=$1 FOR UPDATE",
+      large,
+      first,
+      second,
+      async () => {
+        expect(
+          await db.query(
+            "SELECT id FROM projects WHERE id=$1 FOR KEY SHARE SKIP LOCKED",
+            [small],
+          ),
+        ).toEqual([]);
+      },
+    );
+    expect(
+      await db.query(
+        "SELECT group_id,project_id FROM group_projects ORDER BY group_id",
+      ),
+    ).toEqual([
+      { group_id: "group-a", project_id: b },
+      { group_id: "group-b", project_id: a },
+    ]);
+  } finally {
+    await app.close();
+  }
+});
+
+it("設定等候較大的解除專案前已鎖住較小者", async () => {
+  const a = await fixture();
+  const b = (
+    await db.one<{ id: string }>(
+      "INSERT INTO projects(name,repo) VALUES('第三示範專案','example/sorted') RETURNING id",
+    )
+  ).id;
+  await db.query("INSERT INTO group_projects VALUES('group-a',$1)", [b]);
+  const [small, large] = [a, b].sort(),
+    api = await buildApp(db),
+    headers = await session();
+  try {
+    await queuedOperations(
+      "SELECT id FROM projects WHERE id=$1 FOR UPDATE",
+      large,
+      [
+        async () => {
+          const r = await api.inject({
+            method: "PUT",
+            url: "/api/groups/group-a",
+            headers,
+            payload: { name: "範例群組", enabled: false, project_ids: [] },
+          });
+          expect(r.statusCode, r.body).toBe(200);
+        },
+      ],
+      async () => {
+        expect(
+          await db.query(
+            "SELECT id FROM projects WHERE id=$1 FOR KEY SHARE SKIP LOCKED",
+            [small],
+          ),
+        ).toEqual([]);
+      },
+    );
+    expect(await db.query("SELECT group_id FROM group_projects")).toEqual([]);
+  } finally {
+    await api.close();
+  }
 });

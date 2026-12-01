@@ -85,6 +85,7 @@ export async function queuedOperations(
   key: string | null,
   operations: readonly (() => PromiseLike<unknown>)[],
   probe?: () => Promise<unknown>,
+  stopOnProbeFailure = false,
 ) {
   const gate = await db.pool.connect();
   const pending: Promise<unknown>[] = [];
@@ -124,6 +125,7 @@ export async function queuedOperations(
       try {
         await probe?.();
       } catch (error) {
+        if (stopOnProbeFailure) throw error;
         conflicts.push({
           operation: pending.length,
           error: String(error),

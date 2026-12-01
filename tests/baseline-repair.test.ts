@@ -1,6 +1,11 @@
 import { ingestDiscord } from "../server/discord.js";
 import { syncProjectRepos } from "../server/repo-missing.js";
-import { groupGate, queuedAt, withTransactionOrder } from "./transaction-order.js";
+import {
+  groupGate,
+  queuedOperations,
+  queuedAt,
+  withTransactionOrder,
+} from "./transaction-order.js";
 import { afterAll, beforeEach, expect, it } from "vitest";
 import { db, reset, fixture, confirmTask } from "./helpers.js";
 import {
@@ -720,4 +725,34 @@ it("獨立審查意見引述連線字串：修復提示、候選的審查意見�
   expect(s.counts().feedback).not.toContain(leakedPass);
   expect(s.counts().prompt).not.toContain(leakedPass);
   await expectNoLeak(s.task.id);
+});
+
+it("修復等待父任務時，專案允許外鍵讀取並阻擋設定變更", async () => {
+  const s = await autoScenario([ok, redBaseline]);
+  await s.execution.execute(s.task.id);
+  await queuedOperations(
+    "SELECT id FROM tasks WHERE id=$1 FOR UPDATE",
+    s.task.id,
+    [() => createBaselineRepair(db, s.task.id, "示範管理者")],
+    async () => {
+      expect(
+        await db.query(
+          "SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE SKIP LOCKED",
+          [s.task.project_id],
+        ),
+      ).toEqual([]);
+      expect(
+        await db.query(
+          "SELECT id FROM projects WHERE id=$1 FOR KEY SHARE SKIP LOCKED",
+          [s.task.project_id],
+        ),
+      ).toHaveLength(1);
+    },
+  );
+  expect(
+    await db.query(
+      "SELECT id FROM tasks WHERE baseline_repair AND project_id=$1 AND status='awaiting_approval'",
+      [s.task.project_id],
+    ),
+  ).toHaveLength(1);
 });
