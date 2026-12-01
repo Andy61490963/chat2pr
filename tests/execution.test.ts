@@ -1,7 +1,7 @@
 import { beforeEach, afterAll, it, expect, vi } from "vitest";
 import { reviewVerdict } from "../server/pr-body.js";
 import { phaseEndEvents } from "../server/test-failures.js";
-import { transientFailure, claimAutoResume } from "../server/execution.js";
+import { transientFailure, claimAutoResume, isTransientValidationFailure } from "../server/execution.js";
 import { codexSdkCrash } from "./failure-samples.js";
 import {
   db,
@@ -1252,9 +1252,7 @@ it.each(["成功", "失敗", "補問"])("驗證途中儲存庫遺失，舊驗證
     if (outcome === "補問") throw new NeedsProjectInput("範例專案如何執行測試？");
     return new Blob(["archive"]).stream();
   };
-  const validating = s.execution.validate(original);
-  if (outcome === "補問") await validating;
-  else await expect(validating).rejects.toThrow();
+  await expect(s.execution.validate(original)).rejects.toMatchObject({ statusCode: 409 });
   const saved = await db.one<Project>("SELECT * FROM projects");
   expect(saved).toMatchObject({ enabled: false, validated_at: null, validation_error: expect.stringContaining("找不到") });
   expect(saved.repo_missing_at).not.toBeNull();
@@ -1304,9 +1302,9 @@ it.each(["失敗", "補問", "額度等待", "暫時失敗"])("驗證途中原�
     if (outcome === "暫時失敗") throw Object.assign(new Error("先前的驗證失敗"), { status: 503 });
     throw new Error("先前的驗證失敗");
   };
-  const validating = s.execution.validate(original);
-  if (outcome === "補問" || outcome === "額度等待") await validating;
-  else await expect(validating).rejects.toThrow("先前的驗證失敗");
+  const outcomeOfJob = await s.execution.validate(original).catch(error => error);
+  expect(outcomeOfJob).toMatchObject({ statusCode: 409 });
+  expect(isTransientValidationFailure(outcomeOfJob)).toBe(false);
   expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid,repo_missing_at,setup_input,validation_error,setup_status FROM projects"))
     .toEqual({ enabled: true, valid: true, repo_missing_at: null, setup_input: null, validation_error: null, setup_status: original.setup_status });
   expect(await db.query("SELECT id FROM notifications WHERE kind='repo_found'")).toHaveLength(1);
