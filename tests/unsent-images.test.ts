@@ -864,6 +864,23 @@ describe("按鈕回答後的純文字任務", () => {
     await memberAnswer(task, "看板回答");
     expect(await approvals(task.id)).toEqual(held);
   });
+  it("併入新的乾淨補充時，逐一檢查原有來源而不只檢查第一則", async () => {
+    await start("discord");
+    await send({ text: "範例報表補充" });
+    let edited = "";
+    await triage(fresh => { edited = fresh[0].id; return [decision([edited], { kind: "ignore" })]; });
+    await ingestDiscord(db, { type: "update", channel, botId, id: edited.replace(/^discord:/, ""), text: "補充報表範圍", editedAt: new Date().toISOString() });
+    await send({ text: "測試專案：請查報表" });
+    await triage(fresh => [explicitQuery([...fresh.filter(source => source.id !== edited), ...fresh.filter(source => source.id === edited)], { question })]);
+    const original = await latestTask();
+    expect(original.source_ids).toEqual([expect.not.stringMatching(edited), edited]);
+    await send({ text: "測試專案：再增加範例報表" });
+    await triage(fresh => [explicitQuery(fresh, { relatedTaskId: original.id, question })]);
+    const updated = await latestTask();
+    expect(updated).toMatchObject({ id: original.id, version: original.version + 1, auto_continue_version: null });
+    await memberAnswer(updated, "看板回答");
+    expect(await approvals(updated.id)).toEqual(held);
+  });
   it("併入前的來源列不存在，不授予新版許可", async () => {
     await send({ text: "測試專案：請查報表" });
     await triage(fresh => [explicitQuery(fresh, { question })]);
