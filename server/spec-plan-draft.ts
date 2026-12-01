@@ -3,8 +3,9 @@ import type { DraftStep, PlanItem } from "../shared/spec-plan.js";
 import { AppError, classifyRisk, redact } from "./policy.js";
 
 const prose = z.string().trim().min(1).max(2000).transform(redact);
+export const stepKey = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).refine(key => !["__proto__", "constructor", "prototype"].includes(key), "請使用其他步驟識別");
 const proposal = z.strictObject({
-  key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  key: stepKey,
   title: prose,
   summary: prose,
   reason: prose,
@@ -55,7 +56,7 @@ export function readDraft(
   const risksByItem = Object.fromEntries(
     items.map((item) => [
       item.id,
-      unique([...item.risks, ...(prior[item.id] ?? [])]),
+      unique([...item.risks, ...(Object.hasOwn(prior,item.id) ? prior[item.id] : [])]),
     ]),
   );
   const validated = steps.map((step) => {

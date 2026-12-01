@@ -127,3 +127,7 @@ it("非末批可只安排一步且批次必須連續", () => {
   expect(parse(2).steps.map(s=>s.batch)).toEqual([1,2]);
   expect(()=>parse(3)).toThrow();
 });
+
+it.each(["__proto__", "constructor", "prototype"])("拒絕保留名稱 %s 作為步驟識別", key => {
+  expect(()=>readDraft(JSON.stringify({steps:[proposal(["甲"],key)]}),[item("甲")])).toThrow();
+});

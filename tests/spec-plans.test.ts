@@ -1202,3 +1202,15 @@ it("舊執行器拒絕唯讀規劃時不會以一般階段執行", async () => {
   expect(await work(plan,({items})=>output(items),false,undefined,true)).toBe(0);
   expect((await get(plan.id)).status).toBe("failed");
 });
+
+it("完整來源超過規劃文字上限會在排隊前拒絕且保留清單", async () => {
+  const list=await seed(1);
+  const text="虛構章節".repeat(30000);
+  await db.query("UPDATE messages SET text=$1 WHERE id='spec'",[text]);
+  await db.query("UPDATE pick_lists SET items=$2 WHERE id=$1",[list.id,JSON.stringify(list.items.map(i=>({...i,evidence:i.evidence.map(e=>({...e,source_hash:sha(text)}))})))]);
+  const response=await create(list.source);
+  expect(response.statusCode).toBe(409);
+  expect(response.json().error).toContain("文字");
+  expect(await db.query("SELECT id FROM tasks")).toEqual([]);
+  expect(await db.one("SELECT closed_at FROM pick_lists WHERE id=$1",[list.id])).toEqual({closed_at:null});
+});

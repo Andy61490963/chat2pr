@@ -13,7 +13,7 @@ import { BranchUnavailable, GitHub } from "./github.js";
 import { requireUsableImages, saveTaskImageRefs } from "./image-context.js";
 import { AppError, redact } from "./policy.js";
 import { saveProjectConfirmation } from "./project-routing.js";
-import { checkBatches, coverage, readDraft } from "./spec-plan-draft.js";
+import { checkBatches, coverage, readDraft, stepKey } from "./spec-plan-draft.js";
 import { planSources, type SourceSnapshot } from "./spec-plan-sources.js";
 import { TargetBranch } from "./task-branch.js";
 
@@ -48,13 +48,13 @@ const action = z.discriminatedUnion("action", [
   z.strictObject({
     action: z.literal("edit"),
     version,
-    order: z.array(z.strictObject({ key: z.string(), batch: version })).max(20),
+    order: z.array(z.strictObject({ key: stepKey, batch: version })).max(20),
     restoreExcluded: z.array(id).optional(),
     excluded: z
       .record(id, z.string().trim().min(1, "排除來源項目請填原因").max(500))
       .optional(),
     removed: z.record(
-      z.string(),
+      stepKey,
       z.string().trim().min(1, "移除步驟請填原因").max(500),
     ),
   }),
@@ -256,6 +256,10 @@ export class SpecPlans {
     return { p, input, invalid };
   }
   private async enqueue(c: DbClient, p: Stored, input: Inputs, actor: string) {
+    const prompt = JSON.stringify({items: input.items, sources: input.sources, baseCommit: p.base_sha});
+    // 以結構化輸出的 64 KiB 作為保守文字預算，保留 4 KiB 給工作指示。
+    if (Buffer.byteLength(prompt) > 60 * 1024)
+      throw conflict("完整規格超過規劃文字上限（60 KiB），請將規格拆成獨立需求再規劃。");
     await c.query(
       "INSERT INTO spec_plan_claims(item_id,plan_id) SELECT unnest($1::uuid[]),$2",
       [input.items.map((i) => i.id), p.id],
@@ -427,7 +431,7 @@ export class SpecPlans {
           kept.size !== a.order.length ||
           a.order.some((s) => !steps.has(s.key)) ||
           removed.length !== Object.keys(a.removed).length ||
-          removed.some((s) => !a.removed[s.key])
+          removed.some((s) => !Object.hasOwn(a.removed,s.key))
         )
           throw new AppError(
             400,
