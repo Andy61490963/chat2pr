@@ -1,0 +1,144 @@
+
+// ===== 審查探針 A =====
+import { RepoIndexer } from "../server/repo-index.js";
+
+import { runCheck } from "../server/checks.js";
+import { createBaselineRepair } from "../server/baseline.js";
+import { flushDiscordNotifications } from "../server/discord-notifications.js";
+import { syncProjectRepos } from "../server/repo-missing.js";
+import { baselineFailurePlain } from "../shared/failure-text.js";
+
+const errs: { code: string; where?: string; detail?: string }[] = [];
+function watch() {
+  errs.length = 0;
+  const tx = db.transaction.bind(db);
+  vi.spyOn(db, "transaction").mockImplementation(((fn: any) => tx(async (c: any) => {
+    const { rows: [{ pid }] } = await c.query("SELECT pg_backend_pid() AS pid");
+    try { return await fn(c); }
+    catch (e: any) { if (e.code) errs.push({ pid, code: e.code, where: String(e.where ?? "").slice(0, 400), detail: String(e.detail ?? "").slice(0, 600) } as any); throw e; }
+  })) as any);
+}
+const graph = async () => db.query(`SELECT a.pid,pg_blocking_pids(a.pid) AS by,left(regexp_replace(a.query,'\\s+',' ','g'),90) AS q FROM pg_stat_activity a
+  WHERE a.datname=current_database() AND a.wait_event_type='Lock' ORDER BY a.query_start`);
+/** 停點先鎖住；依序啟動並各自確認在等鎖；放行前可多等 pause 毫秒，只用來決定哪一方先做死結檢查。 */
+async function race(label: string, gateSql: string, params: unknown[], works: (() => PromiseLike<unknown>)[], pause = 0) {
+  watch();
+  const gate = await db.pool.connect();
+  const pending: Promise<unknown>[] = [];
+  const waits: unknown[] = [];
+  try {
+    await gate.query("BEGIN");
+    await gate.query(gateSql, params);
+    let n = 0;
+    for (const w of works) {
+      pending.push(settle(w()));
+      n++;
+      try {
+        await vi.waitFor(async () => expect((await graph()).length).toBeGreaterThanOrEqual(n), { timeout: 3000, interval: 10 });
+      } catch { waits.push(`第 ${n} 筆沒有在等鎖`); n--; }
+    }
+    waits.push(await graph());
+    if (pause) await new Promise(r => setTimeout(r, pause));
+  } finally {
+    await gate.query("COMMIT");
+    gate.release();
+  }
+  const results = await Promise.all(pending);
+  vi.mocked(db.transaction).mockRestore?.();
+  console.log("PROBE", label, JSON.stringify({ results, errs, waits }));
+  return { results, errs: [...errs] };
+}
+const loss = () => db.transaction(c => markRepoMissing(c, "test/repo", "access"));
+const unsend = (id: string, ev = "EvtProbe") => webhook({ type: "unsend", webhookEventId: ev, unsend: { messageId: id } });
+const context = async (pid = projectId) => {
+  const p = await db.one<any>("SELECT config_version FROM projects WHERE id=$1", [pid]);
+  return app.inject({ method: "PUT", url: `/api/projects/${pid}/context`, headers,
+    payload: { configVersion: p.config_version, context: { purpose: "範例用途", branches: "", environment: "", testing: "", constraints: "", notes: "範例筆記" + Math.random() } } });
+};
+
+
+// ===== 審查探針 C（接在探針 A 的共用函式後） =====
+const gh = (event: string, body: object, delivery: string) => {
+  const payload = JSON.stringify(body);
+  return app.inject({ method: "POST", url: "/webhooks/github", payload, headers: {
+    "content-type": "application/json", "x-github-event": event, "x-github-delivery": delivery,
+    "x-hub-signature-256": "sha256=" + createHmac("sha256", "Example321").update(payload).digest("hex") } }).then(r => r.statusCode);
+};
+const repoState = (id = projectId) => db.one("SELECT enabled,validated_at IS NOT NULL AS valid,repo_missing_at IS NOT NULL AS missing,(SELECT count(*)::int FROM group_projects WHERE project_id=p.id) AS bound FROM projects p WHERE id=$1", [id]);
+const removedBody = { action: "removed", repositories_removed: [{ full_name: "test/repo", id: 17 }] };
+
+
+// ===== 儲存庫事件同時等鎖；判讀與群組設定鎖多個專案 =====
+const place = () => db.one("SELECT repo,enabled,validated_at IS NOT NULL AS valid,repo_missing_at IS NOT NULL AS missing,(SELECT count(*)::int FROM group_projects WHERE project_id=p.id) AS bound FROM projects p WHERE id=$1", [projectId]);
+const removedAccess = (delivery: string) => gh("installation_repositories", removedBody, delivery);
+const movedTo = (action: "renamed" | "transferred", to: string, delivery: string) => gh("repository", {
+  action, repository: { id: 17, full_name: to },
+  changes: action === "renamed" ? { repository: { name: { from: "repo" } } } : { owner: { from: { user: { login: "test" } } } },
+}, delivery);
+const gateGroup = "SELECT 1 FROM groups WHERE id=$1 FOR UPDATE";
+async function later(label: string, full_name: string) {
+  const out: unknown[] = [];
+  for (const scope of ["present", "all"] as const) {
+    await syncProjectRepos(db, { locateRepo: async () => ({ id: 17, full_name }) }, scope);
+    out.push([scope, await place()]);
+  }
+  console.log("PROBE", `${label} 之後的定期檢查`, JSON.stringify(out));
+}
+it("PROBE R0 對照：移除完成後才收到轉移", async () => {
+  await db.query("UPDATE projects SET repo_id=17 WHERE id=$1", [projectId]);
+  vi.spyOn(GitHub.prototype, "locateRepo").mockResolvedValue(null);
+  const a = await removedAccess("R0a"), s1 = await place();
+  const b = await movedTo("transferred", "example/new", "R0b");
+  console.log("PROBE", "R0", JSON.stringify({ a, s1, b, s2: await place() }));
+});
+for (const action of ["transferred", "renamed"] as const)
+  it(`PROBE R1 移除與 ${action} 同時等鎖，移除先到`, async () => {
+    await db.query("UPDATE projects SET repo_id=17 WHERE id=$1", [projectId]);
+    vi.spyOn(GitHub.prototype, "locateRepo").mockResolvedValue(null);
+    const codes: unknown[] = [];
+    await race(`R1 ${action}`, gateGroup, [group], [
+      async () => { codes.push(["移除", await removedAccess("R1a")]); },
+      async () => { codes.push(["搬家", await movedTo(action, "example/new", "R1b")]); }]);
+    const after = await place();
+    const again = await movedTo(action, "example/new", "R1b");
+    console.log("PROBE", `R1 ${action} 結果`, JSON.stringify({ codes, after, 重送: again, 重送後: await place() }));
+    await later(`R1 ${action}`, "example/new");
+  });
+it("PROBE R2 兩次改名同時等鎖", async () => {
+  await db.query("UPDATE projects SET repo_id=17 WHERE id=$1", [projectId]);
+  const codes: unknown[] = [];
+  await race("R2", "SELECT 1 FROM projects WHERE id=$1 FOR UPDATE", [projectId], [
+    async () => { codes.push(["改成 b", await movedTo("renamed", "test/b", "R2a")]); },
+    async () => { codes.push(["改成 c", await movedTo("renamed", "test/c", "R2b")]); }]);
+  console.log("PROBE", "R2 結果", JSON.stringify({ codes, after: await place() }));
+  await later("R2", "test/c");
+});
+it("PROBE R3 對照：轉移先到，移除後到", async () => {
+  await db.query("UPDATE projects SET repo_id=17 WHERE id=$1", [projectId]);
+  vi.spyOn(GitHub.prototype, "locateRepo").mockResolvedValue(null);
+  await race("R3", "SELECT 1 FROM projects WHERE id=$1 FOR UPDATE", [projectId], [
+    () => movedTo("transferred", "example/new", "R3a"), () => removedAccess("R3b")]);
+  console.log("PROBE", "R3 結果", JSON.stringify(await place()));
+});
+const PA = "00000000-0000-4000-8000-00000000000a", PB = "ffffffff-ffff-4fff-bfff-fffffffffff0";
+for (const [label, heap, bind, stop] of [
+  ["T1 專案列 B、A，綁定列 B、A", [PB, PA], [PB, PA], PA],
+  ["T2 專案列 B、A，綁定列 A、B", [PB, PA], [PA, PB], PA],
+  ["T3 專案列 A、B，綁定列 B、A", [PA, PB], [PB, PA], PB],
+  ["T4 對照：順序都相同", [PA, PB], [PA, PB], PB],
+] as const)
+  it(`PROBE ${label}`, async () => {
+    await db.query("INSERT INTO groups(id,name,enabled) VALUES('group-b','乙群組',false)");
+    for (const id of heap)
+      await db.query("INSERT INTO projects(id,name,repo,enabled,validated_at) VALUES($1,$2,$3,true,now())", [id, id === PA ? "範例甲" : "範例乙", id === PA ? "example/a" : "example/b"]);
+    for (const g of ["group-a", "group-b"]) for (const id of bind)
+      await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)", [g, id]);
+    await send({ text: "請整理範例資料" });
+    const order = (await db.query<any>("SELECT id FROM projects WHERE id=ANY($1) FOR SHARE", [[projectId, PA, PB]])).map(r => r.id === PA ? "A" : r.id === PB ? "B" : "-").join("");
+    await race(label, "SELECT 1 FROM projects WHERE id=$1 FOR UPDATE", [stop], [
+      () => app.inject({ method: "PUT", url: "/api/groups/group-b", headers, payload: { name: "乙群組", project_ids: [], enabled: false } }),
+      () => triage(fresh => [decision(ids(fresh), { taskType: "query" })])]);
+    console.log("PROBE", `${label} 結果`, JSON.stringify({ 判讀取鎖順序: order,
+      乙群組綁定: (await db.query("SELECT 1 FROM group_projects WHERE group_id='group-b'")).length,
+      任務: (await db.query("SELECT 1 FROM tasks")).length, 已處理: (await db.query("SELECT 1 FROM messages WHERE processed")).length }));
+  });

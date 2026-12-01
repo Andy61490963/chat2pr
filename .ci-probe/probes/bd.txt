@@ -1,0 +1,146 @@
+
+// ===== 審查探針 B =====
+
+import { repoFound } from "../server/repo-missing.js";
+import { ValidationQueue } from "../server/validation-queue.js";
+const pState = () => db.one("SELECT enabled,validated_at IS NOT NULL AS valid,validation_error,setup_status,repo_missing_at IS NOT NULL AS missing,setup_input IS NOT NULL AS asked FROM projects");
+const out = (l: string, ...v: unknown[]) => console.log("PROBE", l, v.map(x => JSON.stringify(x)).join(" "));
+for (const first of [false, true])
+  it(`PROBE B1 驗證成功提交對訊息索引（第一次驗證 ${first}）`, async () => {
+    const s = await scenario();
+    await db.query("INSERT INTO groups(id,name,enabled) VALUES('group-b','乙',true)");
+    await db.query("INSERT INTO group_projects(group_id,project_id) SELECT 'group-b',id FROM projects");
+    await db.query("UPDATE settings SET value=value||'{\"rag_enabled\":true}' WHERE id=1");
+    if (first) await db.query("UPDATE projects SET enabled=false,validated_at=NULL");
+    for (const [id, g] of [["m1", "group-b"], ["m2", "group-a"]])
+      await db.query("INSERT INTO messages(id,group_id,type,text) VALUES($1,$2,'text','範例訊息')", [id, g]);
+    await db.query("DELETE FROM rag_pending WHERE kind<>'message'");
+    await db.query("UPDATE rag_pending SET available_at=now()-interval '1 hour' WHERE ref_id='m1'");
+    const original = await db.one<Project>("SELECT * FROM projects");
+    const gate = await db.pool.connect();
+    await gate.query("BEGIN");
+    await gate.query("SELECT 1 FROM rag_pending WHERE ref_id='m2' FOR UPDATE");
+    const waiting = (n: number) => vi.waitFor(async () => expect((await db.query("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")).length).toBeGreaterThanOrEqual(n), { timeout: 4000, interval: 10 }).catch(() => out("B1 沒有等鎖", n));
+    const index = new Retrieval(db, { embed: async (t: string[]) => t.map(() => Array(1024).fill(0.1)) } as any).indexBatch().then(() => "完成", (e: any) => e.code ?? String(e));
+    await waiting(1);
+    const val = s.execution.validate(original).then(r => r, (e: any) => ({ code: e.code, status: e.statusCode, msg: e.message, transient: isTransientValidationFailure(e) }));
+    await waiting(2);
+    out("B1 等待圖", await db.query("SELECT pid,pg_blocking_pids(pid) AS by,left(query,40) AS q FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'"));
+    await gate.query("COMMIT"); gate.release();
+    out(`B1 first=${first}`, await index, await val, await pState());
+  });
+it("PROBE B2 遺失、接回後管理者停用，舊的成功結果", async () => {
+  const s = await scenario();
+  const original = await db.one<Project>("SELECT * FROM projects");
+  const before = await db.one<any>("SELECT validated_at::text AS v FROM projects");
+  s.github.archive = async () => {
+    await syncProjectRepos(db, { locateRepo: async () => null });
+    await syncProjectRepos(db, { locateRepo: async () => ({ id: 17, full_name: original.repo }) });
+    // 編號先補上，再讓驗證看到的專案列與載入時相同
+    await db.query("UPDATE projects SET enabled=false,repo_id=$1", [original.repo_id ?? null]);
+    return new Blob(["archive"]).stream();
+  };
+  const r = await s.execution.validate(original).catch((e: any) => ({ status: e.statusCode, msg: e.message }));
+  const after = await db.one<any>("SELECT validated_at::text AS v FROM projects");
+  out("B2 編號不變", r, await pState(), { 覆寫驗證時間: before.v !== after.v });
+});
+it("PROBE B2b 原本就有儲存庫編號（沒有人工改編號）", async () => {
+  const s = await scenario();
+  await db.query("UPDATE projects SET repo_id=17");
+  const original = await db.one<Project>("SELECT * FROM projects");
+  const before = await db.one<any>("SELECT validated_at::text AS v FROM projects");
+  s.github.archive = async () => {
+    await syncProjectRepos(db, { locateRepo: async () => null });
+    await syncProjectRepos(db, { locateRepo: async () => ({ id: 17, full_name: original.repo }) });
+    await db.query("UPDATE projects SET enabled=false");
+    return new Blob(["archive"]).stream();
+  };
+  const r = await s.execution.validate(original).catch((e: any) => ({ status: e.statusCode, msg: e.message }));
+  const after = await db.one<any>("SELECT validated_at::text AS v FROM projects");
+  out("B2b", r, await pState(), { 覆寫驗證時間: before.v !== after.v });
+});
+it("PROBE B4 原本停用且驗證過，驗證中啟用再停用", async () => {
+  const s = await scenario();
+  await db.query("UPDATE projects SET enabled=false");
+  const original = await db.one<Project>("SELECT * FROM projects");
+  s.github.archive = async () => {
+    await db.query("UPDATE projects SET enabled=true");
+    await db.query("UPDATE projects SET enabled=false");
+    return new Blob(["archive"]).stream();
+  };
+  const r = await s.execution.validate(original).catch((e: any) => ({ status: e.statusCode, msg: e.message }));
+  out("B4", r, await pState());
+});
+it("PROBE B4b 載入後、讀狀態前被啟用，驗證中再停用", async () => {
+  const s = await scenario();
+  await db.query("UPDATE projects SET enabled=false");
+  const original = await db.one<Project>("SELECT * FROM projects");
+  await db.query("UPDATE projects SET enabled=true");
+  s.github.archive = async () => { await db.query("UPDATE projects SET enabled=false"); return new Blob(["archive"]).stream(); };
+  const r = await s.execution.validate(original).catch((e: any) => ({ status: e.statusCode, msg: e.message }));
+  out("B4b", r, await pState());
+});
+it("PROBE B5 第一次驗證途中改名稱，佇列結束後的畫面狀態", async () => {
+  const s = await scenario();
+  await db.query("UPDATE projects SET enabled=false,validated_at=NULL,validation_error='上一次的錯誤'");
+  const original = await db.one<Project>("SELECT * FROM projects");
+  s.github.archive = async () => { await db.query("UPDATE projects SET name='範例看板二'"); throw new Error("虛構的驗證失敗"); };
+  const calls: string[] = [];
+  const queue = new ValidationQueue(db, { send: async () => { calls.push("send"); return "x"; }, complete: async () => { calls.push("complete"); return {} as any; } } as any);
+  const realQuery = db.query.bind(db);
+  vi.spyOn(db, "query").mockImplementation((async (sql: string, p?: unknown[]) => sql.includes("pgboss.job") ? [] : realQuery(sql, p)) as any);
+  const r = await queue.work({ id: original.id, data: { id: original.id, version: original.config_version }, retryCount: 0, retryLimit: 2 } as any, s.execution).then(() => "佇列工作正常結束", (e: any) => "重試：" + e.message);
+  vi.restoreAllMocks();
+  out("B5", r, calls, await pState());
+});
+it("PROBE B6 載入後才遺失，暫時失敗", async () => {
+  const s = await scenario();
+  const original = await db.one<Project>("SELECT * FROM projects");
+  await db.transaction(c => markRepoMissing(c, original.repo, "access"));
+  s.github.archive = async () => { throw Object.assign(new Error("暫時的錯誤"), { status: 503 }); };
+  const r = await s.execution.validate(original).catch((e: any) => ({ status: e.statusCode ?? e.status, msg: e.message, transient: isTransientValidationFailure(e) }));
+  out("B6", r, await pState(), await db.query("SELECT count(*)::int AS locks FROM pg_locks WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())"));
+});
+
+const benign: [string, string][] = [
+  ["改名稱與說明", "UPDATE projects SET name='範例看板二',description='新的說明'"],
+  ["切換完全存取", "UPDATE projects SET full_access=NOT full_access"],
+  ["停用再啟用", "UPDATE projects SET enabled=NOT enabled"],
+  ["補上儲存庫編號", "UPDATE projects SET repo_id=17"],
+  ["沒有變動", "SELECT 1"],
+];
+for (const [label, sql] of benign)
+  for (const outcome of ["失敗", "成功", "補問"])
+    it(`PROBE ${label}／${outcome}`, async () => {
+      const s = await scenario();
+      const original = await db.one<Project>("SELECT * FROM projects");
+      const archive = s.github.archive;
+      s.github.archive = (async (...a: any[]) => {
+        await db.query(sql);
+        if (label === "停用再啟用") await db.query(sql);
+        if (outcome === "失敗") throw new Error("虛構的驗證失敗");
+        if (outcome === "補問") throw new NeedsProjectInput("範例專案如何執行測試？");
+        return (archive as any).apply(s.github, a);
+      }) as any;
+      const r = await s.execution.validate(original).catch((e: any) => ({ code: e.statusCode, msg: e.message }));
+      const p = await db.one("SELECT enabled,validated_at IS NOT NULL AS valid,validation_error,setup_input IS NOT NULL AS asked FROM projects");
+      console.log("PROBE", label, outcome, JSON.stringify(r), JSON.stringify(p));
+    });
+
+it("PROBE D1 版本欄位：舊資料、重複升級、各種變更", async () => {
+  const id = await fixture();
+  const rev = async () => (await db.one<any>("SELECT repo_revision AS r FROM projects")).r;
+  const log: any[] = [["新專案", await rev()]];
+  await db.query("DROP TRIGGER project_repo_revision ON projects");
+  await db.query("ALTER TABLE projects DROP COLUMN repo_revision");
+  await db.migrate(); log.push(["舊資料升級", await rev()]);
+  const step = async (l: string, f: () => Promise<unknown>) => { await f(); log.push([l, await rev()]); };
+  await step("補上編號", () => syncProjectRepos(db, { locateRepo: async () => ({ id: 17, full_name: "test/repo" }) }));
+  await step("改說明與完全存取", () => db.query("UPDATE projects SET description='x',full_access=true,enabled=false,validation_error=NULL"));
+  await step("標記遺失", () => db.transaction(c => markRepoMissing(c, "test/repo", "access")));
+  await step("重複升級", async () => { await db.migrate(); await db.migrate(); });
+  await step("接回", () => syncProjectRepos(db, { locateRepo: async () => ({ id: 17, full_name: "test/repo" }) }));
+  await step("改名", () => syncProjectRepos(db, { locateRepo: async () => ({ id: 17, full_name: "test/renamed" }) }));
+  await step("同名但編號不同", () => syncProjectRepos(db, { locateRepo: async () => ({ id: 18, full_name: "test/renamed" }) }));
+  console.log("PROBE", "D1", JSON.stringify(log), id.length);
+});

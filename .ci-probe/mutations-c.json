@@ -1,0 +1,82 @@
+[
+ {
+  "name": "新增綁定不先鎖專案",
+  "file": "server/app.ts",
+  "from": ": \"SELECT id FROM projects WHERE id=$1 FOR KEY SHARE\", [change.id]",
+  "to": ": \"SELECT id FROM projects WHERE id=$1\", [change.id]",
+  "tests": [
+   [
+    "retrieval",
+    "兩群組互換專案"
+   ]
+  ]
+ },
+ {
+  "name": "重新排隊不帶依據",
+  "file": "server/validation-queue.ts",
+  "from": "          original: job.data.original,\n",
+  "to": "",
+  "tests": [
+   [
+    "validation-queue-pgboss",
+    "."
+   ],
+   [
+    "validation-queue",
+    "."
+   ]
+  ]
+ },
+ {
+  "name": "寫完原因後不丟回錯誤",
+  "file": "server/validation-queue.ts",
+  "from": "      throw error;\n    }\n  }\n\n  private async runAttempt(",
+  "to": "    }\n  }\n\n  private async runAttempt(",
+  "tests": [
+   [
+    "validation-queue-pgboss",
+    "."
+   ]
+  ]
+ },
+ {
+  "name": "原因可覆蓋既有錯誤",
+  "file": "server/validation-queue.ts",
+  "from": "AND validation_error IS NULL AND ${validationState}=$5",
+  "to": "AND ${validationState}=$5",
+  "tests": [
+   [
+    "validation-queue-pgboss",
+    "."
+   ],
+   [
+    "validation-queue",
+    "."
+   ]
+  ]
+ },
+ {
+  "name": "四種狀態都不掛回",
+  "file": "server/repo-missing.ts",
+  "from": "const restorable = waiting.filter(t => t.status !== \"running\" && t.status !== \"reviewing\");",
+  "to": "const restorable: typeof waiting = [];",
+  "tests": [
+   [
+    "repo-missing",
+    "接回只掛回"
+   ]
+  ]
+ },
+ {
+  "name": "接回不查儲存庫版本",
+  "file": "server/repo-missing.ts",
+  "from": "(repo_revision=$2 AND repo=$3)) FOR UPDATE",
+  "to": "($2::integer IS NOT NULL AND repo=$3)) FOR UPDATE",
+  "tests": [
+   [
+    "repo-missing",
+    "."
+   ]
+  ]
+ }
+]

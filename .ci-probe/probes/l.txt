@@ -1,0 +1,94 @@
+
+// ===== 第 2～4 項 =====
+import { PgBoss } from "pg-boss";
+import { safeQueueHandler } from "../server/queue-error.js";
+import { ValidationQueue } from "../server/validation-queue.js";
+import { recordBaselinePass } from "../server/baseline.js";
+void recordBaselinePass;
+const qState = () => db.one("SELECT enabled,validated_at IS NOT NULL AS valid,validation_error AS err,setup_status AS st,repo_missing_at IS NOT NULL AS missing FROM projects");
+/** 真正的 pg-boss 與 ValidationQueue；只縮短重試間隔，次數與正式設定相同（2）。 */
+async function realQueue(label: string, s: Awaited<ReturnType<typeof scenario>>, until: (n: number) => boolean) {
+  await db.query("DROP SCHEMA IF EXISTS pgboss CASCADE");
+  const boss = new PgBoss(db.pool.options.connectionString!);
+  boss.on("error", () => {});
+  await boss.start();
+  await boss.createQueue("validate", { retryLimit: 2, retryDelay: 1, retryBackoff: false, expireInSeconds: 2400 });
+  const queue = new ValidationQueue(db, boss);
+  let runs = 0;
+  const { id } = await db.one<{ id: string }>("SELECT id FROM projects");
+  await queue.enqueue(id);
+  await boss.work("validate", { includeMetadata: true, pollingIntervalSeconds: 1 },
+    safeQueueHandler(async (jobs: any[]) => { for (const j of jobs) { runs++; await queue.work(j, s.execution); } }) as any);
+  await vi.waitFor(async () => {
+    const rows = await db.query<any>("SELECT state FROM pgboss.job WHERE name='validate'");
+    expect(rows.every(r => ["completed", "failed", "cancelled"].includes(r.state)) && until(runs)).toBe(true);
+  }, { timeout: 20000, interval: 200 }).catch(() => console.log("PROBE", label, "逾時前沒有結束"));
+  const jobs = (await db.query<any>("SELECT state,retry_count FROM pgboss.job WHERE name='validate'")).map(j => `${j.state}/${j.retry_count}`);
+  console.log("PROBE", label, JSON.stringify({ runs, jobs, 進度: (await queue.progress()).map((p: any) => p.progress), 專案: await qState(),
+    通知: (await db.query<any>("SELECT kind FROM notifications WHERE task_id IS NULL")).map(n => n.kind), 測試階段: s.counts().testCalls,
+    advisory: (await db.query<any>("SELECT count(*)::int n FROM pg_locks l WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND l.pid IN (SELECT pid FROM pg_stat_activity WHERE query LIKE '%validate%' OR query LIKE '%pg_try_advisory%')"))[0].n }));
+  await boss.stop({ graceful: false });
+}
+const dbError = (code: string) => Object.assign(new Error("虛構的資料庫錯誤 " + code), { code });
+for (const first of [true, false])
+  it(`PROBE L1 資料庫暫時錯誤用完重試（第一次驗證 ${first}）`, async () => {
+    const s = await scenario();
+    if (first) await db.query("UPDATE projects SET enabled=false,validated_at=NULL,setup_status=NULL");
+    s.github.archive = async () => { throw dbError("40P01"); };
+    await realQueue(`L1 first=${first}`, s, n => n >= 1);
+  });
+it("PROBE L2 已保存成功後，基底紀錄遇到資料庫暫時錯誤", async () => {
+  const s = await scenario();
+  await db.query("UPDATE projects SET enabled=false,validated_at=NULL");
+  const real = db.query.bind(db);
+  let failures = 0;
+  vi.spyOn(db, "query").mockImplementation((async (sql: string, p?: unknown[]) => {
+    if (sql.includes("INSERT INTO baseline_passes") && failures++ < 1) throw dbError("57P01");
+    return real(sql, p);
+  }) as any);
+  try { await realQueue("L2", s, n => n >= 2 || failures === 0); } finally { vi.restoreAllMocks(); }
+});
+it("PROBE L3 哪些錯誤算暫時性", async () => {
+  const E = (m: string, o: object = {}) => Object.assign(new Error(m), o);
+  const cases: [string, unknown][] = [
+    ["40P01", E("deadlock detected", { code: "40P01" })], ["55P03", E("lock not available", { code: "55P03" })], ["53300", E("too many clients", { code: "53300" })],
+    ["57014", E("canceling statement due to statement timeout", { code: "57014" })], ["57P01", E("terminating connection", { code: "57P01" })],
+    ["23505", E("duplicate key", { code: "23505" })], ["ETIMEDOUT", E("connect ETIMEDOUT", { code: "ETIMEDOUT" })], ["ECONNREFUSED", E("connect ECONNREFUSED", { code: "ECONNREFUSED" })],
+    ["pg 中斷", E("Connection terminated unexpectedly")], ["pg 中斷（另一種）", E("Connection terminated")],
+    ["pg 不可查詢", E("Client has encountered a connection error and is not queryable")], ["pool 逾時", E("timeout exceeded when trying to connect")],
+    ["執行器連線失敗", E("執行器連線失敗", { cause: { code: "ECONNRESET" } })], ["專案測試輸出含相同文字", E("測試失敗：Connection terminated unexpectedly")],
+  ];
+  for (const [label, e] of cases) console.log("PROBE", "L3", label, isTransientValidationFailure(e));
+});
+for (const [label, start, during] of [
+  ["啟用且已驗證，驗證中停用", "enabled=true", ["enabled=false"]],
+  ["停用但已驗證，沒有變動", "enabled=false", []],
+  ["停用但已驗證，改說明", "enabled=false", ["description='新的'"]],
+  ["停用但已驗證，啟用再停用", "enabled=false", ["enabled=true", "enabled=false"]],
+  ["停用但已驗證，只啟用", "enabled=false", ["enabled=true"]],
+  ["停用但已驗證，補上編號", "enabled=false", ["repo_id=17"]],
+  ["第一次驗證，沒有變動", "enabled=false,validated_at=NULL", []],
+  ["第一次驗證，改說明", "enabled=false,validated_at=NULL", ["description='新的'"]],
+] as const)
+  it(`PROBE L4 自動啟用：${label}`, async () => {
+    const s = await scenario();
+    await db.query("UPDATE projects SET " + start);
+    const original = await db.one<Project>("SELECT * FROM projects");
+    s.github.archive = async () => { for (const x of during) await db.query("UPDATE projects SET " + x); return new Blob(["archive"]).stream(); };
+    const r = await s.execution.validate(original).catch((e: any) => ({ status: e.statusCode, msg: e.message }));
+    console.log("PROBE", "L4", label, JSON.stringify(r), JSON.stringify(await qState()));
+  });
+it("PROBE L5 版本觸發器的各種變更", async () => {
+  await fixture();
+  const rev = async () => (await db.one<any>("SELECT repo_revision AS r FROM projects")).r;
+  const log: unknown[] = [["觸發器", (await db.query<any>("SELECT tgname FROM pg_trigger WHERE tgrelid='projects'::regclass AND NOT tgisinternal AND (tgtype & 2)=2 ORDER BY tgname")).map(x => x.tgname)], ["起始", await rev()]];
+  for (const [l, sql] of [["NULL→17", "repo_id=17"], ["17→17", "repo_id=17"], ["17→18", "repo_id=18"], ["18→NULL", "repo_id=NULL"], ["NULL→19", "repo_id=19"],
+    ["改名", "repo='test/b'"], ["只改大小寫", "repo='Test/B'"], ["遺失", "repo_missing_at=now()"], ["遺失時間再變", "repo_missing_at=now()+interval '1 s'"],
+    ["接回", "repo_missing_at=NULL"], ["指定較小的值", "repo_revision=1"], ["指定較大的值並改名", "repo='x/y',repo_revision=100"], ["無關變動", "description='x',full_access=true,config_version=config_version+1"]] as const) {
+    await db.query("UPDATE projects SET " + sql); log.push([l, await rev()]);
+  }
+  await db.transaction(async c => { await c.query("UPDATE projects SET repo_missing_at=now()"); await c.query("UPDATE projects SET repo_missing_at=NULL"); });
+  log.push(["同一筆交易遺失再接回", await rev()]);
+  await db.migrate(); await db.migrate(); log.push(["重跑遷移兩次", await rev()]);
+  console.log("PROBE", "L5", JSON.stringify(log));
+});
