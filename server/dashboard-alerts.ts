@@ -43,7 +43,7 @@ export function dashboardAlerts(db: Database, admin: boolean) {
        SELECT DISTINCT ON (action_key) id,created_at,project_id,
          CASE WHEN kind<>'reply_uncertain' AND status=ANY($2::text[]) THEN 'inbox' ELSE 'action' END AS disposition
        FROM classified WHERE action
-       ORDER BY action_key,(kind IN ('input_required','group_question')) DESC,
+       ORDER BY action_key,(kind IN ('input_required','approval','risk')) DESC,(kind='group_question') DESC,
          (kind NOT IN ('group_received','group_failed','group_ready')) DESC,created_at DESC,id DESC
      ), history AS (
        SELECT id,created_at,project_id,

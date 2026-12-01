@@ -126,6 +126,16 @@ it("管理者已收到核准私訊後才升版，待辦仍可見但不重寄或�
   expect(send).toHaveBeenCalledTimes(1);
   expect(await history()).toEqual(delivered);
 });
+
+it("舊圖片遷移退回無效來源，原本沒有核准通知就沒有可沿用的提醒",async()=>{
+  const task=await pending(false);
+  await db.query("UPDATE messages SET type='image',revoked=true WHERE id=ANY($1::text[])",[task.source_ids]);
+  await db.query("UPDATE tasks SET status='queued',approved_version=version WHERE id=$1",[task.id]);
+  await db.query("DELETE FROM rag_migrations WHERE name='task_image_refs_legacy_v1'");
+  await db.migrate();
+  expect(await reload(task)).toMatchObject({status:"awaiting_approval",version:2});
+  await checkOnly(task,[]);
+});
 const operations: Record<string,(task:Task)=>Promise<unknown>> = {
   未變更: async () => {},
   編輯來源: () => ingestDiscord(db,{type:"update",channel:"305",id:"306",text:"匯出庫存與日期",botId:"307",editedAt:new Date().toISOString()}),
@@ -133,11 +143,24 @@ const operations: Record<string,(task:Task)=>Promise<unknown>> = {
   儲存庫遺失: () => repositoryEvent("deleted"),
   接回儲存庫: async () => {await repositoryEvent("deleted"); await repositoryEvent("renamed");},
   儲存需求: amend,
+  指定專案: task => dashboardAction(task.id,"assign",task.version,{project_id:task.project_id}),
   切換類型: task => dashboardAction(task.id,"mode",task.version,{mode:"query"}),
   修改假設: task => dashboardAction(task.id,"assumption",task.version,{index:0,value:"也顯示上月"}),
   更換分支: task => dashboardAction(task.id,"target",task.version,{target_branch:"example"}),
   重新開啟: async task => {await dashboardAction(task.id,"reject",task.version); await dashboardAction(task.id,"reopen",task.version);},
 };
+
+it.each(Object.keys(operations).filter(name=>name!=="未變更"))("%s 前只有舊補問，升版不會憑空產生核准提醒",async operation=>{
+  vi.spyOn(GitHub.prototype,"base").mockResolvedValue("2".repeat(40));
+  const task=await pending(false);
+  await notice(task,"input_required",`input:${task.id}:1`);
+  await operations[operation](task);
+  const current=await reload(task);
+  expect(current.status).toBe("awaiting_approval");
+  expect(current.version).toBeGreaterThan(task.version);
+  expect(await db.query("SELECT id FROM notifications WHERE task_id=$1 AND kind IN ('approval','risk')",[task.id])).toEqual([]);
+  await checkOnly(task,[]);
+});
 
 it.each(Object.keys(operations).flatMap(operation => ["LINE","Discord"].map(platform=>({operation,platform}))))("$operation 後，鈴鐺和 $platform 都保留一則核准提醒", async ({operation,platform}) => {
   vi.spyOn(GitHub.prototype,"base").mockResolvedValue("1".repeat(40));
