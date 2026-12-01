@@ -7,7 +7,7 @@ import type { TaskImage } from "../server/image-context.js";
 import { GitHub } from "../server/github.js";
 import { Execution, type Runner } from "../server/execution.js";
 import { Line } from "../server/line.js";
-import { recoverInterrupted } from "../server/jobs.js";
+import { startJobs, recoverInterrupted } from "../server/jobs.js";
 import { checkStuckTasks } from "../server/stuck-tasks.js";
 import { Budget } from "../server/budget.js";
 import { db, fixture, reset, session } from "./helpers.js";
@@ -456,7 +456,7 @@ it("兩人同時調整只接受目前版本，移除要填原因且稽核可追�
   ).toHaveLength(2);
 });
 
-it("模型漏掉的項目可由管理者寫明排除原因，每條尚未對應的驗收仍列出", async () => {
+it("有原因且未安排的項目排除後，驗收與缺件都移出缺口", async () => {
   const list = await seed(3),
     p = await start(list.source);
   await work(p, (input) => output(input.items.slice(0, 2)));
@@ -479,7 +479,7 @@ it("模型漏掉的項目可由管理者寫明排除原因，每條尚未對應�
   expect(r.statusCode, r.body).toBe(200);
   expect(r.json().exclusions[omitted.id]).toBe("由示範報表另案處理");
   expect(r.json().gaps).not.toContain("未安排項目：" + omitted.title);
-  expect(r.json().gaps).toContain("未對應驗收：" + omitted.acceptance[0].text);
+  expect(r.json().gaps).toEqual([]);
 });
 
 it.each(["捨棄", "重新規劃"])(
@@ -1140,4 +1140,44 @@ it("有效的一般成員登入也不能讀寫規劃，活動不出現規劃工�
     expect((await app.inject({ ...req, headers: member })).statusCode).toBe(
       403,
     );
+});
+
+it("已捨棄的計畫在刪除專案後保留執行與稽核", async () => {
+  const plan = await start((await seed(1)).source);
+  await work(plan, ({items}) => output(items));
+  expect((await action(await get(plan.id), {action:"discard"})).statusCode).toBe(200);
+  const history = () => db.query(`SELECT r.id AS run,a.id AS audit,t.id AS task FROM tasks t JOIN runs r ON r.task_id=t.id JOIN audit a ON a.task_id=t.id WHERE t.spec_plan_id=$1 ORDER BY r.id,a.id`, [plan.id]);
+  const before = await history();
+  expect(before.length).toBeGreaterThan(0);
+  await db.query("DELETE FROM group_projects WHERE project_id=$1", [target.projectId]);
+  const result = await app.inject({method:"DELETE",url:"/api/projects/"+target.projectId,headers});
+  expect(result.statusCode,result.body).toBe(200);
+  expect(await history()).toEqual(before);
+});
+
+it("撤回一個附件會在同筆交易清空其他步驟的衍生文字", async () => {
+  const plan = await start((await seed(2)).source);
+  await work(plan, ({items}) => {
+    const draft = JSON.parse(output(items));
+    draft.steps.find((s: {itemIds:string[]}) => s.itemIds.includes(items.find(i=>!i.sourceIds.includes("extra"))!.id)).reason = "虛構的靛藍石印記";
+    return JSON.stringify(draft);
+  });
+  expect(JSON.stringify((await get(plan.id)).steps)).toContain("虛構的靛藍石印記");
+  await db.query("UPDATE messages SET revoked=true,text=NULL WHERE id='extra'");
+  expect(await db.one("SELECT status,draft_steps FROM spec_plans WHERE id=$1",[plan.id])).toEqual({status:"stale",draft_steps:[]});
+});
+
+it("暫停派工時較早的規劃仍讓同群組一般任務收到一則等待通知", async () => {
+  await start((await seed(1)).source);
+  await db.query("UPDATE tasks SET created_at=now()-interval '1 hour' WHERE spec_plan_id IS NOT NULL");
+  await db.query("INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,mode,approved_version,dedupe_key) VALUES($1,'group-a','範例查詢','摘要','[]','queued','query',1,'samplequery')",[target.projectId]);
+  await db.query("UPDATE groups SET reply_mode='all'");
+  await db.query(`UPDATE settings SET value=value||'{"paused":true}'::jsonb`);
+  vi.stubEnv("DATABASE_URL",db.pool.options.connectionString!);
+  vi.stubGlobal("fetch", async () => { throw new Error("測試禁止連外"); });
+  try {
+    const jobs = await startJobs(db,{runner:{call:async()=>({removed:[]})} as unknown as Runner});
+    await jobs.stop();
+    expect(await db.query("SELECT kind FROM notifications WHERE kind='group_waiting'")).toEqual([{kind:"group_waiting"}]);
+  } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
 });
