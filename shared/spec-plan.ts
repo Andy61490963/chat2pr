@@ -38,7 +38,7 @@ export interface SpecPlan {
   id: string;
   groupId: string;
   selection: PlanSelection;
-  target: PlanTarget;
+  target: Omit<PlanTarget, "projectId"> & { projectId: string | null };
   baseSha: string;
   version: number;
   status: PlanStatus;

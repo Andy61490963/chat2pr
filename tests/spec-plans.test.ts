@@ -1145,17 +1145,19 @@ it("有效的一般成員登入也不能讀寫規劃，活動不出現規劃工�
     );
 });
 
-it("已捨棄的計畫在刪除專案後保留執行與稽核", async () => {
+it.each(["已捨棄", "完成", "失敗", "排隊"])("%s的計畫在刪除專案後保留工作歷史", async (state) => {
   const plan = await start((await seed(1)).source);
-  await work(plan, ({items}) => output(items));
-  expect((await action(await get(plan.id), {action:"discard"})).statusCode).toBe(200);
-  const history = () => db.query(`SELECT r.id AS run,a.id AS audit,t.id AS task FROM tasks t JOIN runs r ON r.task_id=t.id JOIN audit a ON a.task_id=t.id WHERE t.spec_plan_id=$1 ORDER BY r.id,a.id`, [plan.id]);
+  if (state !== "排隊") await work(plan, ({items}) => state === "失敗" ? "無效輸出" : output(items));
+  if (state === "已捨棄") expect((await action(await get(plan.id), {action:"discard"})).statusCode).toBe(200);
+  const history = () => db.query(`SELECT r.id AS run,a.id AS audit,t.id AS task FROM tasks t LEFT JOIN runs r ON r.task_id=t.id LEFT JOIN audit a ON a.task_id=t.id WHERE t.spec_plan_id=$1 ORDER BY r.id,a.id`, [plan.id]);
   const before = await history();
   expect(before.length).toBeGreaterThan(0);
   await db.query("DELETE FROM group_projects WHERE project_id=$1", [target.projectId]);
   const result = await app.inject({method:"DELETE",url:"/api/projects/"+target.projectId,headers});
   expect(result.statusCode,result.body).toBe(200);
   expect(await history()).toEqual(before);
+  expect(await get(plan.id)).toMatchObject({status:"discarded",target:{projectId:null},steps:[],exclusions:{}});
+  expect(await db.query("SELECT 1 FROM spec_plan_claims WHERE plan_id=$1",[plan.id])).toEqual([]);
 });
 
 it("撤回一個附件會在同筆交易清空其他步驟的衍生文字", async () => {

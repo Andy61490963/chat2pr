@@ -452,7 +452,7 @@ export function PlanDialog({
             <strong role="status">{planStatusLabels[plan.status]}</strong>
             <span>版本 {plan.version}</span>
             <span>
-              {state.projects.find((p) => p.id === plan.target.projectId)?.name}{" "}
+              {plan.target.projectId === null ? "專案已刪除" : state.projects.find((p) => p.id === plan.target.projectId)?.name}{" "}
               / {plan.target.branch}
             </span>
           </div>

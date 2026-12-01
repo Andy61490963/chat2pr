@@ -63,7 +63,7 @@ const action = z.discriminatedUnion("action", [
 type Stored = {
   id: string;
   group_id: string;
-  project_id: string;
+  project_id: string | null;
   branch: string;
   base_sha: string;
   version: number;
@@ -80,7 +80,7 @@ type Stored = {
 };
 type Inputs = Awaited<ReturnType<typeof planSources>>;
 const conflict = (message: string) => new AppError(409, message);
-function targetOf(p: Stored): PlanTarget {
+function targetOf(p: Stored): SpecPlan["target"] {
   return {
     projectId: p.project_id,
     branch: p.branch,
@@ -145,7 +145,7 @@ export class SpecPlans {
     if (!p) throw new AppError(404, "找不到規格計畫");
     return p;
   }
-  private async head(groupId: string, t: PlanTarget) {
+  private async head(groupId: string, t: SpecPlan["target"]) {
     const project = await this.db.one<Project>(
       `SELECT p.* FROM projects p JOIN group_projects gp ON gp.project_id=p.id JOIN groups g ON g.id=gp.group_id
       WHERE g.id=$1 AND p.id=$2 AND g.enabled AND p.enabled AND p.validated_at IS NOT NULL AND p.repo_missing_at IS NULL`,
@@ -159,7 +159,7 @@ export class SpecPlans {
       throw new AppError(503, "無法確認遠端分支版本，請稍後再試。");
     }
   }
-  private async lockTarget(c: DbClient, groupId: string, t: PlanTarget) {
+  private async lockTarget(c: DbClient, groupId: string, t: SpecPlan["target"]) {
     const g = (
       await c.query(
         "SELECT enabled,binding_version FROM groups WHERE id=$1 FOR UPDATE",

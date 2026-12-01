@@ -816,8 +816,8 @@ CREATE TABLE IF NOT EXISTS pick_lists (
 CREATE UNIQUE INDEX IF NOT EXISTS open_pick_list_root ON pick_lists(group_id,root_id) WHERE closed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS spec_plans (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), group_id text NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
- project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE, branch text NOT NULL, base_sha text NOT NULL,
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), group_id text NOT NULL REFERENCES groups(id),
+ project_id uuid REFERENCES projects(id), branch text NOT NULL, base_sha text NOT NULL,
  config_version integer NOT NULL, binding_version integer NOT NULL, version integer NOT NULL DEFAULT 1 CHECK(version>0),
  selection jsonb NOT NULL CHECK(selection->>'kind' IN ('tasks','list')), snapshot jsonb NOT NULL,
  status text NOT NULL CHECK(status IN ('planning','ready','incomplete','failed','stale','discarded')),
@@ -828,8 +828,21 @@ CREATE TABLE IF NOT EXISTS spec_plans (
 CREATE TABLE IF NOT EXISTS spec_plan_claims (
  item_id uuid PRIMARY KEY, plan_id uuid NOT NULL REFERENCES spec_plans(id) ON DELETE CASCADE
 );
-ALTER TABLE tasks ADD COLUMN IF NOT EXISTS spec_plan_id uuid REFERENCES spec_plans(id) ON DELETE CASCADE
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS spec_plan_id uuid REFERENCES spec_plans(id)
  CHECK(spec_plan_id IS NULL OR (mode='query' AND parent_id IS NULL AND pr_number IS NULL AND issue_number IS NULL));
+-- 既有安裝也須保留規劃歷史。群組與計畫如有參照，資料庫拒絕直接刪除。
+ALTER TABLE spec_plans ALTER COLUMN project_id DROP NOT NULL;
+DO $$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='spec_plans'::regclass AND conname='spec_plans_project_id_fkey' AND confdeltype='c') THEN
+  ALTER TABLE spec_plans DROP CONSTRAINT spec_plans_project_id_fkey, ADD FOREIGN KEY(project_id) REFERENCES projects(id);
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='spec_plans'::regclass AND conname='spec_plans_group_id_fkey' AND confdeltype='c') THEN
+  ALTER TABLE spec_plans DROP CONSTRAINT spec_plans_group_id_fkey, ADD FOREIGN KEY(group_id) REFERENCES groups(id);
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='tasks'::regclass AND conname='tasks_spec_plan_id_fkey' AND confdeltype='c') THEN
+  ALTER TABLE tasks DROP CONSTRAINT tasks_spec_plan_id_fkey, ADD FOREIGN KEY(spec_plan_id) REFERENCES spec_plans(id);
+ END IF;
+END $$;
 -- 排隊、額度與中斷回收各有通知入口；規劃工作的進度只在管理草稿顯示。
 CREATE OR REPLACE FUNCTION skip_spec_plan_notice() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

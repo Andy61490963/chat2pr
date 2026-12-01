@@ -1373,9 +1373,17 @@ export async function buildApp(
           `專案「${p.name}」已刪除，${p.repo} 的 PR 不再追蹤`,
           c,
         );
-      await c.query("UPDATE tasks SET project_id=NULL WHERE project_id=$1", [
-        id,
-      ]);
+      await c.query(
+        `UPDATE tasks SET project_id=NULL,
+           status=CASE WHEN spec_plan_id IS NOT NULL AND status IN ('queued','budget_wait','awaiting_approval') THEN 'cancelled' ELSE status END,
+           approved_version=CASE WHEN spec_plan_id IS NOT NULL THEN NULL ELSE approved_version END
+         WHERE project_id=$1`, [id],
+      );
+      await c.query("DELETE FROM spec_plan_claims WHERE plan_id IN (SELECT id FROM spec_plans WHERE project_id=$1)", [id]);
+      await c.query(
+        `UPDATE spec_plans SET project_id=NULL,status='discarded',version=version+1,work_id=NULL,
+          draft_steps='[]',exclusions='{}',prior_risks='{}',detail='' WHERE project_id=$1`, [id],
+      );
       await c.query("DELETE FROM projects WHERE id=$1", [id]);
       await db.audit(
         null,
