@@ -42,7 +42,7 @@ async function autoScenario(
     additions?: string[];
     keepSetup?: boolean;
     imageIds?: string[];
-    reviewObservation?: (observation: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string };
+    reviewObservation?: (observation: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string; evidenceRequest?: string };
     review?: { passed: boolean; findings: string[]; notes?: string[]; blocker?: string };
   } = {},
 ) {
@@ -212,6 +212,23 @@ it("設定快取不證明本次基底成功，兩次測試使用同名不同映�
   await run.execution.execute(run.task.id);
   expect(run.observations[0]).toMatchObject({ baselineImageId: first, candidateImageId: second, conclusion: null });
   expect(run.counts()).toMatchObject({ coded: 1, published: 0 });
+});
+
+it.each([true, false])("審查只要求重跑候選時，最多補證一次、審同一份候選且不修改程式（補證足夠：%s）", async sufficient => {
+  const run = await autoScenario([ok, ok, ok, ok], {
+    additions: ["docs/example.md", "tests/ExampleTests.cs"],
+    reviewObservation: observation => {
+      const replay = (observation as { replay?: { exitCode: number } })?.replay;
+      return sufficient && replay?.exitCode === 0
+        ? { passed: true, blocker: "none", findings: [], notes: [] }
+        : { passed: false, blocker: "evidence", evidenceRequest: "candidateReplay", findings: ["需確認同一候選能再次通過相同命令"], notes: [] };
+    },
+  });
+  await run.execution.execute(run.task.id);
+  expect(run.observations).toHaveLength(2);
+  expect(run.observations[1]).toMatchObject({ ...(run.observations[0] as object), replay: { exitCode: 0 } });
+  expect(run.counts()).toMatchObject({ coded: 1, published: sufficient ? 1 : 0, testCalls: 4 });
+  if (!sufficient) expect((await run.reload()).last_error).not.toContain("後重試");
 });
 
 it("審查指出缺少可信基底證據時，不發布也不花掉程式修復次數", async () => {
