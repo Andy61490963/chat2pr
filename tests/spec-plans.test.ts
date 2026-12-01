@@ -460,6 +460,11 @@ it("兩人同時調整只接受目前版本，移除要填原因且稽核可追�
     removed: { [order[0].key]: "另案確認" },
   });
   expect(r.statusCode, r.body).toBe(200);
+  expect.soft(r.json().adjustmentCount).toBe(2);
+  const audit=await db.query<{detail:string}>("SELECT detail FROM audit WHERE kind='spec_plan_edit' ORDER BY id");
+  expect.soft(audit.some(row=>row.detail.includes('移除步驟') && row.detail.includes('排除項目'))).toBe(true);
+  expect.soft(audit.some(row=>row.detail.includes('調整順序或批次'))).toBe(true);
+  expect.soft(audit.some(row=>row.detail.includes('另案確認'))).toBe(false);
   expect(r.json().exclusions).toEqual({
     [done.steps.at(-1)!.itemIds[0]]: "另案確認",
   });

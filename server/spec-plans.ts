@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type {
@@ -76,6 +77,7 @@ type Stored = {
   detail: string;
   draft_steps: DraftStep[];
   exclusions: Record<string, string>;
+  adjustments: unknown[];
   erased_risk: boolean;
   prior_risks: Record<string, string[]>;
   work_id: string | null;
@@ -119,6 +121,7 @@ function view(p: Stored, input: Inputs, invalidItems: string[]): SpecPlan {
     groupId: p.group_id,
     target: targetOf(p),
     baseSha: p.base_sha,
+    adjustmentCount: p.adjustments.length,
     selection: p.selection,
     version: p.version,
     status: p.status,
@@ -480,8 +483,14 @@ export class SpecPlans {
           ? "incomplete"
           : "ready";
       }
-      const adjustment = a.action === "edit" ? [{
-        before, after: adjustmentState(p), actor, at: new Date().toISOString(),
+      const after = adjustmentState(p);
+      const removedKeys = a.action === "edit" ? Object.keys(a.removed) : [];
+      const removedSet = new Set(removedKeys);
+      const reorder = JSON.stringify(before.order.filter(step => !removedSet.has(step.key))) !== JSON.stringify(after.order);
+      const excluded = Object.keys(after.exclusions).filter(key => before.exclusions[key] !== after.exclusions[key]);
+      const restored = Object.keys(before.exclusions).filter(key => !Object.hasOwn(after.exclusions, key));
+      const adjustment = a.action === "edit" && (removedKeys.length || excluded.length || restored.length || reorder) ? [{
+        before, after, actor, at: new Date().toISOString(),
         fromVersion:p.version, toVersion:p.version+1,
         removed:Object.fromEntries(Object.entries(a.removed).map(([key,reason])=>[key,redact(reason)])),
       }] : [];
@@ -502,14 +511,13 @@ export class SpecPlans {
       await this.db.audit(
         null,
         "spec_plan_" + a.action,
-        actor +
-          " " +
-          (a.action === "edit" ? "調整" : "捨棄") +
-          "規格計畫 " +
-          id +
-          " 第 " +
-          updated.version +
-          " 版",
+        a.action === "discard" ? `捨棄規格計畫 ${id}` : JSON.stringify({
+          計畫: id,
+          移除步驟: removedKeys.map(key => createHash("sha256").update(key).digest("hex")),
+          排除項目: excluded.length,
+          取消排除: restored.length,
+          調整順序或批次: reorder ? 1 : 0,
+        }),
         c,
       );
       return view(updated, input, invalid);

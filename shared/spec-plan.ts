@@ -40,6 +40,7 @@ export interface SpecPlan {
   selection: PlanSelection;
   target: Omit<PlanTarget, "projectId"> & { projectId: string | null };
   baseSha: string;
+  adjustmentCount: number;
   version: number;
   status: PlanStatus;
   detail: string;

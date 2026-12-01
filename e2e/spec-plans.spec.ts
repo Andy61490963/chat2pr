@@ -33,6 +33,7 @@ for (const width of [1440, 375]) {
         bindingVersion: group.binding_version!,
       },
       baseSha: "a".repeat(40),
+    adjustmentCount: 0,
       selection: { kind: "list", id: list.id, version: list.version },
       status: "planning",
       detail: "",
@@ -219,6 +220,7 @@ test("從收件匣選取兩張未核准任務，核對版次與缺漏後可填�
     selection: source,
     target,
     baseSha: "a".repeat(40),
+    adjustmentCount: 0,
     items,
     steps: [
       {
