@@ -9,7 +9,7 @@ import {
   linePrivateQuotaHold,
 } from "../shared/line-private.js";
 import { linePushPanel } from "../shared/line-quota.js";
-import { db, reset } from "./helpers.js";
+import { db, reset, fixture } from "./helpers.js";
 
 describe("LINE 私訊摘要的送出時機", () => {
   const start = new Date("2026-11-21T01:00:00Z").getTime();
@@ -30,6 +30,24 @@ describe("LINE 私訊摘要的送出時機", () => {
     const body = JSON.parse(String(push.mock.calls[index][1]?.body));
     return body.messages[0].text;
   }
+
+  it("探索：等待額度期間任務已取消，恢復後只通知仍待核准的任務", async () => {
+    const project = await fixture();
+    for (const key of ["已取消示範", "仍待核准示範"]) {
+      const task = await db.one<{id: string}>("INSERT INTO tasks(project_id,group_id,title,summary,dedupe_key) VALUES($1,'group-a',$2,$2,$2) RETURNING id", [project, key]);
+      await db.query("INSERT INTO notifications(task_id,kind,dedupe_key,text,created_at) VALUES($1,'approval',$2,$2,$3)", [task.id,key,new Date()]);
+    }
+    await db.query("INSERT INTO service_health(name,ok,detail) VALUES('line_quota',true,'本月已用 200／上限 200 則') ON CONFLICT(name) DO UPDATE SET ok=true,detail=EXCLUDED.detail");
+    await flushLinePrivate(db, "ExampleToken305");
+    expect(push).not.toHaveBeenCalled();
+    await db.query("UPDATE tasks SET status='cancelled' WHERE title='已取消示範' AND status='awaiting_approval'");
+    await db.query("UPDATE service_health SET detail='本月已用 0／上限 200 則' WHERE name='line_quota'");
+    setMinute(60);
+    await flushLinePrivate(db, "ExampleToken305");
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(pushedText(0)).toContain("仍待核准示範");
+    expect(pushedText(0)).not.toContain("已取消示範");
+  });
 
   beforeEach(async () => {
     await reset();

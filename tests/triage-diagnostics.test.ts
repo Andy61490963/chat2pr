@@ -98,6 +98,23 @@ it("群組解鎖失敗會丟棄持鎖連線並保留判讀原錯誤", async () =
 
 const complete: Classifier = { classify: async ({ messages }) => [ignore(messages.map(m => m.id))] };
 
+it("探索：較新的訊息先到、舊訊息重送且專案讀取短暫失敗，恢復後每個來源只判讀一次", async () => {
+  const newer = { type: "text", id: "sample002", text: "請整理示範訂單" };
+  const older = { type: "text", id: "sample001", text: "補充示範訂單的標題" };
+  await ingest([newer, older, newer]);
+  vi.mocked(github.context).mockRejectedValueOnce(new AppError(503, "示範來源暫時無法讀取"));
+  const seen: string[] = [];
+  const triage = service({ classify: async input => { seen.push(...input.messages.map(item => item.id)); return complete.classify(input); } });
+  await expect(triage.process(group)).rejects.toThrow("示範來源暫時無法讀取");
+  const diagnostic = (await state()).groups[0].triage_recent[0];
+  expect(seen).toEqual([]);
+  await ingest([older]);
+  await triage.process(group);
+  expect(seen.sort()).toEqual([older.id, newer.id]);
+  expect(await db.one("SELECT triage_failures FROM groups WHERE id=$1", [group])).toEqual({ triage_failures: 0 });
+  expect(diagnostic.code).not.toBe("unknown");
+});
+
 it.each(["訂閱", "金鑰"])("%s判讀器的觀察清單與實際送出的非檢索圖片相符", async mode => {
   const png = await sharp({ create: { width: 1, height: 1, channels: 3, background: "white" } }).png().toBuffer();
   const messages = ["新圖", "略過", "舊圖"].map(id => ({ id, type: "image", image: id === "略過" ? null : png,

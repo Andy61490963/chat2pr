@@ -198,6 +198,111 @@ it("只發布通過測試與獨立審查的同一份候選內容", async () => {
   expect(s.counts()).toEqual({ published: 1, testCalls: 1, codeCalls: 1 });
   expect((await db.one<Task>("SELECT * FROM tasks")).status).toBe("ready");
 });
+
+it.each([false,true])("探索：同時核准後在發布邊界中斷（遠端已建立：%s），重啟只保留一份成果", async remoteCompleted => {
+  const run = await scenario();
+  await db.query("UPDATE tasks SET status='awaiting_approval',approved_version=NULL WHERE id=$1", [run.task.id]);
+  const approvals = await Promise.allSettled([dashboardAction(run.task.id,"approve",1), dashboardAction(run.task.id,"approve",1)]);
+  expect(approvals.filter(result => result.status === "fulfilled")).toHaveLength(1);
+  const publish = run.github.publish;
+  let remote: Awaited<ReturnType<typeof publish>> | undefined;
+  let first = true;
+  run.github.publish = async (...args) => {
+    if (!first) return remote = await publish(...args);
+    first = false;
+    if (remoteCompleted) remote = await publish(...args);
+    throw new Error("ECONNRESET");
+  };
+  run.github.findPr = async () => (remote && { number: remote.number, html_url: remote.html_url, state: "open", merged_at: null }) as Awaited<ReturnType<GitHub["findPr"]>>;
+  await run.execution.execute(run.task.id);
+  expect(first).toBe(false);
+  const interrupted = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [run.task.id]);
+  if (interrupted.status === "failed") await dashboardAction(run.task.id,"retry",interrupted.version);
+  await db.query("UPDATE tasks SET retry_at=now() WHERE id=$1 AND retry_at IS NOT NULL", [run.task.id]);
+  await new Execution(db, run.github, run.line, run.budget, run.runner).execute(run.task.id);
+  expect(await db.one("SELECT status,pr_number FROM tasks WHERE id=$1",[run.task.id])).toEqual({status:"ready",pr_number:2});
+  expect(run.counts().published).toBe(1);
+  expect(await db.query("SELECT id FROM runs WHERE completed_at IS NULL OR proxy_active")).toEqual([]);
+});
+
+it("探索：三個群組與專案跨七十二小時混合發布及無須修改，每天結束沒有在途任務、預算或執行連線", async () => {
+  const run = await scenario();
+  const groups = ["group-a", "exampleB", "exampleC"];
+  const projects = [run.task.project_id!];
+  for (const group of groups.slice(1)) {
+    const project = await db.one<{id:string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES($1,$2,true,now()) RETURNING id", [`示範專案${group}`, `test/${group}`]);
+    projects.push(project.id);
+    await db.query("INSERT INTO groups(id,name,enabled,trigger_mode) VALUES($1,$2,true,'auto')", [group, `示範群組${group}`]);
+    await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)", [group,project.id]);
+  }
+  const start = Date.now();
+  vi.useFakeTimers({ toFake:["Date"] });
+  try {
+    for (let day = 0; day <= 3; day++) {
+      vi.setSystemTime(start + day * 86400000);
+      for (const [index,group] of groups.entries()) {
+        const task = day === 0 && index === 0 ? run.task : await db.one<Task>("INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,approved_version,dedupe_key,target_branch) VALUES($1,$2,'修正按鈕','按鈕顯示綠色',jsonb_build_array('顯示綠色'),'queued',1,$3,'main') RETURNING *", [projects[index], group, `sample${day}${index}`]);
+        if (task !== run.task) await confirmTask(task.id);
+        const satisfied = (day + index) % 2 === 1;
+        run.change({ emptyResult: satisfied ? "示範按鈕已符合需求。\nAGENTFLOW_ALREADY_SATISFIED" : undefined });
+        await new Execution(db, run.github, run.line, run.budget, run.runner).execute(task.id);
+        expect((await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [task.id])).status).toBe(satisfied ? "answered" : "ready");
+      }
+      expect(await db.query("SELECT id FROM runs WHERE completed_at IS NULL OR proxy_active")).toEqual([]);
+      expect(await db.query("SELECT id FROM reservations WHERE NOT released")).toEqual([]);
+      expect(db.pool.waitingCount).toBe(0);
+      expect(db.pool.totalCount).toBe(db.pool.idleCount);
+    }
+    expect(run.counts().published).toBe(6);
+    expect(await db.one("SELECT count(*)::int AS total FROM runs")).toEqual({ total:12 });
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(["install", "code", "test", "review"].flatMap(phase => [false, true].map(after => ({ phase, after }))))("探索：$phase 階段受中斷（替身已完成：$after）後由新執行物件接續", async ({ phase, after }) => {
+  const run = await scenario();
+  const original = run.runner.call;
+  let interrupted = false;
+  run.runner.call = async <T>(path: string, body: unknown): Promise<T> => {
+    if (interrupted || path !== "phase" || (body as { phase: string }).phase !== phase) return original<T>(path, body);
+    interrupted = true;
+    if (after) await original<T>(path, body);
+    await db.query("UPDATE settings SET value=jsonb_set(value,'{paused}','true')");
+    throw new AppError(409, "工作已取消");
+  };
+  await run.execution.execute(run.task.id);
+  expect(interrupted).toBe(true);
+  expect(run.counts().published).toBe(0);
+  expect((await db.one<Task>("SELECT status FROM tasks WHERE id=$1", [run.task.id])).status).toBe("queued");
+  await db.query("UPDATE settings SET value=jsonb_set(value,'{paused}','false')");
+  await new Execution(db, run.github, run.line, run.budget, run.runner).execute(run.task.id);
+  expect(run.counts()).toMatchObject({ published: 1, codeCalls: phase === "code" && after ? 2 : 1 });
+  expect(run.publishedFiles).toEqual([[{ path: "src/button.ts", content: "YQ==", mode: "100644" }]]);
+  expect(run.applied).toHaveLength(phase === "review" || phase === "test" ? 1 : 0);
+  expect(await db.query("SELECT id FROM runs WHERE completed_at IS NULL OR proxy_active")).toEqual([]);
+});
+
+it.each([false, true])("探索：最後文字否認已收集的檔案時，發布摘要仍須交代完整修改（有修復：%s）", async repair => {
+  const run = await scenario();
+  run.change({ failReviews: repair ? 1 : 0 });
+  const original = run.runner.call;
+  run.runner.call = async <T>(path: string, body: unknown): Promise<T> => {
+    const result = await original<PhaseResult>(path, body);
+    if (path === "phase" && (body as { phase: string }).phase === "code") {
+      result.stdout = JSON.stringify({ final: "這次沒有修改專案檔案" });
+    }
+    return result as T;
+  };
+  let summary = "";
+  const publish = run.github.publish;
+  run.github.publish = async (project, task, files, report, guard) => {
+    summary = report.split("## 驗證")[0];
+    return publish(project, task, files, report, guard);
+  };
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({ published: 1, codeCalls: repair ? 2 : 1 });
+  expect(run.publishedFiles).toEqual([[expect.objectContaining({ path: "src/button.ts" })]]);
+  expect(summary).toContain("src/button.ts");
+});
 it("需求已符合時結束空變更任務，並以同一句話通知群組與管理者", async () => {
   const s = await scenario();
   const explanation = "範例按鈕已是綠色，且有現成的測試覆蓋。";

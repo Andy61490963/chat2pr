@@ -109,13 +109,18 @@ for (const decision of [
   { title: "核准", index: 3, name: /確認專案與分支並核准修改/, action: "approve", notice: /已.*核准/ },
   { title: "重試", index: 6, name: /^重試/, action: "retry", notice: /已重新排程|已重試/ },
   { title: "結束", index: 3, name: /^結束任務/, action: "reject", notice: /已.*(結束|拒絕)/ },
+  { title: "鍵盤結束，回應延後", index: 3, name: /^結束任務/, action: "reject", notice: /已.*(結束|拒絕)/ },
 ]) {
   test(`${decision.title}後有完成回饋、選取下一筆並保留閱讀位置`, async ({ page }) => {
     const { state, tasks } = await mockInboxReview(page);
     const current = tasks[decision.index];
     const next = tasks[decision.index + 1];
     const endpoint = `**/api/tasks/${current.id}/actions`;
-    await page.route(endpoint, (route) => {
+    let release!: () => void;
+    const deferred = decision.title === "鍵盤結束，回應延後";
+    const responseGate = new Promise<void>(resolve => { release = resolve; });
+    await page.route(endpoint, async (route) => {
+      if (deferred) await responseGate;
       expect(route.request().postDataJSON()).toMatchObject({ action: decision.action, version: current.version });
       const status = decision.action === "reject" ? "rejected" : "queued";
       state.tasks = state.tasks.map((entry) => entry.id === current.id ? { ...current, status } : entry);
@@ -131,11 +136,16 @@ for (const decision of [
     });
     expect(before).toBeGreaterThan(100);
     await expect(action).toBeInViewport({ ratio: 1 });
-    await action.click();
+    if (deferred) await action.press("Enter");
+    else await action.click();
     if (decision.action === "reject") {
       const dialog = page.getByRole("dialog", { name: "結束任務？" });
       await dialog.getByRole("radio", { name: "需求不清楚" }).check();
       await dialog.getByRole("button", { name: "結束任務", exact: true }).press("Enter");
+    }
+    if (deferred) {
+      await expect(review.getByRole("heading", { name: current.title })).toBeVisible();
+      release();
     }
     await expect(page.getByRole("status").filter({ hasText: decision.notice })).toBeVisible();
     await expect(review.getByRole("heading", { name: next.title })).toBeVisible();

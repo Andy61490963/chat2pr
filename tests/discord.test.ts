@@ -95,6 +95,23 @@ afterEach(async () => {
 afterAll(() => db.close());
 
 const sourceId = "100000000000000010";
+
+it("探索：文件下載遇到暫時錯誤後重送較早訊息，延後的建立事件不可復活撤回的正文", async () => {
+  const { event } = fakeGateway();
+  await event(create("721", { text: "", documents: [document] }));
+  await db.query("UPDATE groups SET enabled=true WHERE id=$1", [group]);
+  const download = vi.fn().mockRejectedValueOnce(new Error("示範連線中斷")).mockResolvedValue(new Response("恢復後的規格", { headers: { "content-type": "text/plain" } }));
+  vi.stubGlobal("fetch", download);
+  await downloadPendingDocuments(db, { content: vi.fn() });
+  await event(create("720"));
+  await event(create("721", { text: "", documents: [document] }));
+  await downloadPendingDocuments(db, { content: vi.fn() });
+  expect(download).toHaveBeenCalledTimes(2);
+  expect((await db.one<{text:string}>("SELECT text FROM messages WHERE id=$1", [discordId("721")])).text).toContain("恢復後的規格");
+  await event({ type: "delete", id: "720", channel });
+  await event(create("720"));
+  expect(await db.one("SELECT text,revoked FROM messages WHERE id=$1", [discordId("720")])).toEqual({ text: null, revoked: true });
+});
 const applicationId = "100000000000000011";
 const interactionReplyId = "100000000000000012";
 const dmChannel = "100000000000000013";

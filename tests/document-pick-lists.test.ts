@@ -362,6 +362,22 @@ async function documentList() {
   return pickLists[0];
 }
 
+it("探索：第五份文件較晚抵達，執行時已超量的任務在核准前必須提示拆分", async () => {
+  vi.mocked(fetch).mockImplementation(async () => new Response("測試專案：整理每月訂單"));
+  const ids = ["sample1", "sample2", "sample3", "sample4", "sample5"];
+  for (const id of ids.slice(0,3)) await lineMessage({ id, type: "file", fileName: `${id}.txt`, fileSize: attachment.size });
+  await processGroup("group-a", async () => [{ ...request("整理每月訂單", ...ids.slice(0,3)), kind: "clarification" }]);
+  const initial = (await state()).tasks[0];
+  for (const id of ids.slice(3)) await lineMessage({ id, type: "file", fileName: `${id}.txt`, fileSize: attachment.size });
+  await processGroup("group-a", async () => [{ ...request("整理每月訂單", ...ids.slice(3)), relatedTaskId: initial.id }]);
+  const { tasks } = await state();
+  expect(tasks).toHaveLength(1);
+  const task = tasks[0];
+  expect(task.source_ids).toEqual(expect.arrayContaining(ids));
+  await expect(taskDocuments(db, task)).rejects.toThrow("超過四份");
+  expect(task.missing.join("；")).toContain("拆分");
+});
+
 it.each([1, 2])("可讀文件只拆出 %i 項時逐項建立任務", async (count) => {
   await lineDocument();
   await processGroup("group-a", async () =>
