@@ -1185,7 +1185,7 @@ export class Triage {
             );
           if (
             priorSpec &&
-            d.kind === "request" &&
+            (d.kind === "request" || d.kind === "clarification") &&
             !d.relatedTaskId &&
             !d.relatedListItemId &&
             !d.contextSourceIds?.length &&
@@ -1193,11 +1193,11 @@ export class Triage {
               messages.some((m) => m.id === id && m.image),
             )
           ) {
-            d.kind = "clarification";
             needsHumanReview.add(d);
-            d.missing.push(
-              "需求依賴歷史規格，但未指定實際採用的有效來源，請補充或確認",
-            );
+            if (d.kind === "request") {
+              d.kind = "clarification";
+              d.missing.push("需求依賴歷史規格，但未指定實際採用的有效來源，請補充或確認");
+            }
           }
           if (
             d.kind !== "ignore" &&

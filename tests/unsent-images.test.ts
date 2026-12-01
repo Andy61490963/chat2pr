@@ -775,6 +775,14 @@ async function answeredParent() {
 describe("按鈕回答後的純文字任務", () => {
   const entries = ["LINE 按鈕", "LINE 引用回答", "Discord 按鈕", "Discord 引用回答", "看板回答"] as const;
   const question = { text: "要查哪一月？", choices: ["六月"] };
+  it.each(["request", "clarification"] as const)("依賴未提供的歷史規格，模型原先選 %s 仍不可只靠作答繼續", async kind => {
+    await send({ text: "測試專案：請依上次的規格查報表" });
+    await triage(fresh => [explicitQuery(fresh, { kind, question })]);
+    const task = await latestTask();
+    expect(task.auto_continue_version).toBeNull();
+    await memberAnswer(task, "看板回答");
+    expect(await run(task.id)).toMatchObject({ status: "awaiting_approval", code: 0 });
+  });
   async function deliverQuestion(task: Task) {
     await db.query("UPDATE notifications SET sent_at=now(),sent_message_id=$2 WHERE task_id=$1 AND kind='group_question'", [task.id, discordId(questionMessage)]);
   }
