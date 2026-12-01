@@ -1238,6 +1238,129 @@ const messageStop = (id: string) => db.query(
   `INSERT INTO runs(id,task_id,version,model,deadline,workspace,completed_at,result)
    VALUES(gen_random_uuid(),$1,0,'test',now(),'test',now(),'{"candidate":{}}')`, [id]);
 
+/** 讓兩個工作在同一個群組排隊，核對實際阻塞鏈才放行。探查列鎖不等待持有者。 */
+async function atGroup(first: () => Promise<unknown>, second: () => Promise<unknown>, probe: () => Promise<unknown>) {
+  const gate = await db.pool.connect();
+  const pending: Promise<unknown>[] = [];
+  try {
+    await gate.query("BEGIN");
+    const { rows: [owner] } = await gate.query("SELECT pg_backend_pid() AS pid FROM groups WHERE id=$1 FOR UPDATE", [group]);
+    for (const work of [first, second]) {
+      pending.push(Promise.resolve(work()));
+      void pending.at(-1)!.catch(() => {});
+      await vi.waitFor(async () => {
+        const blocked = await db.query(`
+          WITH RECURSIVE waiting(pid) AS (
+            VALUES ($1::int) UNION SELECT a.pid FROM pg_stat_activity a
+            JOIN waiting w ON w.pid=ANY(pg_blocking_pids(a.pid)) WHERE a.datname=current_database()
+          ) SELECT DISTINCT l.pid FROM pg_locks l JOIN waiting w USING(pid) WHERE NOT l.granted`, [owner.pid]);
+        expect(blocked).toHaveLength(pending.length);
+      }, { timeout: 5000 });
+      await probe();
+    }
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+    await Promise.allSettled(pending);
+  }
+  return Promise.all(pending);
+}
+
+describe("儲存庫遺失與成員操作的先後順序", () => {
+  const ways = ["核准", "採用", "重試", "LINE 引用回答", "LINE 按鈕", "Discord 引用回答", "Discord 按鈕", "判讀建立", "判讀併入"] as const;
+  it.each(ways.flatMap(way => [true, false].map(missingFirst => ({ way, missingFirst }))))(
+    "$way，儲存庫遺失先開始 $missingFirst", async ({ way, missingFirst }) => {
+      await start(way.startsWith("Discord") ? "discord" : "line");
+      const isAnswer = way.startsWith("LINE") || way.startsWith("Discord");
+      const task = isAnswer ? await waitingQuery("可用", 0) : await ready("change", 0);
+      if (way === "採用") await db.query("UPDATE tasks SET suggestions=$2 WHERE id=$1",
+        [task.id, JSON.stringify([{ label: "第一案", summary: "調整欄寬", acceptance: ["可讀取"] }])]);
+      if (way === "重試") {
+        await must(task.id, "approve");
+        await db.query("UPDATE tasks SET status='failed' WHERE id=$1", [task.id]);
+      }
+      const body = await actionBody(task.id);
+      const replies: string[] = [];
+      const answers = answering(task, replies);
+      const decide = () => triage(fresh => [explicitQuery(fresh, { relatedTaskId: way === "判讀併入" ? task.id : null })])
+        .then(() => 200, error => {
+          if (error instanceof AppError && error.statusCode === 409) return 409;
+          throw error;
+        });
+      const isTriage = way.startsWith("判讀");
+      if (isTriage) await send({ text: "測試專案：請補上範例寬度" });
+      const operate = {
+        ...answers, "判讀建立": decide, "判讀併入": decide,
+        "核准": () => post(task, "actions", { ...body, action: "approve" }).then(r => r.statusCode),
+        "採用": () => post(task, "actions", { ...body, action: "adopt", index: 0 }).then(r => r.statusCode),
+        "重試": () => post(task, "actions", { ...body, action: "retry" }).then(r => r.statusCode),
+      }[way];
+      const missing = () => db.transaction(c => markRepoMissing(c, "test/repo", "deleted"));
+      const pair = missingFirst ? [missing, operate] as const : [operate, missing] as const;
+      const results = await atGroup(...pair, () => db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT", [projectId]));
+      if (!isAnswer) expect(results[missingFirst ? 1 : 0]).toBe(missingFirst ? 409 : 200);
+      const saved = (await detail(task.id)).task;
+      expect(saved).toMatchObject({ project_id: null, status: "awaiting_approval", approved_version: null });
+      expect(saved.version).toBeGreaterThan(task.version);
+      expect(await approvals(task.id)).toEqual(held);
+      expect(await db.query("SELECT id FROM audit WHERE kind='repo_missing' AND task_id IS NULL")).toHaveLength(1);
+      expect(await db.query("SELECT id FROM notifications WHERE kind='repo_missing'")).toHaveLength(1);
+      if (isAnswer) {
+        await operate();
+        expect(await db.query("SELECT id FROM audit WHERE kind='question_answered' AND task_id=$1", [task.id])).toHaveLength(missingFirst ? 0 : 1);
+        expect(saved.question).toEqual(missingFirst ? task.question : null);
+        if (!missingFirst) expect(saved.summary).toContain("回答：六月");
+        if (way.endsWith("引用回答")) {
+          const messages = await db.query("SELECT id,text,processed FROM messages WHERE text='六月'");
+          expect(messages).toMatchObject([{ processed: !missingFirst }]);
+          expect(saved.source_ids.includes(String(messages[0].id))).toBe(!missingFirst);
+        }
+        if (way === "Discord 按鈕") expect(replies[0]).toContain(missingFirst ? "更新" : "查詢");
+      }
+      if (isTriage) {
+        expect(await db.query("SELECT processed FROM messages WHERE text='測試專案：請補上範例寬度'")).toEqual([{ processed: !missingFirst }]);
+        expect(await db.query("SELECT id FROM tasks")).toHaveLength(way === "判讀建立" && !missingFirst ? 2 : 1);
+      }
+      expect(await db.query("SELECT id FROM tasks WHERE status='queued'")).toEqual([]);
+    });
+});
+
+describe("追問與追加修改遇到來源撤回或編輯", () => {
+  const changes = ["LINE 撤回", "Discord 刪除", "Discord 編輯"] as const;
+  it.each(changes.flatMap(change => ["追問", "追加修改"].flatMap(way =>
+    [true, false].map(followFirst => ({ change, way, followFirst })))))(
+    "$way、$change，追問或追加先開始 $followFirst", async ({ change, way, followFirst }) => {
+      await start(change === "LINE 撤回" ? "line" : "discord");
+      const parent = await ready(way === "追問" ? "query" : "change", 0);
+      await db.query("UPDATE tasks SET status=$2,answer=$3 WHERE id=$1",
+        [parent.id, way === "追問" ? "answered" : "ready", way === "追問" ? "原回答" : null]);
+      const id = parent.source_ids[0].replace(/^discord:/, "");
+      const revoke = {
+        "LINE 撤回": () => webhook({ type: "unsend", webhookEventId: "withdraw321", unsend: { messageId: id } }),
+        "Discord 刪除": () => ingestDiscord(db, { type: "delete", id, channel }),
+        "Discord 編輯": () => ingestDiscord(db, { type: "update", id, channel, botId, text: "修正後的範例文字", editedAt: "2026-12-01T01:00:00Z" }),
+      }[change];
+      const follow = () => post(parent, "followup", { text: "補充範例內容" }).then(r => r.statusCode);
+      const pair = followFirst ? [follow, revoke] as const : [revoke, follow] as const;
+      const results = await atGroup(...pair, () => db.query("SELECT id FROM tasks WHERE id=$1 FOR UPDATE NOWAIT", [parent.id]));
+      expect(results[followFirst ? 0 : 1]).toBe(200);
+      await revoke();
+      const edited = change === "Discord 編輯";
+      expect(await db.query("SELECT revoked,text FROM messages WHERE id=$1", [parent.source_ids[0]])).toEqual([
+        { revoked: !edited, text: edited ? "修正後的範例文字" : null },
+      ]);
+      const kind = edited ? "message_edit" : "unsend";
+      for (const table of ["audit", "notifications"])
+        expect(await db.query(`SELECT id FROM ${table} WHERE task_id=$1 AND kind=$2`, [parent.id, kind])).toHaveLength(1);
+      const query = way === "追問";
+      const children = await db.query("SELECT id,summary,source_ids,version,approved_version,status,task_project_confirmed(id) AS confirmed FROM tasks WHERE parent_id=$1", [parent.id]);
+      expect(children).toEqual([{ id: expect.any(String), summary: "補充範例內容", source_ids: [], version: 1,
+        status: query ? "queued" : "awaiting_approval", approved_version: query ? 1 : null, confirmed: query }]);
+      expect(await db.query("SELECT id FROM audit WHERE kind='followup' AND task_id=$1", [children[0].id])).toHaveLength(1);
+      expect((await detail(parent.id)).task).toMatchObject({ version: parent.version, answer: query ? "原回答" : null });
+    });
+});
+
 describe("鎖順序：真正的交易同時進行，不會互相卡死或遺失回答", () => {
   const ways = ["LINE 引用回答", "Discord 引用回答"] as const;
   const both = ways.flatMap((way) => (["回答先", "對方先"] as const).map((first) => [way, first] as const));
