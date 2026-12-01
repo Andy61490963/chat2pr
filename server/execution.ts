@@ -168,8 +168,10 @@ export class ValidationPhaseError extends Error {
 }
 
 function transientDatabaseError(error: unknown) {
-  if (!(error instanceof Error) || !("code" in error)) return false;
-  return /^(?:40P01|40001|08[0-9A-Z]{3}|57P0[123]|ECONNRESET|EPIPE)$/.test(String(error.code));
+  if (!(error instanceof Error) || error instanceof ValidationPhaseError) return false;
+  // pg 的連線在查詢中斷開時可能沒有 SQLSTATE。
+  if (error.message === "Connection terminated unexpectedly") return true;
+  return "code" in error && /^(?:40P01|40001|08[0-9A-Z]{3}|57P0[123]|ECONNRESET|ECONNREFUSED|EPIPE)$/.test(String(error.code));
 }
 export function isTransientValidationFailure(error: unknown) {
   if (transientDatabaseError(error)) return true;
