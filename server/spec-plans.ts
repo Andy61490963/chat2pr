@@ -4,7 +4,6 @@ import type {
   DraftStep,
   PlanSelection,
   PlanStatus,
-  PlanTarget,
   SpecPlan,
 } from "../shared/spec-plan.js";
 import type { Project, Task } from "../shared/types.js";
@@ -75,6 +74,7 @@ type Stored = {
   detail: string;
   draft_steps: DraftStep[];
   exclusions: Record<string, string>;
+  erased_risk: boolean;
   prior_risks: Record<string, string[]>;
   work_id: string | null;
 };
@@ -97,14 +97,15 @@ function selectionKey(s: PlanSelection) {
         .join(",");
 }
 function view(p: Stored, input: Inputs, invalidItems: string[]): SpecPlan {
+  const stale = p.status === "stale";
   const invalid = new Set(invalidItems);
   const items = input.items
     .filter((i) => !invalid.has(i.id))
     .map((i) => ({
       ...i,
-      risks: [...new Set([...i.risks, ...(p.prior_risks[i.id] ?? [])])].sort(),
+      risks: [...new Set([...i.risks, ...(stale ? [] : p.prior_risks[i.id] ?? [])])].sort(),
     }));
-  const steps = p.draft_steps.filter(
+  const steps = stale ? [] : p.draft_steps.filter(
     (s) => !s.itemIds.some((id) => invalid.has(id)),
   );
   return {
@@ -115,12 +116,12 @@ function view(p: Stored, input: Inputs, invalidItems: string[]): SpecPlan {
     selection: p.selection,
     version: p.version,
     status: p.status,
-    detail: p.detail,
+    detail: [stale ? "來源或規劃目標已變更，請重新確認。" : p.detail, p.erased_risk ? "先前規劃曾標示風險，原文已隨來源清除，請人工重新確認" : ""].filter(Boolean).join("　"),
     items,
     steps,
     invalidItems,
-    exclusions: p.exclusions,
-    gaps: coverage(items, steps, p.exclusions),
+    exclusions: stale ? {} : p.exclusions,
+    gaps: stale ? [] : coverage(items, steps, p.exclusions),
   };
 }
 
@@ -539,14 +540,14 @@ export class SpecPlans {
   }
   async deliver(task: Task, head: string, raw: unknown) {
     await this.withWork(task, head, async (c, p, input) => {
-      const { steps, risksByItem } = readDraft(raw, input.items, p.prior_risks);
+      const { steps, risksByItem, hasModelRisk } = readDraft(raw, input.items, p.prior_risks);
       const status = coverage(input.items, steps, {}).length
         ? "incomplete"
         : "ready";
 
       await c.query(
-        "UPDATE spec_plans SET version=version+1,status=$2,draft_steps=$3,prior_risks=$4 WHERE id=$1",
-        [p.id, status, JSON.stringify(steps), JSON.stringify(risksByItem)],
+        "UPDATE spec_plans SET version=version+1,status=$2,draft_steps=$3,prior_risks=$4,has_model_risk=has_model_risk OR $5 WHERE id=$1",
+        [p.id, status, JSON.stringify(steps), JSON.stringify(risksByItem), hasModelRisk],
       );
       await c.query(
         "UPDATE tasks SET status='answered',updated_at=now() WHERE id=$1",

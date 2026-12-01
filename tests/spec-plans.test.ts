@@ -607,7 +607,7 @@ it("規劃遵守每日預算，等待時不呼叫模型", async () => {
 });
 
 it.each(["撤回", "到期"])(
-  "%s會清除引用該文件的草稿內容，其他項目的草稿仍在",
+  "任一來源%s會清除整份草稿並保留其他有效原始項目",
   async (kind) => {
     const list = await seed(3),
       p = await start(list.source);
@@ -623,11 +623,8 @@ it.each(["撤回", "到期"])(
       draft_steps: SpecPlan["steps"];
       prior_risks: Record<string, string[]>;
     }>("SELECT draft_steps,prior_risks FROM spec_plans WHERE id=$1", [p.id]);
-    expect(stored.draft_steps.map((s) => s.title)).toEqual(
-      before.steps
-        .filter((s) => !s.sourceIds.includes("extra"))
-        .map((s) => s.title),
-    );
+    expect(stored.draft_steps).toEqual([]);
+    expect((await get(p.id)).items.map(i=>i.id)).toContain(list.items[0].id);
     expect(stored.prior_risks).not.toHaveProperty(list.items[1].id);
     expect((await get(p.id)).status).toBe("stale");
   },

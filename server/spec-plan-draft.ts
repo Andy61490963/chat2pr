@@ -87,6 +87,7 @@ export function readDraft(
     };
   });
   return {
+    hasModelRisk: steps.some(step => step.risks.length > 0),
     risksByItem,
     steps: validated.map((step) => ({
       ...step,

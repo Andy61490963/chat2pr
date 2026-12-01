@@ -851,15 +851,22 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER spec_plan_notice BEFORE INSERT ON notifications FOR EACH ROW EXECUTE FUNCTION skip_spec_plan_notice();
 
+ALTER TABLE spec_plans ADD COLUMN IF NOT EXISTS has_model_risk boolean NOT NULL DEFAULT false;
+ALTER TABLE spec_plans ADD COLUMN IF NOT EXISTS erased_risk boolean NOT NULL DEFAULT false;
 CREATE OR REPLACE FUNCTION erase_plan_source() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE plan_id_to_clear uuid;
 BEGIN
  IF NEW.revoked OR NEW.received_at<=message_retention_cutoff() THEN
-  UPDATE spec_plans p SET
-   draft_steps=(SELECT coalesce(jsonb_agg(step ORDER BY n),'[]') FROM jsonb_array_elements(p.draft_steps) WITH ORDINALITY s(step,n)
-                WHERE NOT (step->'sourceIds' ? NEW.id)),
-   exclusions=p.exclusions-ARRAY(SELECT key FROM jsonb_each(p.snapshot) WHERE value->'sourceIds' ? NEW.id),
-   prior_risks=p.prior_risks-ARRAY(SELECT key FROM jsonb_each(p.snapshot) WHERE value->'sourceIds' ? NEW.id)
-  WHERE p.group_id=NEW.group_id AND EXISTS(SELECT 1 FROM jsonb_each(p.snapshot) WHERE value->'sourceIds' ? NEW.id);
+  FOR plan_id_to_clear IN
+   UPDATE spec_plans p SET status='stale',version=version+1,work_id=NULL,detail='',draft_steps='[]',exclusions='{}',
+    prior_risks='{}',erased_risk=erased_risk OR has_model_risk,has_model_risk=false
+   WHERE p.group_id=NEW.group_id AND p.status<>'discarded' AND EXISTS(SELECT 1 FROM jsonb_each(p.snapshot) WHERE value->'sourceIds' ? NEW.id)
+     AND (p.status<>'stale' OR p.work_id IS NOT NULL OR p.prior_risks<>'{}' OR p.exclusions<>'{}' OR p.draft_steps<>'[]')
+   RETURNING p.id
+  LOOP
+   UPDATE tasks SET status='cancelled',approved_version=NULL,updated_at=now() WHERE spec_plan_id=plan_id_to_clear AND status IN ('queued','budget_wait','running','reviewing','awaiting_approval');
+   DELETE FROM spec_plan_claims WHERE plan_id=plan_id_to_clear;
+  END LOOP;
  END IF;
  RETURN NEW;
 END $$;
