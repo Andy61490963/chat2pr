@@ -54,6 +54,8 @@ import { CopyButton } from "./copy-button";
 import { deliveryNotice, undelivered } from "../../shared/group-delivery.js";
 import {
   followupText,
+  imageBlockerReason,
+  imageBlockerText,
   inboxStatusLabels,
   taskAcceptanceLabels,
   taskClarificationLabels,
@@ -376,6 +378,16 @@ export function TaskReviewPanel({
   const options =
     deciding && t.mode === "change" && !t.question && t.suggestions.length > 0;
   const sensitive = t.risk_reasons.length > 0;
+  const imageBlockers = detail.imageBlockers ?? [];
+  const imagesBlocked = imageBlockers.length > 0;
+  // 用 aria-disabled 保留焦點，鍵盤與讀屏才讀得到停用原因。
+  const imageBlockedId = useId();
+  const imageGate = imagesBlocked
+    ? { "aria-disabled": true, "aria-describedby": imageBlockedId }
+    : {};
+  // 圖片有問題時，唯一的主要動作是結束任務；其他動作仍可用，但都不是下一步。
+  const mainRef = imagesBlocked ? undefined : onPrimaryMount;
+  const mainVariant = imagesBlocked ? "outline" : "default";
   // 排隊原因（PR #42 的任務詳情 queue 欄位）；舊版伺服器沒有這個欄位時不顯示。
   const queue = t.status === "queued" ? (detail.queue ?? null) : null;
   // 建議指向的頁面只給管理者連結；成員進不了那些頁面。
@@ -417,12 +429,14 @@ export function TaskReviewPanel({
   };
   const amendPrimary =
     !canAnswer &&
+    !imagesBlocked &&
     (amendFirst || (deciding && t.missing.length > 0 && !options));
   const assignPrimary =
     inWorkbench &&
     t.status === "awaiting_approval" &&
     !t.project_id &&
-    !canAnswer;
+    !canAnswer &&
+    !imagesBlocked;
   const dockProjectSubmit = assignPrimary && !!actionDock;
   const amendButton = canAmend && (
     <Button
@@ -696,6 +710,7 @@ export function TaskReviewPanel({
             go={admin ? go : undefined}
             sources={detail.sources}
             inWorkbench={inWorkbench}
+            secondary={imagesBlocked}
             onBound={() => setFocusBoundProject(true)}
             onPrimaryMount={
               assignPrimary && !amendPrimary ? onPrimaryMount : undefined
@@ -755,6 +770,21 @@ export function TaskReviewPanel({
       )}
     </>
   );
+  const imageSection = imagesBlocked && (
+    <InlineNotice
+      tone="warn"
+      variant="soft"
+      className="flex gap-2 py-2.5"
+      role="region"
+      aria-label={imageBlockerText.heading}
+    >
+      <AlertCircle aria-hidden className="mt-0.5 size-4 shrink-0" />
+      <div id={imageBlockedId} className="min-w-0 wrap-anywhere">
+        <p className="font-medium">{imageBlockerReason(imageBlockers)}。</p>
+        <p>{imageBlockerText.next}。</p>
+      </div>
+    </InlineNotice>
+  );
   const failureSection = t.last_error && (
     <div
       ref={failureNotice}
@@ -799,15 +829,20 @@ export function TaskReviewPanel({
         busy={busy}
         act={act}
         answer={answer}
+        imagesBlocked={imagesBlocked}
       />
     </>
   );
   const retryButton = (
     <Button
-      ref={fix.kind === "retry" ? onPrimaryMount : undefined}
-      variant={fix.kind === "retry" ? "default" : "outline"}
+      ref={fix.kind === "retry" ? mainRef : undefined}
+      variant={fix.kind === "retry" ? mainVariant : "outline"}
       disabled={busy}
-      onClick={() => void act(t, "retry", {}, "已重新排程")}
+      {...imageGate}
+      className="aria-disabled:opacity-50"
+      onClick={() =>
+        !imagesBlocked && void act(t, "retry", {}, "已重新排程")
+      }
     >
       <RefreshCw /> 重試
     </Button>
@@ -864,6 +899,22 @@ export function TaskReviewPanel({
       />
     </>
   );
+  const endButton = [
+    "awaiting_approval",
+    "failed",
+    "queued",
+    "running",
+    "reviewing",
+    "budget_wait",
+  ].includes(t.status) && (
+    <EndTaskButton
+      task={t}
+      busy={busy}
+      act={act}
+      primary={imagesBlocked}
+      buttonRef={imagesBlocked ? onPrimaryMount : undefined}
+    />
+  );
   const actionBar = (projectSubmit?: ReactNode) => (
     <>
       {(t.status === "awaiting_approval" ||
@@ -876,15 +927,17 @@ export function TaskReviewPanel({
             inWorkbench && "mt-0 bg-surface px-4 py-3 max-lg:grid max-lg:max-h-review-actions max-lg:grid-cols-2 max-lg:gap-2 max-lg:overflow-y-auto max-lg:pb-safe-compact max-lg:[&>button]:h-auto max-lg:[&>button]:min-h-11 max-lg:[&>button]:min-w-0 max-lg:[&>button]:whitespace-normal max-lg:[&>[data-variant=default]]:col-span-full lg:border-t-0 lg:border-b lg:pt-1",
           )}
         >
+          {imagesBlocked && endButton}
           {projectSubmit}
           {canAnswer && (
-            <Button ref={onPrimaryMount} onClick={focusAnswer}>
+            <Button ref={mainRef} variant={mainVariant} onClick={focusAnswer}>
               {taskClarificationLabels.action}
             </Button>
           )}
           {options && (
             <Button
-              ref={onPrimaryMount}
+              ref={mainRef}
+              variant={mainVariant}
               disabled={
                 !inWorkbench &&
                 (busy || sensitive || pick === null || !canConfirm)
@@ -894,9 +947,11 @@ export function TaskReviewPanel({
                   (busy || sensitive || pick === null || !canConfirm)) ||
                 undefined
               }
+              {...imageGate}
               className="aria-disabled:opacity-50"
               title={sensitive ? "涉及敏感範圍，請補充後再核准" : undefined}
               onClick={() =>
+                !imagesBlocked &&
                 !busy &&
                 !sensitive &&
                 canConfirm &&
@@ -917,13 +972,16 @@ export function TaskReviewPanel({
           )}
           {deciding && !canAnswer && !options && !t.missing.length && (
             <Button
-              ref={onPrimaryMount}
+              ref={mainRef}
+              variant={mainVariant}
               disabled={!inWorkbench && (busy || !canConfirm)}
               aria-disabled={
                 (inWorkbench && (busy || !canConfirm)) || undefined
               }
+              {...imageGate}
               className="aria-disabled:opacity-50"
               onClick={() =>
+                !imagesBlocked &&
                 !busy &&
                 canConfirm &&
                 void act(
@@ -945,7 +1003,8 @@ export function TaskReviewPanel({
           {/* 失敗時主按鈕依原因：先修設定的前往頁面、逾時先修改這一題；這兩種重試降為次要。 */}
           {fixTarget && (
             <Button
-              ref={onPrimaryMount}
+              ref={mainRef}
+              variant={mainVariant}
               onClick={() => go(fixTarget, t.project_id)}
             >
               {fixPageLabels[fixTarget]}
@@ -953,7 +1012,8 @@ export function TaskReviewPanel({
           )}
           {reviewFailureFirst && (
             <Button
-              ref={onPrimaryMount}
+              ref={mainRef}
+              variant={mainVariant}
               onClick={() => failureNotice.current?.focus()}
             >
               {inboxStatusLabels.viewFailure}
@@ -961,7 +1021,8 @@ export function TaskReviewPanel({
           )}
           {repairFirst && (
             <Button
-              ref={onPrimaryMount}
+              ref={mainRef}
+              variant={mainVariant}
               disabled={busy}
               onClick={() => void repairBaseline(t)}
             >
@@ -976,18 +1037,15 @@ export function TaskReviewPanel({
           {t.status === "failed" &&
             (!inWorkbench || fix.kind !== "retry") &&
             retryButton}
-          {[
-            "awaiting_approval",
-            "failed",
-            "queued",
-            "running",
-            "reviewing",
-            "budget_wait",
-          ].includes(t.status) && (
-            <EndTaskButton task={t} busy={busy} act={act} />
-          )}
+          {!imagesBlocked && endButton}
           {/* 等待額度會自動繼續：不放「重試」主按鈕；API 模式才給次要的「已提高預算，立即再試」。 */}
-          <BudgetRetry task={t} state={state} busy={busy} act={act} />
+          <BudgetRetry
+            task={t}
+            state={state}
+            busy={busy}
+            act={act}
+            blockedBy={imagesBlocked ? imageBlockedId : undefined}
+          />
           {t.status === "budget_wait" && admin && (
             <Button variant="ghost" size="sm" onClick={() => go("settings")}>
               調整額度設定
@@ -1053,7 +1111,9 @@ export function TaskReviewPanel({
         <>
           <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
             <h3 className="text-sm text-muted-foreground">下一步</h3>
-            <p className="text-base font-semibold">{reviewStatus}</p>
+            <p className="text-base font-semibold">
+              {imagesBlocked ? imageBlockerText.step : reviewStatus}
+            </p>
             {notes.length > 0 && (
               <span className="text-sm text-warn">請確認下列風險與疑點</span>
             )}
@@ -1105,6 +1165,7 @@ export function TaskReviewPanel({
       >
         {inWorkbench && (
           <>
+            {imageSection}
             {riskSection}
             {failureSection}
             {canAnswer && clarificationSection}
@@ -1137,6 +1198,7 @@ export function TaskReviewPanel({
             {stationTrack}
           </>
         )}
+        {!inWorkbench && imageSection}
         {hasPrResult && (
           <section className="flex flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">

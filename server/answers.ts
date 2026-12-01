@@ -8,6 +8,7 @@ import {
 } from "./policy.js";
 import { notifyGroup, type QuickReply } from "./group-replies.js";
 import { approvalNotice, saveProjectConfirmation } from "./project-routing.js";
+import { imageBlockersFor } from "./image-context.js";
 import { withAssumptions } from "../shared/clarification.js";
 import type { Task } from "../shared/types.js";
 import { asksForSchedule, parseSchedule } from "../shared/checks.js";
@@ -170,13 +171,16 @@ export async function applyAnswer(
     task.mode === "query" && !task.check_draft && asksForSchedule(question.text)
       ? parseSchedule(text)
       : null;
-  const auto =
+  const ready =
     task.mode === "query" &&
     !missing.length &&
     !risks.length &&
     !!task.project_id &&
     !!task.target_branch &&
     (byMember || task.project_routing?.status === "clear");
+  // 回答不會增加圖片；先檢查，再用一次更新同時存下回答與狀態。
+  const blockers = ready ? await imageBlockersFor(c, task) : undefined;
+  const auto = blockers?.length === 0;
   const t = (
     await c.query<Task>(
       `UPDATE tasks SET summary=$3,missing=$4,risk_reasons=$5,question=NULL,suggestions='[]',version=version+1,
@@ -221,7 +225,7 @@ export async function applyAnswer(
       byMember ? "manual" : "evidence",
       byMember ? actor : "延續已確認的專案",
     );
-  else await approvalNotice(c, t);
+  else await approvalNotice(c, t, true, blockers);
   return t;
 }
 

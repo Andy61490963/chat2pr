@@ -4,6 +4,7 @@ import type { Task } from "../../shared/types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Label, Textarea } from "@/components/ui/form-controls";
+import { imageBlockerText } from "../../shared/status-glossary.js";
 import { useUnsaved } from "./unsaved";
 import type { Act } from "./shared";
 
@@ -14,6 +15,7 @@ export function TaskClarification({
   busy,
   act,
   answer,
+  imagesBlocked,
 }: {
   task: Task;
   editable: boolean;
@@ -22,6 +24,8 @@ export function TaskClarification({
   act: Act;
   /** 直接回答補問；系統把回答併進需求。成功才回傳 true，失敗時保留輸入。 */
   answer: (task: Task, text: string) => Promise<boolean>;
+  /** 圖片問題還在時，回答不會讓任務開始執行。 */
+  imagesBlocked: boolean;
 }) {
   const [reply, setReply] = useState("");
   useUnsaved("task-answer", reply.trim().length > 0);
@@ -90,13 +94,15 @@ export function TaskClarification({
                 onChange={(e) => setReply(e.target.value)}
               />
               <p className="text-xs text-muted-foreground">
-                系統會把回答併進需求。查詢會直接繼續；修改需求會再請管理者確認。群組成員也可以在
-                LINE「回覆」機器人的提問來回答。
+                {imagesBlocked
+                  ? imageBlockerText.answer
+                  : "系統會把回答併進需求。查詢會直接繼續；修改需求會再請管理者確認。群組成員也可以在 LINE「回覆」機器人的提問來回答。"}
               </p>
               <Toolbar>
                 <Button
                   type="submit"
                   size="sm"
+                  variant={imagesBlocked ? "outline" : "default"}
                   disabled={busy || !reply.trim()}
                 >
                   送出回答

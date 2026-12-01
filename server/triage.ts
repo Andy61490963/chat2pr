@@ -64,6 +64,7 @@ import {
   imageHash,
   imageLimits,
   saveImageObservations,
+  queueIfImagesUsable,
   saveTaskImageRefs,
   type ImageObservationDraft,
 } from "./image-context.js";
@@ -1897,7 +1898,7 @@ export class Triage {
             !merged;
           const t = (
             await c.query(
-              "UPDATE tasks SET title=$2,summary=$3,acceptance=$4,missing=$5,risk_reasons=$6,suggestions=$7,project_id=$8,source_ids=ARRAY(SELECT DISTINCT unnest(source_ids||$9::text[])),version=version+1,approved_version=CASE WHEN $10 THEN NULL ELSE version+1 END,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,status=CASE WHEN $10 THEN 'awaiting_approval' ELSE 'queued' END,question=$11,assumptions=$12,updated_at=now() WHERE id=$1 AND status='awaiting_approval' RETURNING *",
+              "UPDATE tasks SET title=$2,summary=$3,acceptance=$4,missing=$5,risk_reasons=$6,suggestions=$7,project_id=$8,source_ids=ARRAY(SELECT DISTINCT unnest(source_ids||$9::text[])),version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,question=$10,assumptions=$11,updated_at=now() WHERE id=$1 AND status='awaiting_approval' RETURNING *",
               [
                 related.id,
                 d.title || related.title,
@@ -1908,7 +1909,6 @@ export class Triage {
                 JSON.stringify(hold ? d.suggestions : []),
                 merged,
                 d.sourceIds,
-                hold,
                 JSON.stringify(d.question),
                 JSON.stringify(d.assumptions),
               ],
@@ -1929,7 +1929,11 @@ export class Triage {
           t.target_branch = branch.name;
           t.branch_selection = branch.selection;
           t.mode = d.taskType ?? "change";
-          if (!hold)
+          // 內容與這次新增的圖片引用都存好後才檢查，通過才排程；否則維持待確認。
+          await saveTaskImageRefs(c, t, messages);
+          const blockers = hold ? undefined : await queueIfImagesUsable(c, t);
+          const held = blockers?.length !== 0;
+          if (!held)
             await saveProjectConfirmation(c, t, "evidence", "系統證據檢查");
           await c.query(
             "INSERT INTO task_versions(task_id,version,summary,acceptance,approved_by) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
@@ -1938,15 +1942,14 @@ export class Triage {
               t.version,
               t.summary,
               JSON.stringify(t.acceptance),
-              hold ? null : "系統規則",
+              held ? null : "系統規則",
             ],
           );
           await recordContextEvidence(c, t.id, "triage-selected", documents.filter(doc => !related.source_ids.includes(doc.source_id)));
-          await saveTaskImageRefs(c, t, messages);
           await this.db.audit(
             t.id,
             "merged",
-            `已併入群組補充訊息，存成需求版本 ${t.version}${hold ? "，等待審核" : "，需求已明確並自動排程"}`,
+            `已併入群組補充訊息，存成需求版本 ${t.version}${held ? "，等待審核" : "，需求已明確並自動排程"}`,
             c,
           );
           reviewedTasks.add(t.id);
@@ -1961,9 +1964,9 @@ export class Triage {
             ...(d.contextSourceIds ?? []),
             ...(d.imageSourceIds ?? []),
           ]);
-          if (hold) await approvalNotice(c, t);
+          if (held) await approvalNotice(c, t, true, blockers);
           // 缺一件事時直接在群組問，成員回覆那則訊息就是回答。
-          if (hold && t.question) await askInGroup(c, t);
+          if (held && t.question) await askInGroup(c, t);
           continue;
         }
         const manual =
@@ -1980,7 +1983,7 @@ export class Triage {
         const key = `${group.id}:${[...d.sourceIds].sort().join(",")}:${d.title}`;
         const t = (
           await c.query(
-            "INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,approved_version,parent_id,dedupe_key,suggestions,mode,question,assumptions,check_draft,discord_thread_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) ON CONFLICT(dedupe_key) DO NOTHING RETURNING *",
+            "INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,parent_id,dedupe_key,suggestions,mode,question,assumptions,check_draft,discord_thread_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'awaiting_approval',$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT(dedupe_key) DO NOTHING RETURNING *",
             [
               projectId,
               group.id,
@@ -1990,8 +1993,6 @@ export class Triage {
               JSON.stringify(risk ? [risk] : []),
               JSON.stringify(missing),
               d.sourceIds,
-              manual ? "awaiting_approval" : "queued",
-              manual ? null : 1,
               related?.id ?? null,
               key,
               JSON.stringify(manual ? d.suggestions : []),
@@ -2019,7 +2020,11 @@ export class Triage {
           t.project_routing = routing;
           t.target_branch = branch.name;
           t.branch_selection = branch.selection;
-          if (!manual)
+          // 圖片引用存好後才檢查，通過才排程；否則維持待確認。
+          await saveTaskImageRefs(c, t, messages);
+          const blockers = manual ? undefined : await queueIfImagesUsable(c, t);
+          const held = blockers?.length !== 0;
+          if (!held)
             await saveProjectConfirmation(c, t, "evidence", "系統證據檢查");
           reviewedTasks.add(t.id);
           if (adjustments.get(d)?.length)
@@ -2038,7 +2043,7 @@ export class Triage {
             "triage",
             !projectId
               ? "AI 無法判斷要修改哪個專案，請指定專案"
-              : manual
+              : held
                 ? "需求需要人工審核"
                 : "需求明確且通過風險規則，已自動排程",
             c,
@@ -2056,13 +2061,12 @@ export class Triage {
               t.id,
               t.summary,
               JSON.stringify(t.acceptance),
-              manual ? null : "系統規則",
+              held ? null : "系統規則",
             ],
           );
           await recordContextEvidence(c, t.id, "triage-selected", documents);
-          await saveTaskImageRefs(c, t, messages);
-          if (manual) await approvalNotice(c, t);
-          if (manual && t.question) await askInGroup(c, t);
+          if (held) await approvalNotice(c, t, true, blockers);
+          if (held && t.question) await askInGroup(c, t);
         }
       }
       for (const [root, items] of lists)

@@ -1,4 +1,4 @@
-import type { TaskStatus, Project, Group } from "./types.js";
+import type { TaskStatus, Project, Group, ImageBlocker } from "./types.js";
 
 export const memberRoleLabels = {
   admin: "管理者",
@@ -214,6 +214,34 @@ export const taskAcceptanceLabels = {
   uncovered: (scope: string) => `未涵蓋的範圍：${scope}`,
   unknownScope: "請查看執行紀錄確認細項。",
 } as const;
+
+const imageResend =
+  "重新送出完整文字和最多 6 張圖片（合計 30 MB 以內）；需要更多圖片時，請拆成獨立需求";
+export const imageBlockerText = {
+  heading: "圖片問題",
+  step: "結束這題並重新送出",
+  /** 補圖、修改或重試都不會移除原本的圖片來源，只能另開需求。 */
+  next: `請先結束這題，再請成員${imageResend}`,
+  nextInGroup: `請先在看板結束這題（可請管理者協助），再${imageResend}`,
+  answer: "回答會保存在這題，但圖片問題還在，這題不會開始執行。",
+} as const;
+
+const imageBlockerReasonOf = (blocker: ImageBlocker) => {
+  switch (blocker.kind) {
+    case "unbound":
+      return `有 ${blocker.count} 張圖片沒有交給 AI`;
+    case "invalid":
+      return `有 ${blocker.count} 張圖片不能使用（${blocker.reasons.join("、")}）`;
+    case "limit":
+      return `這題用了 ${blocker.count} 張圖片，超過單次 6 張或合計 30 MB 的上限`;
+  }
+};
+export const imageBlockerReason = (blockers: readonly ImageBlocker[]) =>
+  blockers.map(imageBlockerReasonOf).join("；");
+
+/** 核准前的 409、待確認通知與看板共用同一段文字。 */
+export const imageBlockedText = (blockers: readonly ImageBlocker[]) =>
+  `${imageBlockerReason(blockers)}。${imageBlockerText.next}。`;
 
 export const activityStatusLabels = {
   scheduled: "已自動排程",

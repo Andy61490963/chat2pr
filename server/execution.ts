@@ -32,6 +32,8 @@ import { Budget } from "./budget.js";
 import { Retrieval } from "./retrieval.js";
 import {
   getTaskImages,
+  ImagesBlocked,
+  imagesReadyToStart,
   validateTaskImages,
   validateTaskSources,
 } from "./image-context.js";
@@ -53,6 +55,7 @@ import {
   timeoutPlain,
   failureNotice,
   groupFailureText,
+  imageFailure,
   keyErrorLines,
   reportTailMark,
 } from "./failure.js";
@@ -1028,6 +1031,8 @@ export class Execution {
     let locked = false,
       reservation: string | undefined,
       runId: string | undefined,
+      // 還沒建立執行紀錄就檢查圖片時的需求版本；只有這一版可以從排隊改成失敗。
+      unstarted: number | undefined,
       monitor: NodeJS.Timeout | undefined;
     // 監看計時器發現該停止的原因（暫停、設定變更、逾時…）；執行器之後只會回「工作已取消」。
     let stopReason: unknown, checkStop: (() => Promise<void>) | undefined;
@@ -1211,6 +1216,11 @@ export class Execution {
         await this.tellQueued(task, limit);
         return;
       }
+      // 排隊或等待額度期間圖片可能到期；先擋下，不占執行次數與預算。執行中的檢查仍是最後防線。
+      // 群組可能在上面查 PR 的期間停用；只有這個原因時留在佇列，啟用後再派工。
+      unstarted = task.version;
+      if (!(await imagesReadyToStart(this.db, task.id, task.version))) return;
+      unstarted = undefined;
       const hold = async (e: AppError) => {
         const retained = await this.db.query(
           `UPDATE tasks SET status='budget_wait',last_error=$2,updated_at=now() WHERE id=$1 AND status='queued' AND version=$3 AND approved_version=$3
@@ -2415,6 +2425,7 @@ ${querySummary(answer)}`,
         );
         if (stopReason) cause = stopReason;
       }
+      const images = cause instanceof ImagesBlocked ? cause : undefined;
       const raw = cause instanceof Error ? cause.message : String(cause);
       const where = phaseLabels[currentPhase] ?? currentPhase;
       // 執行紀錄保留完整的原始錯誤（含輸出與堆疊）供除錯；不顯示 "Error:" 等程式前綴。
@@ -2464,15 +2475,17 @@ ${querySummary(answer)}`,
         ? inference.failure.kind === "phase_deadline"
         : classifyFailure(raw).plain === timeoutPlain;
       const kept = timedOut ? pending : undefined;
-      const failure = classifyFailure(
-        kept
-          ? `${kept.next === "repair" ? "修改與審查意見已保留" : "修改已保留"}，${raw}`
-          : raw,
-        currentPhase,
-        "task",
-        failureProject,
-        inference.failure,
-      );
+      const failure = images
+        ? imageFailure(images.blockers)
+        : classifyFailure(
+            kept
+              ? `${kept.next === "repair" ? "修改與審查意見已保留" : "修改已保留"}，${raw}`
+              : raw,
+            currentPhase,
+            "task",
+            failureProject,
+            inference.failure,
+          );
       // 逾時要說出時間花在哪個階段，管理者才知道該縮小哪一部分（#256）。
       const longest = timedOut ? await this.longestPhase(runId) : "";
       if (longest)
@@ -2548,11 +2561,13 @@ ${querySummary(answer)}`,
         if (requeued) return;
       }
       // 安裝依賴在同一次執行內已重試過一次（install_retry）。
-      const retried = used || Number(resumedBefore || /^安裝失敗：/.test(raw));
+      const retried = images
+        ? 0
+        : used || Number(resumedBefore || /^安裝失敗：/.test(raw));
       const summary = failureNotice(failure, retried, where);
       const failed = await this.db.query(
-        "UPDATE tasks SET status='failed',last_error=$2,updated_at=now() WHERE id=$1 AND status IN ('running','reviewing') RETURNING id",
-        [taskId, summary],
+        "UPDATE tasks SET status='failed',last_error=$2,updated_at=now() WHERE id=$1 AND (status IN ('running','reviewing') OR (status='queued' AND version=$3 AND approved_version=$3)) RETURNING id",
+        [taskId, summary, images ? (unstarted ?? null) : null],
       );
       // 任務沒有真的轉為失敗（仍在排隊、已被取消等）時不記錄也不通知，
       // 避免每輪重派都寫一筆動態、推播一次；錯誤仍寫到服務日誌。
@@ -2561,10 +2576,20 @@ ${querySummary(answer)}`,
         return;
       }
       await this.db.audit(taskId, "error", summary);
+      // 沒有執行紀錄時，用剛寫入的失敗稽核當鍵：每次失敗各通知一次，同一次不會重送。
+      const failureKey = `failed:${
+        runId ??
+        (
+          await this.db.one<{ id: string }>(
+            "SELECT $1::text||':'||max(id) AS id FROM audit WHERE task_id=$1::uuid AND kind='error'",
+            [taskId],
+          )
+        ).id
+      }`;
       await this.line.notify(
         taskId,
         "failed",
-        `failed:${runId ?? taskId}`,
+        failureKey,
         `工作需要處理：${clip(summary, 240)}`,
       );
       // 每次失敗各一則（鍵含這次執行）：重試或自動接續後又失敗時，群組最後看到的不會停在「系統會自動接續」。
@@ -2573,7 +2598,7 @@ ${querySummary(answer)}`,
         this.db,
         taskId,
         "failed",
-        `failed:${runId ?? taskId}`,
+        failureKey,
         groupFailureText(failure, retried),
       );
     } finally {

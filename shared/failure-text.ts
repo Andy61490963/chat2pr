@@ -18,7 +18,7 @@ import { reservedQuotaHold } from "./subscription-quota.js";
  */
 
 export type FailureCategory =
-  "transient" | "environment" | "project" | "config" | "system";
+  "transient" | "environment" | "project" | "config" | "request" | "system";
 
 /** 與 `server/failure.ts` 的 `categoryLabels` 相同。 */
 export const failureLabels: Record<FailureCategory, string> = {
@@ -26,6 +26,7 @@ export const failureLabels: Record<FailureCategory, string> = {
   environment: "環境問題",
   project: "專案問題",
   config: "設定問題",
+  request: "需求問題",
   system: "系統問題",
 };
 
@@ -94,7 +95,8 @@ export function failureBrief(lastError: string | null | undefined) {
  * 暫時性問題與系統問題（含無法解析）重試合理，維持「重試」為主按鈕。
  */
 export const fixFirst = (category: FailureCategory | undefined) =>
-  category === "config" || category === "environment" || category === "project";
+  category === "config" || category === "environment" || category === "project" ||
+  category === "request";
 
 /** 看板上可以直接前往的頁面。 */
 export type FixPage = "projects" | "settings" | "system" | "groups";

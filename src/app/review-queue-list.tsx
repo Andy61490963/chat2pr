@@ -34,8 +34,8 @@ export function quickApproval(task: Task | undefined, state: State, admin: boole
 
 export type QuickApproval = NonNullable<ReturnType<typeof quickApproval>>;
 
-export function matchesApproval(expected: QuickApproval, { task, projectReview }: Detail) {
-  return simpleChange(task) && task.id === expected.task.id &&
+export function matchesApproval(expected: QuickApproval, { task, projectReview, imageBlockers }: Detail) {
+  return !imageBlockers?.length && simpleChange(task) && task.id === expected.task.id &&
     task.version === expected.task.version && task.group_id === expected.task.group_id &&
     task.project_id === expected.body.project_id && task.target_branch === expected.body.target_branch &&
     projectReview?.config_version === expected.body.config_version &&

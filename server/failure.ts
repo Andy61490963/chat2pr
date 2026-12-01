@@ -1,5 +1,7 @@
 import { validateLabel } from "../shared/project-setup.js";
 import { baselineFailurePlain } from "../shared/failure-text.js";
+import { imageBlockerReason, imageBlockerText } from "../shared/status-glossary.js";
+import type { ImageBlocker } from "../shared/types.js";
 import { upstreamFailureCategory, upstreamFailureText, type UpstreamFailure } from "../shared/upstream-failure.js";
 import { redact } from "./policy.js";
 import { clip } from "./pr-body.js";
@@ -11,13 +13,14 @@ import { clip } from "./pr-body.js";
  * 看板摘要、管理者通知與群組訊息一律用這裡整理過的分類、說明與建議處理。
  */
 export type FailureCategory =
-  "transient" | "environment" | "project" | "config" | "system";
+  "transient" | "environment" | "project" | "config" | "request" | "system";
 
 export const categoryLabels: Record<FailureCategory, string> = {
   transient: "暫時性問題",
   environment: "環境問題",
   project: "專案問題",
   config: "設定問題",
+  request: "需求問題",
   system: "系統問題",
 };
 
@@ -86,6 +89,7 @@ const validationDefaults: Record<FailureCategory, Advice> = {
     `確認工作映像有需要的工具，或在專案頁進階設定改安裝指令、映像後${verify}`,
   project: "修好儲存庫的建置或測試，或在進階設定調整測試指令後重新驗證",
   config: (verify) => `依錯誤重點補上設定或權限後，在專案頁${verify}`,
+  request: "依說明處理需求",
   system: (verify) => `稍後在專案頁${verify}；仍發生時回報給維護者`,
 };
 const matches = (pattern: RegExp) => (body: string) => pattern.test(body);
@@ -487,6 +491,17 @@ export function classifyFailure(
   };
 }
 
+/** 核准後圖片才失效：說明與核准前的 409 相同。重試也會被擋下，所以不建議重試。 */
+export function imageFailure(blockers: ImageBlocker[]): FailureExplanation {
+  return {
+    category: "request",
+    plain: imageBlockerReason(blockers),
+    action: imageBlockerText.next,
+    group: `${imageBlockerText.nextInGroup}。`,
+    detail: "",
+  };
+}
+
 function retryCountText(count: number) {
   return count === 1 ? "一次" : count === 2 ? "兩次" : `${count} 次`;
 }
@@ -513,5 +528,9 @@ export function failureNotice(
  */
 export function groupFailureText(failure: FailureExplanation, retryCount = 0) {
   const again = retryCount ? `系統已自動重試${retryCountText(retryCount)}，仍未成功。` : "";
-  return `這則需求處理時遇到${categoryLabels[failure.category]}：${failure.plain}。${again}${failure.group}${failure.groupDetail ? `\n${failure.groupDetail}` : ""}`;
+  const lead =
+    failure.category === "request"
+      ? "這則需求目前不能處理"
+      : `這則需求處理時遇到${categoryLabels[failure.category]}`;
+  return `${lead}：${failure.plain}。${again}${failure.group}${failure.groupDetail ? `\n${failure.groupDetail}` : ""}`;
 }
