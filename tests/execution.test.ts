@@ -1308,6 +1308,20 @@ it.each(["失敗", "補問"])("驗證途中原儲存庫遺失後馬上接回，�
   expect(await db.query("SELECT id FROM notifications WHERE kind='repo_found'")).toHaveLength(1);
   expect(await db.query("SELECT id FROM notifications WHERE kind='project_input'")).toHaveLength(0);
 });
+it("驗證期間遺失後接回原本停用的儲存庫，先前的成功結果不能重新啟用它", async () => {
+  const s = await scenario();
+  await db.query("UPDATE projects SET enabled=false");
+  const original = await db.one<Project>("SELECT * FROM projects");
+  s.github.archive = async () => {
+    await syncProjectRepos(db, { locateRepo: async () => null });
+    await syncProjectRepos(db, { locateRepo: async () => ({ id: 17, full_name: original.repo }) });
+    return new Blob(["archive"]).stream();
+  };
+  await expect(s.execution.validate(original)).rejects.toMatchObject({ statusCode: 409 });
+  expect(await db.one("SELECT enabled,repo_missing_at,validation_error FROM projects"))
+    .toEqual({ enabled: false, repo_missing_at: null, validation_error: null });
+  expect(await db.query("SELECT id FROM tasks WHERE approved_version IS NOT NULL")).toHaveLength(0);
+});
 it("沒有測試命令時驗證失敗、停用專案並依儲存庫建議命令", async () => {
   const s = await scenario();
   await db.query("UPDATE projects SET test_command=''");
