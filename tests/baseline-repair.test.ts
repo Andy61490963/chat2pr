@@ -49,7 +49,7 @@ async function autoScenario(
     resumable?: boolean;
     phaseStarted?: (phase: string, timeoutMs: number) => void;
     reviewObservation?: (observation: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string; evidenceRequest?: string };
-    review?: { passed: boolean; findings: string[]; notes?: string[]; blocker?: string; evidenceBasis?: string };
+    review?: { passed?: boolean; findings: string[]; notes?: string[]; blocker?: string; evidenceBasis?: string };
   } = {},
 ) {
   const projectId = await fixture();
@@ -381,6 +381,13 @@ it.each([
   await run.execution.execute(run.task.id);
   expect(run.counts()).toMatchObject({ published: 0, coded: 1 });
   expect((await run.reload()).last_error).toContain(reason);
+});
+
+it("審查未提供通過或退回判決時，即使問題清單空白仍保留候選且不發布", async () => {
+  const run = await autoScenario([ok, ok, ok], { review: { findings: [] } });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({ published: 0, coded: 1 });
+  expect((await run.reload()).last_error).toContain("審查沒有回傳有效判決");
 });
 
 it("基底驗證失敗：看板與群組列出失敗的測試名稱與錯誤訊息，不再只有統計數字", async () => {
