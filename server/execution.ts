@@ -2273,10 +2273,12 @@ ${querySummary(answer)}`,
             });
           }
           const verdict = reviewVerdict(result);
-          reviewNotes = verdict.notes;
+          reviewNotes = result.evidenceBasis === "commandPair" && verdict.passed
+            ? [...new Set(["未取得逐項報告，略過項目是否相同仍待人工確認", ...verdict.notes])]
+            : verdict.notes;
           const note = verdict.passed
-            ? verdict.notes.length
-              ? `獨立審查通過；待人工確認：${redact(verdict.notes.join("；")).slice(0, 700)}`
+            ? reviewNotes.length
+              ? `獨立審查通過；待人工確認：${redact(reviewNotes.join("；")).slice(0, 700)}`
               : "獨立審查通過"
             : redact(verdict.findings.join("；")).slice(0, 800);
           await this.db.query(
