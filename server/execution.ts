@@ -1,4 +1,5 @@
 import { taskDocuments } from "./chat-document.js";
+import { comparisonConclusion, unsupportedComparison } from "./test-comparison.js";
 import { validateLabel } from "../shared/project-setup.js";
 import { reservedQuotaHold } from "../shared/subscription-quota.js";
 import { projectQuotaWaitPrefix } from "../shared/status-glossary.js";
@@ -2187,20 +2188,16 @@ ${querySummary(answer)}`,
               review: true,
               testReport: report,
               testObservation: project.test_command.trim() ? {
+                runId, projectId: project.id, configVersion: project.config_version,
+                environment: { network: s.container_network, fullAccess: full, providedSnapshot: hasSnapshot },
                 baseSha: task.base_sha,
                 candidateDigest: createHash("sha256").update(candidateKey(files)).digest("hex"),
                 commandDigest: createHash("sha256").update(testCommand).digest("hex"),
                 configuredImage: project.image,
                 baselineImageId,
                 candidateImageId: test.imageId ?? null,
-                conclusion: setup?.plan.verification === "tests" && baselineExitCode === 0 && test.exitCode === 0 &&
-                  baselineImageId && /^sha256:[0-9a-f]{64}$/.test(baselineImageId) && test.imageId === baselineImageId &&
-                  Array.isArray(changes.manifest) && changes.manifest.length === files.length && files.length > 0 &&
-                  files.every((file, index) => {
-                    const entry = changes.manifest[index];
-                    return entry?.path === file.path && entry.before === null && entry.after?.mode === "100644" &&
-                      /^(?:docs\/(?!.*(?:^|\/)AGENTS\.md$).+\.md|tests?\/.+Tests?\.cs)$/i.test(file.path);
-                  }) ? "沒有觀察到既有測試由通過變成失敗" : null,
+                conclusion: comparisonConclusion(setup?.plan.verification === "tests", baselineExitCode, test.exitCode,
+                  baselineImageId, test.imageId, files, changes.manifest),
                 limitation: "僅比對同次執行的命令退出碼；仍須逐檔審查新增內容沒有改變測試選取或執行。未取得逐項報告，不證明略過項目相同。",
                 baselineExitCode,
                 candidateExitCode: test.exitCode,
@@ -2245,12 +2242,14 @@ ${querySummary(answer)}`,
               result = await reviewCandidate({ exitCode: replay.exitCode, imageId: replay.imageId });
             }
           }
-          if (result?.blocker === "evidence" || result?.blocker === "environment") {
-            const reason = result.blocker === "evidence" ? "缺少可信測試證據" : "目前環境無法驗證必要條件";
-            const next = result.blocker === "evidence" ? "請依缺少的項目核對測試設定或提供可由系統取得的報告；原樣重跑不能補足這份證據" : "請管理者確認必要的測試環境後重試";
-            const detail = reviewVerdict(result).findings.join("；");
+          const unsupported = result?.passed === true ? unsupportedComparison(result.evidenceBasis,
+            reviewInput.job.testObservation?.conclusion, [task.title, task.summary, ...task.acceptance]) : null;
+          if (result?.blocker === "evidence" || unsupported) {
+            const reason = "缺少可信測試證據";
+            const next = "請依缺少的項目核對測試設定或提供可由系統取得的報告；原樣重跑不能補足這份證據";
+            const detail = unsupported ?? reviewVerdict(result).findings.join("；");
             throw new ReviewBlocked({
-              category: result.blocker === "evidence" ? "system" : "environment",
+              category: "system",
               plain: `${reason}；修改已保留，未發布`, action: next,
               group: `${reason}，請管理者確認後接續驗證`, detail: keyErrorLines(redact(detail), 3, 800),
             });

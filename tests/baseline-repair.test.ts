@@ -303,7 +303,7 @@ it.each(["外部資料庫", "IIS", "實體設備", "三十四項略過的逐項�
 });
 
 it.each([
-  ["environment", true, "目前環境無法驗證必要條件"],
+  ["environment", true, "審查結果與阻擋原因不一致"],
   ["none", false, "審查結果與阻擋原因不一致"],
   ["change", false, "審查結果與阻擋原因不一致"],
 ] as const)("必要環境不足或互相矛盾的判決不發布（%s）", async (blocker, passed, reason) => {
