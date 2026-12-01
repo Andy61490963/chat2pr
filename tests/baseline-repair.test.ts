@@ -248,6 +248,24 @@ it("審查指出缺少可信基底證據時，不發布也不花掉程式修復�
   expect((await run.reload()).last_error).toContain("缺少可信測試證據");
 });
 
+it("隔離環境的審查可要求可信複驗，不把必須人工驗證的條件列為阻擋類型", async () => {
+  const modulePath = "../worker/review-prompt.mjs";
+  const { reviewSchema, reviewPrompt } = await import(modulePath);
+  expect(reviewSchema.properties.blocker.enum).toEqual(["none", "change", "evidence"]);
+  expect(reviewSchema.properties.evidenceRequest.enum).toContain("candidateReplay");
+  const prompt = reviewPrompt({ open: false }, { complete: true, manifestPath: "/example/manifest.json" });
+  expect(prompt).not.toContain("填 environment");
+});
+
+it.each(["外部資料庫", "IIS", "實體設備", "三十四項略過的逐項狀態"])("隔離環境無法確認%s時保留在待人工確認，不終止發布", async condition => {
+  const note = `${condition}需人工核對`;
+  const run = await autoScenario([ok, ok, ok], { review: { blocker: "none", passed: true, findings: [], notes: [note] } });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({ coded: 1, published: 1 });
+  const task = await db.one<{ review_note: string }>("SELECT review_note FROM tasks WHERE id=$1", [run.task.id]);
+  expect(task.review_note).toContain(note);
+});
+
 it.each([
   ["environment", true, "目前環境無法驗證必要條件"],
   ["none", false, "審查結果與阻擋原因不一致"],
