@@ -427,6 +427,25 @@ it("核對候選後不足一秒時不耗用尚未開始的補證", async () => {
   } finally { clock.mockRestore(); }
 });
 
+it("補證登記提交時才跨過期限，沒有派給執行器就保留補證次數", async () => {
+  const start = Date.now();
+  let elapsed = 0;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => start + elapsed);
+  const audit = db.audit.bind(db);
+  const register = vi.spyOn(db, "audit").mockImplementation(async (...args) => {
+    await audit(...args);
+    if (args[1] === "candidate_replay") elapsed += 30 * 60_000;
+  });
+  try {
+    const run = await autoScenario([ok,ok,ok], { additions:["docs/example.md"],
+      review: {passed:false,blocker:"evidence",evidenceBasis:"none",evidenceRequest:"candidateReplay",findings:["需要複驗"],notes:[]},
+    });
+    await run.execution.execute(run.task.id);
+    expect(run.counts()).toMatchObject({coded:1,testCalls:3,published:0});
+    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='candidate_replay'", [run.task.id])).toHaveLength(0);
+  } finally { register.mockRestore(); clock.mockRestore(); }
+});
+
 it.each([false, true])("固定時鐘記錄安裝、基底、修改、測試及審查的剩餘時間（需要補證：%s）", async replayNeeded => {
   let elapsed = 0, tracking = false, reviews = 0;
   const start = Date.now();
