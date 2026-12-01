@@ -124,6 +124,34 @@ it("管理者補建對話、任務、記憶與結果索引可重跑；版本變�
     await api.close();
   }
 });
+it("第二筆向量無法保存時，第一筆已完成，其餘工作可在下一批完成", async () => {
+  await fixture();
+  await turnOn();
+  await msg("sample1", "第一筆");
+  await msg("sample2", "第二筆");
+  const invalid = new Retrieval(db, { embed: async () => [Array(1024).fill(1), [1]] });
+  await expect(invalid.indexBatch()).rejects.toThrow();
+  expect(await db.query("SELECT ref_id FROM embeddings ORDER BY ref_id")).toEqual([{ ref_id: "sample1" }]);
+  expect(await db.query("SELECT ref_id FROM rag_pending")).toEqual([{ ref_id: "sample2" }]);
+  const valid = new Retrieval(db, model());
+  expect(await valid.indexBatch()).toBe(1);
+  expect(await valid.indexBatch()).toBe(0);
+  expect(await db.query("SELECT ref_id FROM embeddings ORDER BY ref_id")).toEqual([{ ref_id: "sample1" }, { ref_id: "sample2" }]);
+});
+it("推論期間訊息換群組，即使票號相同也須重讀來源才建立索引", async () => {
+  await fixture();
+  await turnOn();
+  await db.query("INSERT INTO groups(id,name) VALUES('sample-b','範例乙')");
+  await msg("sample1", "範例摘要");
+  const moved = new Retrieval(db, { embed: async texts => {
+    await db.query("UPDATE messages SET group_id='sample-b' WHERE id='sample1'");
+    return model().embed(texts);
+  } });
+  await moved.indexBatch();
+  expect(await db.query("SELECT id FROM embeddings")).toHaveLength(0);
+  expect(await new Retrieval(db, model()).indexBatch()).toBe(1);
+  expect(await db.query("SELECT group_id FROM embeddings")).toEqual([{ group_id: "sample-b" }]);
+});
 it("撤回不會讓推論中的舊版本復活；保存期縮短時立即停止讀取，清理後刪除向量", async () => {
   const p = await fixture();
   await turnOn();
