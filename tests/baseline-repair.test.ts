@@ -13,6 +13,7 @@ import { subscriptionGateName } from "../server/subscription-gate.js";
 import type { Project, Task } from "../shared/types.js";
 import { parseFailure } from "../shared/failure-text.js";
 import { createBaselineRepair } from "../server/baseline.js";
+import { AppError } from "../server/policy.js";
 import { buildApp } from "../server/app.js";
 import { dashboardAction, session } from "./helpers.js";
 
@@ -400,6 +401,21 @@ it.each([500, 120000])("補證剩餘 %i 毫秒時，不啟動超出剩餘時間�
   } finally { clock.mockRestore(); }
 });
 
+it("核對候選後不足一秒時不耗用尚未開始的補證", async () => {
+  let elapsed = 0, afterReview = false;
+  const start = Date.now();
+  const clock = vi.spyOn(Date,"now").mockImplementation(() => start + elapsed);
+  try {
+    const run = await autoScenario([ok,ok,ok], { additions:["docs/example.md"],
+      reviewObservation: () => { afterReview = true; return {passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["需要複驗"],notes:[]}; },
+      phaseStarted: (phase,left) => { if (afterReview && phase === "collect") elapsed += left - 500; },
+    });
+    await run.execution.execute(run.task.id);
+    expect(run.counts()).toMatchObject({coded:1,testCalls:3,published:0});
+    expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='candidate_replay'", [run.task.id])).toHaveLength(0);
+  } finally { clock.mockRestore(); }
+});
+
 it.each([false, true])("固定時鐘記錄安裝、基底、修改、測試及審查的剩餘時間（需要補證：%s）", async replayNeeded => {
   let elapsed = 0, tracking = false, reviews = 0;
   const start = Date.now();
@@ -429,23 +445,27 @@ it.each([false, true])("固定時鐘記錄安裝、基底、修改、測試及�
   } finally { clock.mockRestore(); }
 });
 
-it("原候選已超時才由新執行器接續，不重設補證期限或再修改程式", async () => {
+it.each([false,true])("審查逾時後系統接續，同一候選可用當次剩餘時間補證（舊接續點：%s）", async legacy => {
   let restarted = false;
   const start = Date.now();
   const clock = vi.spyOn(Date, "now").mockImplementation(() => start + (restarted ? 31 * 60000 : 0));
   try {
     const run = await autoScenario(Array(8).fill(ok), {resumable:true, additions:["docs/example.md"],
-      reviewObservation: () => ({passed:false,blocker:"evidence",evidenceRequest:restarted ? "candidateReplay" : "unavailable",findings:["缺少同一候選的複驗"],notes:[]}),
+      phaseStarted: phase => { if (!restarted && phase === "review") throw new AppError(408, "執行超過時間限制"); },
+      reviewObservation: observation => (observation as {replay?:unknown}).replay
+        ? {passed:true,blocker:"none",findings:[],notes:[]}
+        : {passed:false,blocker:"evidence",evidenceRequest:"candidateReplay",findings:["缺少同一候選的複驗"],notes:[]},
     });
     await db.query("UPDATE settings SET value=jsonb_set(value,'{task_minutes}','30')");
     await run.execution.execute(run.task.id);
     expect(run.counts()).toMatchObject({coded:1, testCalls:3, published:0});
+    expect((await run.reload()).status).toBe("queued");
+    if (legacy) await db.query("UPDATE runs SET result=result #- '{candidate,evidenceDeadline}' WHERE task_id=$1", [run.task.id]);
     restarted = true;
-    await db.query("UPDATE tasks SET status='queued' WHERE id=$1 AND status='failed'", [run.task.id]);
     await run.restart().execute(run.task.id);
-    expect(run.counts()).toMatchObject({coded:1, testCalls:5, published:0});
+    expect(run.counts()).toMatchObject({coded:1, testCalls:6, published:1});
     expect(run.observations).toHaveLength(2);
-    expect((await run.reload()).last_error).toContain("原候選的補證時間已用完");
+    expect((await run.reload()).status).toBe("ready");
   } finally { clock.mockRestore(); }
 });
 
