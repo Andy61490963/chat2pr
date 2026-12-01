@@ -160,6 +160,31 @@ async function scenario() {
     publishedFiles,
   };
 }
+async function checkNotice(taskId: string, kind: string, live: boolean) {
+  const notice = await db.one<{ id: string }>("SELECT id FROM notifications WHERE task_id=$1 AND kind=$2", [taskId, kind]);
+  const alert = (await dashboardAlerts(db, true)).find(row => row.id === notice.id);
+  expect(alert?.disposition).toEqual(live ? expect.stringMatching(/^(action|inbox)$/) : "resolved");
+  expect(((await prepareDigest(db, "all"))?.itemIds ?? []).includes(notice.id)).toBe(live);
+  return notice.id;
+}
+
+it("必要測試失敗後重試並發布，只提醒目前待處理的結果，不會把群組通知送進私訊", async () => {
+  const run = await scenario();
+  run.change({ failTests: true });
+  await run.execution.execute(run.task.id);
+  await checkNotice(run.task.id, "failed", true);
+  const failed = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [run.task.id]);
+  await dashboardAction(failed.id, "retry", failed.version);
+  await checkNotice(failed.id, "failed", false);
+  run.change({});
+  await run.execution.execute(failed.id);
+  await checkNotice(failed.id, "ready", true);
+  const group = await db.query<{ id: string; kind: string }>("SELECT id,kind FROM notifications WHERE task_id=$1 AND group_id IS NOT NULL ORDER BY kind", [failed.id]);
+  expect(group.map(row => row.kind)).toEqual(expect.arrayContaining(["group_failed", "group_ready"]));
+  const digest = await prepareDigest(db, "all");
+  for (const row of group) expect(digest?.itemIds).not.toContain(row.id);
+});
+
 it("派工只把這筆任務採用的文件文字交給開發執行器", async () => {
   const s = await scenario();
   await db.query(`INSERT INTO messages(id,group_id,type,document_name,text) VALUES
@@ -1427,6 +1452,9 @@ it("中斷回收時執行器連不上：同一輪照樣排通知、更新佇列�
   expect(
     await db.query("SELECT 1 FROM notifications WHERE kind='interrupted'"),
   ).toHaveLength(1);
+  await checkNotice(s.task.id, "interrupted", true);
+  await dashboardAction(s.task.id, "retry", (await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [s.task.id])).version);
+  await checkNotice(s.task.id, "interrupted", false);
 });
 it("收尾時取消失敗留下的紀錄：任務已回答就只收尾，不通知「執行曾中斷」", async () => {
   const s = await scenario();
@@ -2619,6 +2647,9 @@ it.each(["change", "query"])(
         "dashboard",
       ),
     ).rejects.toThrow("補充回答");
+    await checkNotice(pending.id, "input_required", true);
+    await dashboardAction(pending.id, "reject", pending.version);
+    await checkNotice(pending.id, "input_required", false);
   },
 );
 

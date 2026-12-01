@@ -4,13 +4,15 @@ vi.mock("../server/config.js", async (original) => ({
   ...(await original<typeof import("../server/config.js")>()),
   secrets: () => ({
     lineSecret: "fictional-secret",
-    githubWebhookSecret: "fictional-github",
+    githubWebhookSecret: "ExampleGithub305",
   }),
 }));
 import { db, reset, fixture, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { Line } from "../server/line.js";
 import { GitHub } from "../server/github.js";
+import { dashboardAlerts } from "../server/dashboard-alerts.js";
+import { prepareDigest } from "../server/line-private.js";
 beforeEach(reset);
 afterAll(() => db.close());
 
@@ -323,10 +325,11 @@ describe("公開 Webhook 與管理 API 邊界", () => {
       "INSERT INTO tasks(project_id,group_id,title,summary,status,pr_number,dedupe_key) VALUES($1,'group-a','測試','摘要','ready',7,'github-event')",
       [project],
     );
-    const send = (id: string, repo: string, merged: boolean, valid = true) => {
+    const send = (id: string, repo: string, merged: boolean, valid = true, check = false) => {
       const body = JSON.stringify({
         repository: { full_name: repo },
-        pull_request: { number: 7, state: "closed", merged },
+        ...(check ? { check_run: { conclusion: "failure", pull_requests: [{ number: 7 }] } }
+          : { pull_request: { number: 7, state: "closed", merged } }),
       });
       return app.inject({
         method: "POST",
@@ -337,7 +340,7 @@ describe("公開 Webhook 與管理 API 邊界", () => {
           "x-github-delivery": id,
           "x-hub-signature-256": valid
             ? "sha256=" +
-              createHmac("sha256", "fictional-github")
+              createHmac("sha256", "ExampleGithub305")
                 .update(body)
                 .digest("hex")
             : "bad",
@@ -349,9 +352,19 @@ describe("公開 Webhook 與管理 API 邊界", () => {
     );
     await send("other-repo", "test/other", true);
     expect((await db.one("SELECT status FROM tasks")).status).toBe("ready");
+    await send("ExampleCheck", "test/repo", false, true, true);
+    await send("ExampleCheck", "test/repo", false, true, true);
+    const checks = await db.query<{id:string;task_id:string;dedupe_key:string}>("SELECT id,task_id,dedupe_key FROM notifications WHERE kind='ci'");
+    expect(checks).toHaveLength(1);
+    const [notice] = checks;
+    expect(notice.dedupe_key).toBe(`ci:ExampleCheck:${notice.task_id}`);
+    expect((await prepareDigest(db, "all"))?.itemIds).toContain(notice.id);
+    expect(await dashboardAlerts(db,true)).toContainEqual(expect.objectContaining({id:notice.id,disposition:expect.stringMatching(/^(action|inbox)$/)}));
     await send("merge-1", "test/repo", true);
     await send("merge-1", "test/repo", false);
     expect((await db.one("SELECT status FROM tasks")).status).toBe("merged");
+    expect((await prepareDigest(db, "all"))?.itemIds ?? []).not.toContain(notice.id);
+    expect(await dashboardAlerts(db,true)).toContainEqual(expect.objectContaining({id:notice.id,disposition:"resolved"}));
     expect(
       await db.query("SELECT id FROM events WHERE id='github:merge-1'"),
     ).toHaveLength(1);
