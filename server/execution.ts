@@ -244,7 +244,6 @@ export interface CandidateFile {
  */
 interface CandidateCheckpoint {
   baseSha: string;
-  evidenceDeadline?: number;
   /** 產生這份候選的嘗試：0 是第一次修改，1 是唯一一次自動修復。 */
   attempt: number;
   codexSummary: string;
@@ -1452,10 +1451,10 @@ export class Execution {
       const scrub = scrubber(access.secrets);
       if (access.secrets.length)
         scrubEvents = (events) => scrubResult(events, scrub);
-      let replayDeadline: number | undefined;
       const phase = async (
         name: string,
         extra: Record<string, unknown> = {},
+        beforeDispatch?: () => Promise<void>,
       ) => {
         await assertCurrent();
         if (subscription && ["code", "review"].includes(name))
@@ -1467,9 +1466,9 @@ export class Execution {
           "UPDATE runs SET status=$2,proxy_active=$3 WHERE id=$1",
           [runId, name, ["code", "review"].includes(name)],
         );
-        const phaseTimeoutMs = Math.min(deadline, replayDeadline ?? deadline) - Date.now();
+        if (beforeDispatch) await beforeDispatch();
+        const phaseTimeoutMs = deadline - Date.now();
         if (phaseTimeoutMs < 1000) {
-          if (replayDeadline !== undefined) throw new ReviewBlocked({ category: "system", plain: "原候選的補證時間已用完，未發布", action: "請核對已完成的測試；若需求仍須複驗，先調整測試流程再重新核准", group: "補證時間不足，請管理者核對測試流程", detail: "剩餘時間不足以啟動驗證容器" });
           throw new AppError(408, `任務超過 ${s.task_minutes} 分鐘限制`);
         }
         const started = new Date();
@@ -1842,7 +1841,6 @@ export class Execution {
       const first = resume ? resume.attempt + (resume.feedback ? 1 : 0) : 0;
       for (let attempt = first; attempt < 2; attempt++) {
         const reuse = !!resume && !resume.feedback && attempt === resume.attempt;
-        const evidenceDeadline = reuse ? resume.evidenceDeadline ?? 0 : deadline;
         repairing = attempt > 0;
         await this.db.audit(
           task.id,
@@ -2041,7 +2039,6 @@ ${querySummary(answer)}`,
             excluded: changes.excluded,
             candidate: {
               baseSha: task.base_sha,
-              evidenceDeadline,
               attempt,
               codexSummary,
             } satisfies CandidateCheckpoint,
@@ -2235,19 +2232,17 @@ ${querySummary(answer)}`,
           let result = await reviewCandidate();
           if (result?.passed === false && result.blocker === "evidence" && result.evidenceRequest === "candidateReplay" &&
               project.test_command.trim() && test.imageId && /^sha256:[0-9a-f]{64}$/.test(test.imageId)) {
-            replayDeadline = evidenceDeadline;
             const key = createHash("sha256").update(JSON.stringify([task.version, task.base_sha, candidateKey(files)])).digest("hex");
-            const claimed = await this.db.transaction(async client => {
+            const claimReplay = () => this.db.transaction(async client => {
               const owner = await client.query("SELECT id FROM tasks WHERE id=$1 AND version=$2 AND approved_version=version AND status='reviewing' FOR UPDATE", [task.id, task.version]);
-              if (!owner.rowCount) return false;
+              if (!owner.rowCount) throw new AppError(409, "任務版本或狀態已改變，未補證");
               const prior = await client.query("SELECT 1 FROM audit WHERE task_id=$1 AND kind='candidate_replay' AND detail=$2", [task.id, key]);
-              if (prior.rowCount) return false;
+              if (prior.rowCount) throw new ReviewBlocked({category:"system",plain:"缺少可信測試證據；同一候選已安排過補證，未發布",action:"請核對先前的複驗紀錄與測試設定；原樣重跑不能再次補證",group:"請管理者核對複驗紀錄",detail:"同一候選最多補證一次"});
+              if (deadline - Date.now() < 1000) throw new AppError(408, `任務超過 ${s.task_minutes} 分鐘限制`);
               await this.db.audit(task.id, "candidate_replay", key, client);
-              return true;
             });
-            if (claimed) {
               await stable();
-              const replay = await phase("test", { command: testCommand, image: test.imageId });
+              const replay = await phase("test", { command: testCommand, image: test.imageId }, claimReplay);
               await stable();
               assertTestEnvironment(replay);
               if (replay.exitCode !== 0 || replay.imageId !== test.imageId) {
@@ -2255,7 +2250,6 @@ ${querySummary(answer)}`,
               }
               assertTestsFound(setup?.plan, replay.stdout + replay.stderr);
               result = await reviewCandidate({ exitCode: replay.exitCode, imageId: replay.imageId });
-            }
           }
           const unsupported = unsupportedComparison(result.evidenceBasis, result.passed,
             result.evidenceRequest, result.findings, task.acceptance);
