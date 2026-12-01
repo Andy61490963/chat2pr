@@ -2257,8 +2257,8 @@ ${querySummary(answer)}`,
               result = await reviewCandidate({ exitCode: replay.exitCode, imageId: replay.imageId });
             }
           }
-          const unsupported = result?.passed === true ? unsupportedComparison(result.evidenceBasis,
-            reviewInput.job.testObservation?.conclusion, [task.title, task.summary, ...task.acceptance]) : null;
+          const unsupported = unsupportedComparison(result.evidenceBasis, result.passed,
+            result.evidenceRequest, result.findings, task.acceptance);
           if (result?.blocker === "evidence" || unsupported) {
             const reason = "缺少可信測試證據";
             const next = "請依缺少的項目核對測試設定或提供可由系統取得的報告；原樣重跑不能補足這份證據";
@@ -2283,7 +2283,11 @@ ${querySummary(answer)}`,
             });
           }
           reviewNotes = result.evidenceBasis === "commandPair" && verdict.passed
-            ? [...new Set(["未取得逐項報告，略過項目是否相同仍待人工確認", ...verdict.notes])]
+            ? [...new Set([
+                ...(reviewInput.job.testObservation?.conclusion ? [] : [test.exitCode === 0 && project.test_command.trim()
+                  ? "候選命令成功；現有觀測不能證明既有測試未受影響"
+                  : "未取得完整測試命令比對，不能證明既有測試未受影響"]),
+                "未取得逐項報告，略過項目是否相同仍待人工確認", ...verdict.notes])]
             : verdict.notes;
           const note = verdict.passed
             ? reviewNotes.length

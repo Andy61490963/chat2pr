@@ -17,11 +17,14 @@ export function comparisonConclusion(
   return allowed ? "沒有觀察到既有測試由通過變成失敗" : null;
 }
 
-export function unsupportedComparison(basis: unknown, conclusion: string | null | undefined, requirements: string[]) {
-  if (basis === "individualCases" || requirements.some(text =>
-    /(?:^|[，。；：\s])(?:必須|務必|須|需)(?:提供|附上|交付|產生)逐項(?:測試)?報告/u.test(text)))
-    return "需求或審查結論需要逐項報告，但系統未取得可比對的逐項報告";
-  if (basis === "commandPair" && !conclusion) return "兩次退出碼與候選差異不足以支持既有測試未退步的結論";
+export function unsupportedComparison(basis: unknown, passed: boolean, request: unknown, findings: unknown[], acceptance: string[]) {
+  if (basis === "individualCases") {
+    if (passed || request !== "unavailable") return "系統未取得逐項報告，審查判決卻採用逐項測試結果";
+    const criterion = findings[0];
+    if (typeof criterion !== "string" || !criterion.trim() || !acceptance.includes(criterion))
+      return "逐項測試判決沒有對應的驗收條件，請核對審查紀錄與核准內容";
+    return `驗收條件「${criterion}」要求既有測試的逐項結果；系統未取得逐項報告`;
+  }
   if (basis !== undefined && basis !== "none" && basis !== "commandPair") return "審查使用了系統無法核對的測試依據";
   return null;
 }
