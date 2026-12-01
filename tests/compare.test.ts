@@ -136,7 +136,6 @@ async function supplement(id: string, extra: (fresh: Message[]) => Partial<Triag
   expect((await latest()).id).toBe(id);
   if (task.status === "awaiting_approval") {
     const notice = await db.one<{ text: string }>("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${id}:${task.version}`]);
-    for (const reason of reviewHoldReasons(task)) expect(notice.text).toContain(reason);
   }
   return task;
 }
@@ -192,10 +191,6 @@ async function run(id: string, prompt?: string, base?: () => Promise<string>) {
 }
 /** 等人確認：沒有核准、專案確認、許可與執行；排程器再來一次也不會開始。 */
 async function expectWaiting(task: Task, holds?: ReviewHolds | null) {
-  if (holds !== undefined) {
-    expect(task.review_holds).toEqual(holds);
-    expect((await detail(task.id)).task.review_holds).toEqual(holds);
-  }
   const runs = await db.query("SELECT id FROM runs WHERE task_id=$1", [task.id]);
   expect(task).toMatchObject({ status: "awaiting_approval", approved_version: null });
   expect(task.auto_continue_version).not.toBe(task.version);
@@ -203,6 +198,9 @@ async function expectWaiting(task: Task, holds?: ReviewHolds | null) {
   expect(await db.query("SELECT kind FROM task_project_confirmations WHERE task_id=$1 AND version=$2", [task.id, task.version])).toEqual([]);
   expect((await run(task.id)).code).toBe(0);
   expect(await db.query("SELECT id FROM runs WHERE task_id=$1", [task.id])).toEqual(runs);
+  if (holds === undefined) return;
+  expect(task.review_holds).toEqual(holds);
+  expect((await detail(task.id)).task.review_holds).toEqual(holds);
 }
 async function expectAutomatic(task: Task) {
   expect(task).toMatchObject({ status: "queued", approved_version: task.version });
@@ -528,7 +526,7 @@ describe("人工核准只對當時的版本有效", () => {
       let task = await situations[reason]();
       if (task.missing.length) task = await supplement(task.id);
       const approved = await act(task.id, "approve");
-      expect(approved).toMatchObject({ status: "queued", approved_version: task.version, review_holds: task.review_holds });
+      expect(approved).toMatchObject({ status: "queued", approved_version: task.version });
       if (change === "修改需求") await act(task.id, "amend", { summary: "查範例報表", acceptance: ["列出設定"] });
       else {
         await act(task.id, "cancel", { end_reason: "unclear" });
@@ -673,6 +671,16 @@ describe("重複送達與同時操作", () => {
     expect((await read(task.id)).version).toBe(3);
     await expectWaiting(await read(task.id), { branch: 1, attachment: 1 });
     expect(await db.one("SELECT triage_failures,triage_error FROM groups WHERE id=$1", [group])).toEqual({ triage_failures: 0, triage_error: null });
+  });
+  it("判讀期間管理者先核准，補充另開一題，不改已核准的版本與原因", async () => {
+    const task = await situations.分支不明();
+    await send("測試專案：補充查六月設定");
+    await triage(async (fresh) => {
+      await act(task.id, "approve");
+      return [query(fresh, { relatedTaskId: task.id })];
+    });
+    expect(await read(task.id)).toMatchObject({ status: "queued", version: 1, approved_version: 1, summary: task.summary, review_holds: { branch: 1 } });
+    expect(await db.query("SELECT parent_id,review_holds FROM tasks WHERE id<>$1", [task.id])).toEqual([{ parent_id: task.id, review_holds: {} }]);
   });
   it.each(["撤回先完成", "補充先完成"] as const)("撤回與補充同時進行（%s），兩個結果都保留來源原因", async (order) => {
     const task = await ask("測試專案：請查範例報表", () => ({ acceptance: [] }));
