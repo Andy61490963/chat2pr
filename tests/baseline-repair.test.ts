@@ -39,6 +39,8 @@ async function autoScenario(
   tests: PhaseResult[],
   opts: {
     path?: string;
+    additions?: string[];
+    reviewObservation?: (observation: unknown) => { passed: boolean; findings: string[]; notes: string[]; blocker: string };
     review?: { passed: boolean; findings: string[]; notes?: string[]; blocker?: string };
   } = {},
 ) {
@@ -125,7 +127,8 @@ async function autoScenario(
         return {
           ...ok,
           stdout: JSON.stringify({
-            files: coded
+            ...(coded && opts.additions ? { manifest: opts.additions.map(path => ({ path, before: null, after: { bytes: 1, mode: "100644", sha256: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" } })) } : {}),
+            files: coded && opts.additions ? opts.additions.map(path => ({ path, content: "YQ==", mode: "100644" })) : coded
               ? [
                   {
                     path: opts.path ?? "src/stock.ts",
@@ -142,7 +145,7 @@ async function autoScenario(
           ...ok,
           stdout: JSON.stringify({
             final: JSON.stringify(
-              opts.review ?? { passed: true, findings: [] },
+              opts.reviewObservation?.(body.job?.testObservation) ?? opts.review ?? { passed: true, findings: [] },
             ),
           }),
         } as T;
@@ -178,6 +181,22 @@ async function autoScenario(
       db.one<Task>("SELECT * FROM tasks WHERE id=$1", [id]),
   };
 }
+
+it("只新增說明與一項測試，兩次完整命令成功而有三十四項略過時，不重修且保留逐項狀態待確認", async () => {
+  const output = (passed: number) => ({ exitCode: 0, stdout: `Passed!  - Failed: 0, Passed: ${passed}, Skipped: 34, Total: ${passed + 34}`, stderr: "" });
+  const run = await autoScenario([output(10), output(10), output(11)], {
+    additions: ["docs/example.md", "tests/ExampleTests.cs"],
+    reviewObservation: observation => {
+      const sufficient = (observation as { conclusion?: string } | null)?.conclusion === "沒有觀察到既有測試由通過變成失敗";
+      return sufficient
+        ? { passed: true, blocker: "none", findings: [], notes: ["略過的三十四項是否相同仍待人工確認"] }
+        : { passed: false, blocker: "evidence", findings: ["缺少兩次執行可支持的結論"], notes: [] };
+    },
+  });
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({ coded: 1, published: 1, testCalls: 3 });
+  expect((await run.reload()).review_note).toContain("略過的三十四項是否相同仍待人工確認");
+});
 
 it("審查指出缺少可信基底證據時，不發布也不花掉程式修復次數", async () => {
   const result = { exitCode: 0, stdout: "Passed!  - Failed: 0, Passed: 3, Skipped: 0, Total: 3", stderr: "" };
