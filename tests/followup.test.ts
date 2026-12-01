@@ -176,6 +176,16 @@ describe("在 LINE 追問", () => {
         .answer,
     ).toBe(parent.answer);
   });
+  it.each([true, false])("追問補問只有在父題的專案與分支仍確認時才給許可（%s）", async confirmed => {
+    if (confirmed) await db.query(`INSERT INTO task_project_confirmations(task_id,version,project_id,config_version,binding_version,mode,kind,actor,target_branch)
+      SELECT t.id,t.version,p.id,p.config_version,g.binding_version,t.mode,'manual','範例管理者',t.target_branch
+      FROM tasks t JOIN projects p ON p.id=t.project_id JOIN groups g ON g.id=t.group_id WHERE t.id=$1`, [parent.id]);
+    await botAnswered(parent);
+    const id = await receive("那另一欄呢？", "bot-msg-1");
+    const task = await triage(id, { question: { text: "要看哪一欄？", choices: ["第二欄"] } });
+    expect(task.branch_selection?.basis).toBe("followup");
+    expect(task.auto_continue_version).toBe(confirmed ? task.version : null);
+  });
   it("引用優先：AI 關聯到別題時，以引用的那一題為準", async () => {
     const other = await answered("查詢其他東西", "無關");
     await botAnswered(parent);

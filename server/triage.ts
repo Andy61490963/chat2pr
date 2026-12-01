@@ -1639,11 +1639,11 @@ export class Triage {
               routing.basis === "project_description"))
             ? d.projectId
             : null;
-        let related: Task | undefined;
+        let related: (Task & { project_confirmed: boolean }) | undefined;
         if (d.relatedTaskId) {
           related = (
             await c.query(
-              "SELECT * FROM tasks WHERE id=$1 AND group_id=$2 AND discord_thread_id IS NOT DISTINCT FROM $3::text",
+              "SELECT *,task_project_confirmed(id) AS project_confirmed FROM tasks WHERE id=$1 AND group_id=$2 AND discord_thread_id IS NOT DISTINCT FROM $3::text",
               [d.relatedTaskId, group.id, threadId],
             )
           ).rows[0];
@@ -1887,7 +1887,8 @@ export class Triage {
           const retained = !branch.automatic || relationRequiresReview || d.sourceIds.some(id => reviewSources.has(id));
           return {
             hold: retained || !isQuery || routing.status !== "clear" || risky || !!missing.length || d.kind === "clarification" || !project,
-            permit: !retained && !needsHumanReview.has(d) && !unsupported.length && !!d.acceptance.length && !!d.summary.trim(),
+            permit: !retained && (branch.selection.basis !== "followup" || related?.project_confirmed === true) &&
+              !needsHumanReview.has(d) && !unsupported.length && !!d.acceptance.length && !!d.summary.trim(),
           };
         }
         if (
