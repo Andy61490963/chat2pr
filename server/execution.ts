@@ -895,7 +895,11 @@ export class Execution {
         const row = (
           await c.query(
             // 驗證通過後自動啟用，但保留驗證期間管理者較新的停用選擇。
-            "UPDATE projects SET validated_at=now(),validation_error=NULL,setup_plan=$4,setup_status=$5,enabled=CASE WHEN enabled=$3 THEN true ELSE enabled END WHERE id=$1 AND config_version=$2 AND repo=$6 AND repo_missing_at IS NOT DISTINCT FROM $7::timestamptz RETURNING *",
+            `UPDATE projects SET validated_at=now(),validation_error=NULL,setup_plan=$4,setup_status=$5,
+               enabled=CASE WHEN enabled=$3 THEN true ELSE enabled END
+             WHERE id=$1 AND config_version=$2 AND repo=$6 AND repo_missing_at IS NOT DISTINCT FROM $7::timestamptz
+               AND (xmin::text=$8 OR (enabled<>$3 AND validated_at IS NOT NULL AND repo_id IS NOT DISTINCT FROM $9::bigint))
+             RETURNING *`,
             [
               project.id,
               project.config_version,
@@ -904,7 +908,7 @@ export class Execution {
               plan
                 ? verificationLabel(plan).status
                 : "手動指令執行完成；測試範圍依指令設定",
-              project.repo, missingSince,
+              project.repo, missingSince, projectRevision, project.repo_id,
             ],
           )
         ).rows[0] as Project | undefined;
