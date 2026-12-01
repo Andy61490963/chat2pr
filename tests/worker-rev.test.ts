@@ -78,6 +78,7 @@ it("工作映像不存在或過舊時保留固定原因", async () => {
 });
 
 it("Dockerfile 的版本標記與執行器要求一致", () => {
+  expect(WORKER_REV).toMatch(/^\d{4}-\d{2}-\d{2}\.\d+$/);
   const dockerfile = readFileSync("worker/Dockerfile", "utf8");
   expect(dockerfile).toContain(`io.agentflow.worker-rev="${WORKER_REV}"`);
 });
