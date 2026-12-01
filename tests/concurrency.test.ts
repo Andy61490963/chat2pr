@@ -1,3 +1,4 @@
+import { reviewDecision } from "./review-fixture.js";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { db, reset, fixture, confirmTask, session } from "./helpers.js";
 import { Execution, type Runner } from "../server/execution.js";
@@ -121,7 +122,7 @@ async function harness(count = 1) {
         return {
           exitCode: 0,
           stdout: JSON.stringify({
-            final: JSON.stringify({ passed: true, findings: [] }),
+            final: JSON.stringify(reviewDecision()),
           }),
           stderr: "",
         } as T;
