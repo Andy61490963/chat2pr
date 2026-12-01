@@ -219,10 +219,11 @@ const imageResend =
   "重新送出完整文字和最多 6 張圖片（合計 30 MB 以內）；需要更多圖片時，請拆成獨立需求";
 export const imageBlockerText = {
   heading: "圖片問題",
-  step: "先處理圖片問題",
+  step: "結束這題並重新送出",
+  /** 補圖、修改或重試都不會移除原本的圖片來源，只能另開需求。 */
   next: `請先結束這題，再請成員${imageResend}`,
-  nextInGroup: `請等管理者結束這題，再${imageResend}`,
-  groupUnavailable: "請管理者到群組頁啟用群組並確認專案綁定，再回來處理這題",
+  nextInGroup: `請先在看板結束這題（可請管理者協助），再${imageResend}`,
+  answer: "回答會保存在這題，但圖片問題還在，這題不會開始執行。",
 } as const;
 
 const imageBlockerReasonOf = (blocker: ImageBlocker) => {
@@ -238,16 +239,9 @@ const imageBlockerReasonOf = (blocker: ImageBlocker) => {
 export const imageBlockerReason = (blockers: readonly ImageBlocker[]) =>
   blockers.map(imageBlockerReasonOf).join("；");
 
-/** 只有群組或綁定停用時恢復設定就能用；其他情況補圖、修改或重試都沒有用，要另開需求。 */
-export function imageBlockerNext(blockers: readonly ImageBlocker[], inGroup = false) {
-  if (blockers.every((b) => b.kind === "invalid" && b.groupUnavailable))
-    return imageBlockerText.groupUnavailable;
-  return inGroup ? imageBlockerText.nextInGroup : imageBlockerText.next;
-}
-
-/** 核准前的 409、執行失敗說明與看板共用同一段文字。 */
+/** 核准前的 409、待確認通知與看板共用同一段文字。 */
 export const imageBlockedText = (blockers: readonly ImageBlocker[]) =>
-  `${imageBlockerReason(blockers)}。${imageBlockerNext(blockers)}。`;
+  `${imageBlockerReason(blockers)}。${imageBlockerText.next}。`;
 
 export const activityStatusLabels = {
   scheduled: "已自動排程",

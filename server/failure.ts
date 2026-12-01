@@ -1,6 +1,6 @@
 import { validateLabel } from "../shared/project-setup.js";
 import { baselineFailurePlain } from "../shared/failure-text.js";
-import { imageBlockerNext, imageBlockerReason } from "../shared/status-glossary.js";
+import { imageBlockerReason, imageBlockerText } from "../shared/status-glossary.js";
 import type { ImageBlocker } from "../shared/types.js";
 import { upstreamFailureCategory, upstreamFailureText, type UpstreamFailure } from "../shared/upstream-failure.js";
 import { redact } from "./policy.js";
@@ -496,8 +496,8 @@ export function imageFailure(blockers: ImageBlocker[]): FailureExplanation {
   return {
     category: "request",
     plain: imageBlockerReason(blockers),
-    action: imageBlockerNext(blockers),
-    group: `${imageBlockerNext(blockers, true)}。`,
+    action: imageBlockerText.next,
+    group: `${imageBlockerText.nextInGroup}。`,
     detail: "",
   };
 }

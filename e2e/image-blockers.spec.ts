@@ -26,6 +26,12 @@ async function reply(page: Page, task: Detail["task"], change: Partial<Detail>) 
   await page.route(`**/api/tasks/${task.id}`, (route) => route.fulfill({ json: { ...base, task, ...change } }));
 }
 
+/** 畫面上只有「結束任務」是實心主按鈕。 */
+async function expectEndIsOnlyPrimary(scope: Locator) {
+  const primary = scope.locator("[data-slot=button][data-variant=default]");
+  await expect(primary).toHaveText(["結束任務"]);
+}
+
 /** 停用時仍能用鍵盤聚焦並讀到原因，但按了不會送出。 */
 async function expectBlocked(button: Locator) {
   await expect(button).toHaveAttribute("aria-disabled", "true");
@@ -47,7 +53,7 @@ for (const width of [1440, 375]) {
     await expect(notice).toContainText(reason);
     await expect(notice).toContainText(next);
     await expect(notice).not.toContainText(/重試|修改這|不是給 AI|還沒定案/);
-    await expect(review.getByText("先處理圖片問題", { exact: true })).toBeVisible();
+    await expect(review.getByText("結束這題並重新送出", { exact: true })).toBeVisible();
 
     const approve = review.getByRole("button", { name: approveName });
     await expectBlocked(approve);
@@ -55,6 +61,7 @@ for (const width of [1440, 375]) {
 
     const end = review.getByRole("button", { name: /^結束任務/ });
     await expect(end).toBeEnabled();
+    await expectEndIsOnlyPrimary(review);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     if (width === 375)
       for (const button of [approve, end]) {
@@ -72,6 +79,49 @@ for (const width of [1440, 375]) {
     expect(writes).toEqual([]);
   });
 }
+
+for (const width of [1440, 375])
+  test(`有圖片問題又有補問時，只有結束任務是主按鈕，回答改為次要（${width}px）`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 812 });
+    const { tasks } = await mockInboxReview(page);
+    const task = tasks[1];
+    expect(task.question).not.toBeNull();
+    await reply(page, task, { imageBlockers: unsentImageBlockers });
+    const writes = watchWrites(page);
+    await page.goto(`/?review=${task.id}`);
+    const review = width === 375 ? page.getByRole("dialog") : page.getByRole("region", { name: "審核面板" });
+    await expect(review.getByRole("region", { name: "圖片問題" })).toContainText(next);
+    await expect(review.getByText("結束這題並重新送出", { exact: true })).toBeVisible();
+    await expectEndIsOnlyPrimary(review);
+
+    const question = review.getByRole("region", { name: "需要你補充" });
+    await expect(question).toContainText("回答會保存在這題，但圖片問題還在，這題不會開始執行。");
+    await expect(question).not.toContainText("直接繼續");
+    const answer = review.getByRole("button", { name: "回答問題" });
+    await answer.press("Enter");
+    const field = review.getByRole("textbox", { name: "回答這個問題" });
+    await expect(field).toBeFocused();
+    await field.fill("十月");
+    await expect(review.getByRole("button", { name: "送出回答" })).toBeEnabled();
+    await field.fill("");
+
+    const end = review.getByRole("button", { name: "結束任務" });
+    if (width === 375)
+      for (const button of [end, answer]) {
+        const size = await button.evaluate((node: HTMLElement) => [node.offsetWidth, node.offsetHeight]);
+        expect(Math.min(...size)).toBeGreaterThanOrEqual(44);
+      }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await page.evaluate(() => Promise.allSettled(document.getAnimations().map((a) => a.finished)));
+    const { violations } = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
+      .analyze();
+    expect(violations).toEqual([]);
+    // 鍵盤的主要決定也會開啟結束任務的確認，不會送出回答或核准。
+    await end.press("Alt+Enter");
+    await expect(page.getByRole("dialog", { name: "結束任務？" })).toBeVisible();
+    expect(writes).toEqual([]);
+  });
 
 test("任務抽屜的採用方案、重試與提高預算後再試都停用", async ({ page }) => {
   const [task] = reviewWorkbenchFixture().tasks;
@@ -93,6 +143,7 @@ test("任務抽屜的採用方案、重試與提高預算後再試都停用", as
     await expect(drawer.getByRole("region", { name: "圖片問題" })).toContainText(reason);
     await expectBlocked(drawer.getByRole("button", { name }));
     await expect(drawer.getByRole("button", { name: /^結束任務/ })).toBeEnabled();
+    await expectEndIsOnlyPrimary(drawer);
   }
   expect(writes).toEqual([]);
 });

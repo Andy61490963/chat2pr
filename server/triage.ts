@@ -1931,7 +1931,8 @@ export class Triage {
           t.mode = d.taskType ?? "change";
           // 內容與這次新增的圖片引用都存好後才檢查，通過才排程；否則維持待確認。
           await saveTaskImageRefs(c, t, messages);
-          const held = hold || !(await queueIfImagesUsable(c, t));
+          const blockers = hold ? undefined : await queueIfImagesUsable(c, t);
+          const held = blockers?.length !== 0;
           if (!held)
             await saveProjectConfirmation(c, t, "evidence", "系統證據檢查");
           await c.query(
@@ -1963,7 +1964,7 @@ export class Triage {
             ...(d.contextSourceIds ?? []),
             ...(d.imageSourceIds ?? []),
           ]);
-          if (held) await approvalNotice(c, t);
+          if (held) await approvalNotice(c, t, true, blockers);
           // 缺一件事時直接在群組問，成員回覆那則訊息就是回答。
           if (held && t.question) await askInGroup(c, t);
           continue;
@@ -2021,7 +2022,8 @@ export class Triage {
           t.branch_selection = branch.selection;
           // 圖片引用存好後才檢查，通過才排程；否則維持待確認。
           await saveTaskImageRefs(c, t, messages);
-          const held = manual || !(await queueIfImagesUsable(c, t));
+          const blockers = manual ? undefined : await queueIfImagesUsable(c, t);
+          const held = blockers?.length !== 0;
           if (!held)
             await saveProjectConfirmation(c, t, "evidence", "系統證據檢查");
           reviewedTasks.add(t.id);
@@ -2063,7 +2065,7 @@ export class Triage {
             ],
           );
           await recordContextEvidence(c, t.id, "triage-selected", documents);
-          if (held) await approvalNotice(c, t);
+          if (held) await approvalNotice(c, t, true, blockers);
           if (held && t.question) await askInGroup(c, t);
         }
       }

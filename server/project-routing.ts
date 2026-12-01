@@ -2,7 +2,13 @@ import { z } from "zod";
 import type { DbClient } from "./db.js";
 import { notifyGroup } from "./group-replies.js";
 import { AppError } from "./policy.js";
-import { projectDescriptionPreselection } from "../shared/status-glossary.js";
+import {
+  imageBlockedText,
+  imageBlockerReason,
+  imageBlockerText,
+  projectDescriptionPreselection,
+} from "../shared/status-glossary.js";
+import type { ImageBlocker } from "../shared/types.js";
 import type {
   Message,
   Project,
@@ -253,7 +259,13 @@ export async function requireProjectConfirmation(c: DbClient, taskId: string) {
     throw new AppError(409, "目標專案尚未確認或確認已失效，請到看板重新確認");
 }
 
-export async function approvalNotice(c: DbClient, task: Task, announce = true) {
+/** blockers 只在自動排程因圖片停下時提供；通知改說明圖片原因，不請人直接確認。 */
+export async function approvalNotice(
+  c: DbClient,
+  task: Task,
+  announce = true,
+  blockers?: ImageBlocker[],
+) {
   const p = task.project_id
     ? (
         await c.query("SELECT name,repo FROM projects WHERE id=$1", [
@@ -277,7 +289,7 @@ export async function approvalNotice(c: DbClient, task: Task, announce = true) {
     [
       task.id,
       `approval:${task.id}:${task.version}`,
-      `待確認${task.mode === "query" ? "查詢" : "修改"}：${task.title}\n目標專案：${p ? `${p.name}（${p.repo}）` : "尚未指定"}\n目標分支：${task.target_branch ?? "待選擇"}\n${reason}${suggested.length ? `\n看起來是 ${suggested.join("、")}（尚未綁定這個群組）。` : ""}\n${task.branch_selection?.reason ?? "請核對目標分支"}\n請到看板檢視需求、專案與分支後確認。`,
+      `待確認${task.mode === "query" ? "查詢" : "修改"}：${task.title}\n目標專案：${p ? `${p.name}（${p.repo}）` : "尚未指定"}\n目標分支：${task.target_branch ?? "待選擇"}\n${reason}${suggested.length ? `\n看起來是 ${suggested.join("、")}（尚未綁定這個群組）。` : ""}\n${task.branch_selection?.reason ?? "請核對目標分支"}\n${blockers ? imageBlockedText(blockers) : "請到看板檢視需求、專案與分支後確認。"}`,
     ],
   );
   if (announce)
@@ -286,7 +298,7 @@ export async function approvalNotice(c: DbClient, task: Task, announce = true) {
       task.id,
       "received",
       `received:${task.id}`,
-      `收到${task.mode === "query" ? "查詢" : "需求"}「${task.title}」，等管理者確認後開始處理。`,
+      `收到${task.mode === "query" ? "查詢" : "需求"}「${task.title}」${blockers ? `。${imageBlockerReason(blockers)}。${imageBlockerText.nextInGroup}。` : "，等管理者確認後開始處理。"}`,
       "all",
     );
 }

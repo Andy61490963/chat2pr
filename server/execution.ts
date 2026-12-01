@@ -33,6 +33,7 @@ import { Retrieval } from "./retrieval.js";
 import {
   getTaskImages,
   ImagesBlocked,
+  imagesReadyToStart,
   validateTaskImages,
   validateTaskSources,
 } from "./image-context.js";
@@ -1216,8 +1217,9 @@ export class Execution {
         return;
       }
       // 排隊或等待額度期間圖片可能到期；先擋下，不占執行次數與預算。執行中的檢查仍是最後防線。
+      // 群組可能在上面查 PR 的期間停用；只有這個原因時留在佇列，啟用後再派工。
       unstarted = task.version;
-      await validateTaskImages(this.db, task.id, task.version);
+      if (!(await imagesReadyToStart(this.db, task.id, task.version))) return;
       unstarted = undefined;
       const hold = async (e: AppError) => {
         const retained = await this.db.query(
@@ -2574,7 +2576,16 @@ ${querySummary(answer)}`,
         return;
       }
       await this.db.audit(taskId, "error", summary);
-      const failureKey = `failed:${runId ?? (unstarted ? `${taskId}:${unstarted}` : taskId)}`;
+      // 沒有執行紀錄時，用剛寫入的失敗稽核當鍵：每次失敗各通知一次，同一次不會重送。
+      const failureKey = `failed:${
+        runId ??
+        (
+          await this.db.one<{ id: string }>(
+            "SELECT $1::text||':'||max(id) AS id FROM audit WHERE task_id=$1::uuid AND kind='error'",
+            [taskId],
+          )
+        ).id
+      }`;
       await this.line.notify(
         taskId,
         "failed",

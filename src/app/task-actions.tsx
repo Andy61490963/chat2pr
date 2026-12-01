@@ -75,6 +75,7 @@ export function AssignProject({
   onBound,
   onPrimaryMount,
   inWorkbench = false,
+  secondary = false,
   renderSubmit = (button) => <div className="flex flex-wrap gap-2">{button}</div>,
 }: {
   task: Task;
@@ -87,6 +88,8 @@ export function AssignProject({
   onBound?: () => unknown;
   onPrimaryMount?: (button: HTMLButtonElement | null) => void;
   inWorkbench?: boolean;
+  /** 指定專案不是目前的下一步。 */
+  secondary?: boolean;
   renderSubmit?: (button: ReactElement) => ReactNode;
 }) {
   const group = state.groups.find((g) => g.id === t.group_id);
@@ -166,7 +169,7 @@ export function AssignProject({
                   <Button
                     type="button"
                     variant={
-                      !inWorkbench && suggestions.length === 1
+                      !inWorkbench && !secondary && suggestions.length === 1
                         ? "default"
                         : "outline"
                     }
@@ -313,7 +316,7 @@ export function AssignProject({
         <Button
           ref={onPrimaryMount}
           variant={
-            suggestions.length || (inWorkbench && !onPrimaryMount)
+            secondary || suggestions.length || (inWorkbench && !onPrimaryMount)
               ? "outline"
               : "default"
           }
@@ -415,10 +418,15 @@ export function EndTaskButton({
   task: t,
   busy,
   act,
+  primary = false,
+  buttonRef,
 }: {
   task: Task;
   busy: boolean;
   act: Act;
+  /** 結束任務就是目前的下一步。 */
+  primary?: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
 }) {
   const label = ["running", "reviewing"].includes(t.status)
     ? "停止並結束"
@@ -426,11 +434,19 @@ export function EndTaskButton({
   const description = "結束後不會派工，你之後可在任務詳情按「重新開啟」。";
   if (t.status === "awaiting_approval")
     return (
-      <RejectTaskButton task={t} busy={busy} act={act} description={description} />
+      <RejectTaskButton
+        task={t}
+        busy={busy}
+        act={act}
+        description={description}
+        primary={primary}
+        buttonRef={buttonRef}
+      />
     );
   return (
     <ConfirmButton
-      variant="outline"
+      ref={buttonRef}
+      variant={primary ? "default" : "outline"}
       disabled={busy}
       title={label + "？"}
       description={description}
@@ -448,11 +464,15 @@ function RejectTaskButton({
   busy,
   act,
   description,
+  primary,
+  buttonRef,
 }: {
   task: Task;
   busy: boolean;
   act: Act;
   description: string;
+  primary: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
 }) {
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState<EndReason | null>(null);
@@ -484,7 +504,12 @@ function RejectTaskButton({
   return (
     <Dialog open={open} onOpenChange={reset}>
       <DialogTrigger asChild>
-        <Button type="button" variant="outline" disabled={busy}>
+        <Button
+          ref={buttonRef}
+          type="button"
+          variant={primary ? "default" : "outline"}
+          disabled={busy}
+        >
           結束任務
         </Button>
       </DialogTrigger>
