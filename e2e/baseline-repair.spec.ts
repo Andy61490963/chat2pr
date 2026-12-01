@@ -84,18 +84,29 @@ for (const width of [1280, 375]) {
   });
 }
 
-test("缺少既有測試逐項報告時可以從詳情補充需求", async ({page}) => {
+test("審查缺少證據時主要操作是補充需求，重試是次要操作", async ({page}) => {
   const evidence = {...failed, last_error:[
-    "系統問題（獨立審查階段）：缺少可信測試證據或逐項確認，未發布。",
+    "系統問題（獨立審查階段）：缺少必要的系統證據，未發布。",
     "錯誤重點：目前沒有逐項報告",
-    "建議：請補充需求並調整這項驗收條件，或自行驗收。",
+    "建議：目前系統無法提供逐項報告；請補充需求並調整這項驗收條件，或自行驗收。也可以按「重試」重新測試並審查。",
   ].join("\n")};
   await mockDashboard(page, {state:{tasks:[evidence]},routes:{
     [`/api/tasks/${evidence.id}`]:{...detail,task:evidence,queue:null},
   }});
   await page.goto(`/tasks?task=${evidence.id}`);
   const drawer=page.getByRole("dialog",{name:evidence.title});
-  await expect(drawer.getByRole("button",{name:"重試",exact:true})).toHaveCount(0);
-  await drawer.getByRole("button",{name:"補充需求",exact:true}).click();
+  const retry=drawer.getByRole("button",{name:"重試",exact:true});
+  const amend=drawer.getByRole("button",{name:"補充需求",exact:true});
+  await expect(amend).toHaveAttribute("data-variant","default");
+  await expect(retry).toHaveAttribute("data-variant","outline");
+  await expect(retry).toBeEnabled();
+  let action:unknown;
+  await page.route(`**/api/tasks/${evidence.id}/actions`,route=>{
+    action=route.request().postDataJSON();
+    return route.fulfill({json:{...evidence,status:"queued"}});
+  });
+  await amend.click();
   await expect(drawer.locator("#amend-summary")).toBeVisible();
+  await retry.click();
+  await expect.poll(()=>action).toMatchObject({action:"retry",version:evidence.version});
 });

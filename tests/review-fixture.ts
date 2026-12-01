@@ -3,8 +3,7 @@ export function reviewDecision(findings: string[] = []) {
     passed: findings.length === 0,
     blocker: findings.length ? "change" : "none",
     evidenceBasis: "none",
-    evidenceRequest: "none",
     findings,
-    notes: [],
+    notes: [] as string[],
   };
 }
