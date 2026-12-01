@@ -163,6 +163,11 @@ export async function createFollowup(
     throw new AppError(422, "追問請在 2,000 字內，較長的需求請另開任務");
   assertContextText(question);
   return db.transaction(async (c) => {
+    // 收訊會獨占群組再鎖來源任務；建立子題時，群組外鍵也需要這一列。
+    await c.query(
+      "SELECT g.id FROM groups g JOIN tasks t ON t.group_id=g.id WHERE t.id=$1 FOR KEY SHARE OF g",
+      [parentId],
+    );
     const parent = (
       await c.query<Task>("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", [
         parentId,
