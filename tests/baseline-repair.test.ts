@@ -312,6 +312,8 @@ it("證據原因在備註或包含逾時，仍指向補充需求而不是接續�
   const run=await autoScenario([ok,ok,ok],{resumable:true,acceptance:"提供既有測試的 個別結果",review:{passed:false,blocker:"evidence",evidenceBasis:"individualCases",evidenceRequest:"unavailable",findings:["需要報告", "驗收條件：提供既有測試的\n個別結果（尚缺報告）"],notes:["需要報告","外部驗證逾時（已超過期限）","postgresql://admin:ExamplePassword@localhost/demo"]}});
   await db.audit(run.task.id,"auto_retry",`先前因暫時性錯誤重試（需求版本 ${run.task.version}，第 1 次）`);
   await run.execution.execute(run.task.id);
+  expect((await run.reload()).status).toBe("failed");
+  expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='auto_resume'",[run.task.id])).toHaveLength(0);
   const error=(await run.reload()).last_error;
   const parsed=parseFailure(error);
   expect(parsed?.headline).toContain("審查階段");
@@ -320,8 +322,6 @@ it("證據原因在備註或包含逾時，仍指向補充需求而不是接續�
   expect(parsed?.detail.split("\n").filter(line=>line==="需要報告")).toHaveLength(1);
   expect(error).not.toContain("ExamplePassword");
   expect(error).not.toContain("用掉最多時間");
-  expect((await run.reload()).status).toBe("failed");
-  expect(await db.query("SELECT id FROM audit WHERE task_id=$1 AND kind='auto_resume'",[run.task.id])).toHaveLength(0);
   expect(primaryFix(parsed)).toEqual({kind:"amend",reviewEvidence:true});
   await dashboardAction(run.task.id,"amend",run.task.version,{summary:"改由人工核對報告",acceptance:["可匯出報告"]});
   expect(await run.reload()).toMatchObject({status:"awaiting_approval",version:run.task.version+1});

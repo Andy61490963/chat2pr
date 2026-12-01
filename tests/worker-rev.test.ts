@@ -33,27 +33,34 @@ it("工作映像版本過舊或未標示時拒絕，避免專案默默使用舊�
 it("舊服務或退版服務呼叫新映像時，部署冒煙不得取得審查判決", async () => {
   const { deployRevision } = await import("../scripts/lib/deploy-plan.mjs");
   const record = vi.fn();
+  let output = "尚未呼叫";
+  let exit: number | null = null;
   const bootstrap = `
     import fs from "node:fs/promises";
     import { syncBuiltinESMExports, registerHooks } from "node:module";
     fs.mkdir = async () => {}; syncBuiltinESMExports();
-    registerHooks({ resolve(specifier, context, next) {
-      if (specifier === "@openai/codex-sdk") return {url:"data:text/javascript,export class Codex {constructor(){throw Error('模型不應啟動')}}",shortCircuit:true};
-      return next(specifier,context);
-    } });
+    const modules = {
+      "@openai/codex-sdk": "export class Codex {startThread(){return {}}}",
+      "./trusted-changes.mjs": "export async function prepareReviewEvidence(){return {complete:true,manifestPath:'/tmp/manifest'}}",
+      "./observe.mjs": "export const observeTriageTurn=null; export async function observeTurn(){return {final:JSON.stringify({passed:false,blocker:'evidence',evidenceRequest:'unavailable',evidenceBasis:'individualCases',findings:[],notes:[]})}}",
+    };
+    registerHooks({resolve(name,context,next){return Object.hasOwn(modules,name)
+      ? {url:"data:text/javascript,"+encodeURIComponent(modules[name]),shortCircuit:true}:next(name,context)}});
     await import("./worker/run.mjs");
   `;
   await expect(deployRevision({target:"a".repeat(40),recorded:"b".repeat(40),force:false,
     current:async()=>false,clear:vi.fn(),apply:vi.fn(),record,
     smoke:async()=>{
       const result=spawnSync(process.execPath,["--input-type=module","-e",bootstrap],{
-        input:JSON.stringify({review:true,prompt:"示範需求"})+"\n",encoding:"utf8",timeout:5000,
+        input:JSON.stringify({review:true,prompt:"示範需求",proxyUrl:"http://example.invalid",token:"ExampleRunner",timeoutMs:2000})+"\n",encoding:"utf8",timeout:5000,
       });
-      expect(result.status).toBe(1);
-      expect(result.stdout).toBe("");
-      throw new Error(result.stderr);
+      exit = result.status;
+      output = result.stdout;
+      if (exit !== 0) throw new Error(result.stderr);
     },
   })).rejects.toThrow("審查協定版本不相容");
+  expect(exit).toBe(1);
+  expect(output).toBe("");
   expect(record).not.toHaveBeenCalled();
 });
 

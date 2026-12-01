@@ -39,6 +39,35 @@ const cases = [
   ["等價23","server/execution.ts","cause instanceof ReviewBlocked ? undefined : taskRetryDelays","taskRetryDelays","baseline-repair","證據原因在備註|補測重審逐項核對第一次意見：補測後重複要求"],
 ] as const;
 
+const failureText: Record<string,string> = {
+  "強制基底": "testCalls: 3",
+  "未執行基底誤標通過": "baselineStatus: 'not_run'",
+  "刪除基底提示": "candidateReplay 只能",
+  "遺失首次意見": "expected undefined to match object",
+  "重審允許漏項": "published: +0",
+  "未確認仍發布": "published: +0",
+  "缺陷仍存在也發布": "published: +0",
+  "意見未遮蔽": "not to contain",
+  "錯誤按鈕": "kind: 'retry'",
+  "錯誤階段": "收集差異階段",
+  "所有階段一秒門檻": "expected 'failed' to be 'queued'",
+  "漏掉命令": "testCalls: 2",
+  "漏掉設定": "testCalls: 2",
+  "略過混版保護": "promise resolved",
+  "系統限制歸審查者": "系統觀測限制",
+  "02": "published: +0",
+  "03": "published: +0",
+  "04": "published: +0",
+  "12": "to be null",
+  "15": "to be null",
+  "16": "to be null",
+  "17": "not to contain '沒有觀察到既有測試由通過變成失敗'",
+  "22": "expected 'queued' to be 'failed'",
+  "舊映像回執": "promise resolved",
+  "等價10": "",
+  "等價23": "",
+};
+
 interface CaseResult {
   fullName: string;
   status: string;
@@ -100,7 +129,7 @@ describe.skipIf(!active)("隔離執行器逐項改壞並還原，僅供本次審
         } else {
           expect(run.status).toBe(1);
           expect(failures.length).toBeGreaterThan(0);
-          expect(failures.every(item=>item.failureMessages.some(msg=>msg.includes("AssertionError")))).toBe(true);
+          expect(evidence.every(item=>item.斷言.includes(failureText[name])), "須命中本項預期的行為斷言").toBe(true);
         }
       } finally {
         expect(readFileSync(file,"utf8")).toBe(changed);
