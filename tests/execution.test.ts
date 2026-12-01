@@ -34,7 +34,8 @@ import type { Project, Task } from "../shared/types.js";
 import sharp from "sharp";
 import { saveTaskImageRefs, imageHash } from "../server/image-context.js";
 import { recordContextEvidence } from "../server/task-context.js";
-import { subscriptionGateName } from "../server/subscription-gate.js";
+import { SubscriptionBlocked, subscriptionGateName } from "../server/subscription-gate.js";
+import { reservedQuotaHold } from "../shared/subscription-quota.js";
 import { parseFailure, primaryFix } from "../shared/failure-text.js";
 beforeEach(reset);
 afterAll(() => db.close());
@@ -1291,20 +1292,22 @@ it("驗證途中儲存庫遺失，在最後一次檢查後才提交仍不能重�
     await validation;
   }
 });
-it.each(["失敗", "補問"])("驗證途中原儲存庫遺失後馬上接回，晚到的%s不能再停用專案", async outcome => {
+it.each(["失敗", "補問", "額度等待", "暫時失敗"])("驗證途中原儲存庫遺失後馬上接回，晚到的%s不能覆寫專案狀態", async outcome => {
   const s = await scenario();
   const original = await db.one<Project>("SELECT * FROM projects");
   s.github.archive = async () => {
     await syncProjectRepos(db, { locateRepo: async () => null });
     await syncProjectRepos(db, { locateRepo: async () => ({ id: 17, full_name: original.repo }) });
     if (outcome === "補問") throw new NeedsProjectInput("範例專案如何執行測試？");
+    if (outcome === "額度等待") throw new SubscriptionBlocked(reservedQuotaHold, "reserve");
+    if (outcome === "暫時失敗") throw Object.assign(new Error("先前的驗證失敗"), { status: 503 });
     throw new Error("先前的驗證失敗");
   };
   const validating = s.execution.validate(original);
-  if (outcome === "補問") await validating;
+  if (outcome === "補問" || outcome === "額度等待") await validating;
   else await expect(validating).rejects.toThrow("先前的驗證失敗");
-  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid,repo_missing_at,setup_input,validation_error FROM projects"))
-    .toEqual({ enabled: true, valid: true, repo_missing_at: null, setup_input: null, validation_error: null });
+  expect(await db.one("SELECT enabled,validated_at IS NOT NULL AS valid,repo_missing_at,setup_input,validation_error,setup_status FROM projects"))
+    .toEqual({ enabled: true, valid: true, repo_missing_at: null, setup_input: null, validation_error: null, setup_status: original.setup_status });
   expect(await db.query("SELECT id FROM notifications WHERE kind='repo_found'")).toHaveLength(1);
   expect(await db.query("SELECT id FROM notifications WHERE kind='project_input'")).toHaveLength(0);
 });
