@@ -121,7 +121,7 @@ it("連續升版保留最高舊版本，同版依固定順序取一筆，不依�
   await checkOnly(task, [both[0].id]);
 });
 
-it.each(["群組補問", "空問題", "別的任務鍵", "未來版本", "無法確認版本"])(
+it.each(["空問題", "別的任務鍵", "未來版本", "無法確認版本"])(
   "%s 不得取代仍待核准的舊提醒",
   async (variant) => {
     const task = await pending(false);
@@ -133,13 +133,6 @@ it.each(["群組補問", "空問題", "別的任務鍵", "未來版本", "無法
         ? "null"
         : JSON.stringify({ text: "哪個月份？", choices: [] }),
     ]);
-    if (variant === "群組補問")
-      await notice(
-        task,
-        "group_question",
-        `group:question:${task.id}:2`,
-        task.group_id,
-      );
     if (variant === "空問題")
       await notice(task, "input_required", `input:${task.id}:2`);
     if (variant === "別的任務鍵")
@@ -179,6 +172,57 @@ it.each([["核准", "approve"], ["拒絕", "reject"], ["取消", "cancel"]])(
     await dashboardAction(task.id, action, 2);
     await checkOnly(task, []);
     expect(await history()).toEqual(stored);
+  },
+);
+
+it.each([["管理者", true], ["成員", false]])(
+  "同題有可回答的群組補問時，%s的鈴鐺顯示問題，管理者私訊仍保留核准提醒",
+  async (_label, admin) => {
+    const task = await pending(false);
+    await db.query("UPDATE tasks SET question=$2::jsonb WHERE id=$1", [
+      task.id,
+      JSON.stringify({ text: "哪個月份？", choices: ["本月"] }),
+    ]);
+    const shown = async () =>
+      (await dashboardAlerts(db, admin))
+        .filter(
+          (row) =>
+            row.task_id === task.id &&
+            ["inbox", "action"].includes(String(row.disposition)),
+        )
+        .map((row) => row.id);
+    const question = await notice(
+      task,
+      "group_question",
+      `group:question:${task.id}:1`,
+      task.group_id,
+    );
+    const approval = await notice(task, "approval", `approval:${task.id}:1`);
+    expect(await shown()).toEqual([question]);
+    expect((await prepareDigest(db, "action"))?.itemIds).toEqual([approval]);
+    await amend(task);
+    expect(await shown()).toEqual([approval]);
+    const old = await reload(task);
+    await db.query("UPDATE tasks SET question=$2::jsonb WHERE id=$1", [
+      task.id,
+      JSON.stringify({ text: "哪個部門？", choices: [] }),
+    ]);
+    const current = await notice(
+      task,
+      "group_question",
+      `group:question:${task.id}:${old.version}`,
+      task.group_id,
+    );
+    expect(await shown()).toEqual([current]);
+    expect((await prepareDigest(db, "action"))?.itemIds).toEqual([approval]);
+    const input = await notice(
+      task,
+      "input_required",
+      `input:${task.id}:${old.version}`,
+    );
+    expect(await shown()).toHaveLength(1);
+    expect([current, input]).toContain((await shown())[0]);
+    expect((await prepareDigest(db, "action"))?.itemIds).toEqual([input]);
   },
 );
 
