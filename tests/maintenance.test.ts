@@ -227,6 +227,16 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
     expect(await db.query("SELECT * FROM settings")).toEqual(settings);
     expect(await db.query("SELECT id FROM groups")).toEqual([]);
     expect(await db.query("SELECT id FROM tasks")).toEqual([]);
+    const mixed = structuredClone(future);
+    mixed.tables.tasks.unshift({ ...mixed.tables.tasks[0], id: "00000000-0000-4000-8000-000000000324", dedupe_key: "舊格式的第一列" });
+    delete mixed.tables.tasks[0].auto_continue_version;
+    await expect(restore(await encrypt("mixed.afbackup", mixed))).rejects.toMatchObject({
+      stderr: expect.stringContaining("備份中的自動繼續許可超過需求版本"),
+      message: expect.not.stringContaining("保留的驗收摘要"),
+    });
+    expect(await db.query("SELECT * FROM settings")).toEqual(settings);
+    expect(await db.query("SELECT id FROM groups")).toEqual([]);
+    expect(await db.query("SELECT id FROM tasks")).toEqual([]);
     delete broken.tables.members;
     await emptyDestination();
     await expect(
