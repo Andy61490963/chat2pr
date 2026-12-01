@@ -1631,3 +1631,13 @@ it('舊檢索參照混入規劃時即時隱藏並由遷移清除，只保留一�
   await db.migrate();
   expect(await db.one('SELECT task_ids FROM rag_references WHERE audit_id=$1',[row.id])).toEqual({task_ids:[member.id]});
 });
+it('來源正文編輯提交時即停止舊規劃並釋放占用，清單直接顯示過期',async()=>{
+  const plan=await start((await seed(2)).source);
+  await db.transaction(async c=>{
+    await c.query("UPDATE messages SET text='虛構青瓷變更摘要',content_revision=content_revision+1 WHERE id='extra'");
+    expect.soft((await c.query('SELECT status FROM spec_plans WHERE id=$1',[plan.id])).rows).toEqual([{status:'stale'}]);
+    expect.soft((await c.query('SELECT item_id FROM spec_plan_claims WHERE plan_id=$1',[plan.id])).rows).toEqual([]);
+    expect.soft((await c.query('SELECT status,approved_version FROM tasks WHERE spec_plan_id=$1',[plan.id])).rows).toEqual([{status:'cancelled',approved_version:null}]);
+  });
+  expect((await app.inject({url:'/api/state',headers})).json().specPlans[0].status).toBe('stale');
+});

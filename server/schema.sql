@@ -877,14 +877,27 @@ BEGIN
  END IF;
 END $$;
 CREATE OR REPLACE FUNCTION erase_plan_source() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE plan_to_change uuid;
+DECLARE erase_text boolean := NEW.revoked OR NEW.received_at<=message_retention_cutoff();
 BEGIN
- IF NEW.revoked OR NEW.received_at<=message_retention_cutoff() THEN
-  PERFORM erase_spec_plan(p.id) FROM spec_plans p WHERE p.group_id=NEW.group_id AND p.status<>'discarded'
-   AND EXISTS(SELECT 1 FROM jsonb_each(p.snapshot) WHERE value->'sourceIds' ? NEW.id) ORDER BY p.id;
- END IF;
+ IF NOT erase_text AND (NEW.text,NEW.content_revision,NEW.image,NEW.image_mime,NEW.document_name,NEW.document_error)
+   IS NOT DISTINCT FROM (OLD.text,OLD.content_revision,OLD.image,OLD.image_mime,OLD.document_name,OLD.document_error) THEN RETURN NEW; END IF;
+ FOR plan_to_change IN SELECT p.id FROM spec_plans p WHERE p.group_id=NEW.group_id AND p.status<>'discarded'
+   AND EXISTS(SELECT 1 FROM jsonb_each(p.snapshot) WHERE value->'sourceIds' ? NEW.id) ORDER BY p.id LOOP
+  IF erase_text THEN PERFORM erase_spec_plan(plan_to_change);
+  ELSE
+   UPDATE spec_plans SET status='stale',version=version+1,work_id=NULL,detail='來源已編輯，請重新確認。'
+    WHERE id=plan_to_change AND status NOT IN ('discarded','stale');
+   IF FOUND THEN
+    UPDATE tasks SET status='cancelled',approved_version=NULL,updated_at=now() WHERE spec_plan_id=plan_to_change
+     AND status IN ('queued','budget_wait','running','reviewing','awaiting_approval');
+    DELETE FROM spec_plan_claims WHERE plan_id=plan_to_change;
+   END IF;
+  END IF;
+ END LOOP;
  RETURN NEW;
 END $$;
-CREATE OR REPLACE TRIGGER erase_spec_plan_source AFTER UPDATE OF revoked,received_at,text ON messages
+CREATE OR REPLACE TRIGGER erase_spec_plan_source AFTER UPDATE OF revoked,received_at,text,content_revision,image,image_mime,document_name,document_error ON messages
  FOR EACH ROW EXECUTE FUNCTION erase_plan_source();
 ALTER TABLE pick_lists DROP CONSTRAINT IF EXISTS pick_lists_group_id_root_id_key;
 CREATE INDEX IF NOT EXISTS pending_pick_lists ON pick_lists(group_id,created_at) WHERE closed_at IS NULL;
