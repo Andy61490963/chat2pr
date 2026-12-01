@@ -138,13 +138,18 @@ it.each(["群組","專案"])("任務索引等候%s外鍵時，工作票仍可由
     await gate.query(parent==="群組" ? "SELECT id FROM groups WHERE id=$1 FOR UPDATE" :
       "SELECT id FROM projects WHERE id=$1 FOR UPDATE", [parent==="群組"?"group-a":project]);
     indexing=new Retrieval(db,model()).indexBatch();
-    await vi.waitFor(async () => {
-      const waiting=await db.query<{query:string;mode:string}>(`SELECT a.query,l.mode FROM pg_stat_activity a
+    const waiting = await vi.waitFor(async () => {
+      const rows=await db.query<{query:string;mode:string}>(`SELECT a.query,l.mode FROM pg_stat_activity a
         JOIN pg_locks l ON l.pid=a.pid AND NOT l.granted
         WHERE a.datname=current_database() AND $1=ANY(pg_blocking_pids(a.pid))`,[owner]);
-      expect(waiting).toEqual([{query:expect.stringContaining(parent==="群組"?"FROM groups":"FROM projects"),mode:"ShareLock"}]);
+      expect(rows).toHaveLength(1);
+      return rows[0];
     },{timeout:5000});
-    expect(await db.query("SELECT ref_id FROM rag_pending WHERE kind='task' AND ref_id=$1 FOR UPDATE NOWAIT",[id])).toEqual([{ref_id:id}]);
+    const available = await db.query("SELECT ref_id FROM rag_pending WHERE kind='task' AND ref_id=$1 FOR UPDATE SKIP LOCKED",[id]);
+    expect({waiting, available}).toEqual({
+      waiting: {query:expect.stringContaining(parent==="群組"?"FROM groups":"FROM projects"),mode:"ShareLock"},
+      available:[{ref_id:id}],
+    });
   } finally {
     await gate.query("ROLLBACK");
     gate.release();

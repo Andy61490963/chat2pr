@@ -307,6 +307,40 @@ describe("接錯題時改正", () => {
     expect(after.version).toBe(t.version + 1);
     expect(after.project_routing?.followupOf?.id).toBe(right.id);
   });
+  it("兩題同時互相改接，只有一題變更，另一題收到不能接到後續追問的原因", async () => {
+    const left = await wrong();
+    const right = await wrong();
+    const gate = await db.pool.connect();
+    const start = () => Promise.all([relink(left, right.id), relink(right, left.id)]);
+    let requests: ReturnType<typeof start> | undefined;
+    try {
+      await gate.query("BEGIN");
+      const { rows: [owner] } = await gate.query("SELECT pg_backend_pid() AS pid FROM groups WHERE id='group-a' FOR UPDATE");
+      requests = start();
+      await vi.waitFor(async () => {
+        // 第一個等候者可能擋在資料列，第二個排在第一個等候者之後。
+        const blocked = await db.query(`WITH RECURSIVE waiting(pid) AS (
+          SELECT $1::int UNION SELECT a.pid FROM pg_stat_activity a JOIN waiting w ON w.pid=ANY(pg_blocking_pids(a.pid))
+          WHERE a.datname=current_database())
+          SELECT DISTINCT a.pid FROM waiting w JOIN pg_stat_activity a USING(pid) JOIN pg_locks l ON l.pid=a.pid
+          WHERE NOT l.granted AND a.query LIKE '%FOR NO KEY UPDATE OF g%'`, [owner.pid]);
+        expect(blocked).toHaveLength(2);
+      }, { timeout: 5000 });
+    } finally {
+      try { await gate.query("ROLLBACK"); } finally { gate.release(); }
+      await requests;
+    }
+    const results = await requests!;
+    expect(results.map(result => result.statusCode).sort()).toEqual([200, 422]);
+    expect(results.find(result => result.statusCode === 422)?.body).toContain("不能改接到這一題後面的追問");
+    const [changed, kept] = results[0].statusCode === 200 ? [left, right] : [right, left];
+    const after = await db.query("SELECT id,parent_id,version FROM tasks WHERE id=ANY($1::uuid[]) ORDER BY version DESC", [[left.id, right.id]]);
+    expect(after).toEqual([
+      { id: changed.id, parent_id: kept.id, version: changed.version + 1 },
+      { id: kept.id, parent_id: parent.id, version: kept.version },
+    ]);
+  });
+
   it("改成新話題：不再接續，等待確認專案", async () => {
     const t = await wrong();
     const r = await relink(t, null);
