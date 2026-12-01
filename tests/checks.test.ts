@@ -11,7 +11,8 @@ vi.mock("../server/config.js", async (original) => ({
   ...(await original<typeof import("../server/config.js")>()),
   secrets: () => ({ sessionSecret: "fictional-session-secret-for-tests" }),
 }));
-import { withTransactionOrder, expectNoWriteTransaction } from "./transaction-order.js";
+import { syncProjectRepos } from "../server/repo-missing.js";
+import { groupGate, queuedAt, withTransactionOrder, expectNoWriteTransaction } from "./transaction-order.js";
 import { db, reset, fixture, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { seal } from "../server/project-database.js";
@@ -328,6 +329,21 @@ describe("排程與通知", () => {
       3,
     );
   });
+  it.each(["調查", "盤點"])("定期調查與儲存庫盤點同時完成，%s先開始", async first => {
+    await activeHttp();
+    const investigate = () => runDueChecks(db, fakeRunner(["alert"]).call);
+    const inspect = () => syncProjectRepos(db, { locateRepo: async () => null });
+    const pair = first === "調查" ? [investigate, inspect] as const : [inspect, investigate] as const;
+    await queuedAt(groupGate, "group-a", pair[0], pair[1]);
+    expect(await db.one("SELECT enabled,repo_missing_at IS NOT NULL AS missing FROM projects WHERE id=$1", [project]))
+      .toEqual({ enabled: false, missing: true });
+    expect(await db.query("SELECT status,approved_version,project_id FROM tasks WHERE title LIKE '調查：%'"))
+      .toEqual(first === "調查" ? [{status:"awaiting_approval",approved_version:null,project_id:null}] : []);
+    expect(await notes("repo_missing")).toHaveLength(1);
+    expect(await db.query("SELECT kind FROM audit WHERE kind='repo_missing' AND task_id IS NULL")).toHaveLength(1);
+    expect(await db.query("SELECT outcome FROM scheduled_check_runs")).toEqual([{outcome:"alert"}]);
+  });
+
   it("檢查本身連續失敗 3 次就暫停並只通知管理者", async () => {
     await activeHttp();
     const r = fakeRunner(["error", "error", "error"]);

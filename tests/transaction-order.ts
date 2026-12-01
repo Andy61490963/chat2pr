@@ -37,7 +37,7 @@ export async function withTransactionOrder<T>(run: () => PromiseLike<T>, ...step
 export async function expectNoWriteTransaction() {
   const held = await db.query(`SELECT DISTINCT l.relation::regclass AS relation,l.mode
     FROM pg_stat_activity a JOIN pg_locks l USING(pid)
-    WHERE a.datname=current_database() AND a.state='idle in transaction' AND l.granted
+    WHERE a.datname=current_database() AND a.application_name<>'FixtureGroupGate329' AND a.state='idle in transaction' AND l.granted
       AND l.locktype='relation' AND l.mode<>'AccessShareLock'`);
   expect(held).toEqual([]);
 }
@@ -56,3 +56,56 @@ export const groupsBeforeProject = [
   /FROM groups g .*ORDER BY g.id FOR NO KEY UPDATE OF g/i,
   /FROM projects WHERE id=\$1 FOR UPDATE/i,
 ];
+
+/** 所有交易都抵達停點後才放行。探查失敗時保留當下各連線的鎖，仍讓另一筆進入。 */
+export function queuedAt(
+  sql: string, key: string | null, first: () => PromiseLike<unknown>, second: () => PromiseLike<unknown>,
+  probe?: () => Promise<unknown>,
+) {
+  return queuedOperations(sql,key,[first,second],probe);
+}
+
+export async function queuedOperations(
+  sql: string, key: string | null, operations: readonly (() => PromiseLike<unknown>)[], probe?: () => Promise<unknown>,
+) {
+  const gate = await db.pool.connect();
+  const pending: Promise<unknown>[] = [];
+  const conflicts: unknown[] = [];
+  try {
+    await gate.query("BEGIN");
+    await gate.query("SET LOCAL application_name='FixtureGroupGate329'");
+    const { rows: [owner] } = await gate.query("SELECT pg_backend_pid() AS pid");
+    await gate.query(sql, key === null ? [] : [key]);
+    for (const work of operations) {
+      pending.push(Promise.resolve(work()));
+      void pending.at(-1)!.catch(() => {});
+      const locks = await vi.waitFor(async () => {
+        const rows = await db.query<{ pid: number; waiting: string[] }>(`
+          WITH RECURSIVE waiting(pid) AS (
+            VALUES ($1::int) UNION SELECT a.pid FROM pg_stat_activity a
+            JOIN waiting w ON w.pid=ANY(pg_blocking_pids(a.pid)) WHERE a.datname=current_database()
+          ) SELECT w.pid,pg_blocking_pids(w.pid) AS blockers,
+              array_agg(concat_ws(' ',l.locktype,l.relation::regclass,l.mode,l.transactionid) ORDER BY l.locktype,l.relation,l.mode)
+                FILTER (WHERE l.granted) AS held,
+              coalesce(array_agg(concat_ws(' ',l.locktype,l.relation::regclass,l.mode,l.transactionid))
+                FILTER (WHERE NOT l.granted),'{}') AS waiting
+            FROM waiting w JOIN pg_locks l USING(pid) GROUP BY w.pid ORDER BY w.pid`, [owner.pid]);
+        expect(rows.filter(row => row.waiting.length)).toHaveLength(pending.length);
+        return rows;
+      }, { timeout: 5000 });
+      try {
+        await probe?.();
+      } catch (error) {
+        conflicts.push({ operation: pending.length, error: String(error), locks });
+      }
+    }
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+    await Promise.allSettled(pending);
+  }
+  expect(conflicts).toEqual([]);
+  return Promise.all(pending);
+}
+
+export const groupGate = "SELECT pg_backend_pid() AS pid FROM groups WHERE id=$1 FOR UPDATE";

@@ -1,4 +1,4 @@
-import { withTransactionOrder, groupsBeforeProject, expectNoWriteTransaction } from "./transaction-order.js";
+import { groupGate, queuedAt, withTransactionOrder, groupsBeforeProject, expectNoWriteTransaction } from "./transaction-order.js";
 import {
   afterAll,
   afterEach,
@@ -290,6 +290,23 @@ describe("專案資料庫連線", () => {
       error: "服務暫時無法完成操作，請檢查設定與服務狀態",
     });
   });
+
+  it.each((["擷取","刪除"] as const).flatMap(action => (["快照","解綁"] as const).map(first => ({action,first}))))(
+    "$action快照與解除綁定交錯，$first先開始，保留新設定及解綁結果", async ({action,first}) => {
+      const s = await scenario("auto");
+      await s.request("PUT","",connectionBody);
+      if (action === "刪除") expect((await s.request("POST","/snapshot")).statusCode).toBe(200);
+      const before = await s.project();
+      const change = () => s.request(action === "擷取" ? "POST" : "DELETE","/snapshot").then(r => expect(r.statusCode).toBe(200));
+      const unbind = () => app.inject({method:"PUT",url:"/api/groups/group-a",headers:s.headers,
+        payload:{name:"範例群組",project_ids:[],enabled:false}}).then(r => expect(r.statusCode).toBe(200));
+      const pair = first === "快照" ? [change,unbind] as const : [unbind,change] as const;
+      await queuedAt(groupGate,"group-a", pair[0], pair[1]);
+      expect(await s.project()).toMatchObject({enabled:false,validated_at:null,config_version:before.config_version+1});
+      expect(await db.query("SELECT 1 FROM group_projects WHERE group_id='group-a'")).toEqual([]);
+      expect((await s.request("GET")).json().snapshot === null).toBe(action === "刪除");
+    },
+  );
 
   it("擷取快照後顯示版本與物件數量；自動模式的專案作廢舊驗證並重新排程", async () => {
     const s = await scenario("auto");
