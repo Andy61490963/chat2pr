@@ -955,6 +955,22 @@ describe("按鈕回答後的純文字任務", () => {
     expect((await post(task, "relink", { parent_id: parent.id })).json()).toEqual({ id: task.id, status: "awaiting_approval" });
     expect((await detail(task.id)).task.approved_version).toBeNull();
   });
+  it.each(["已編輯", "已到期"] as const)("已完成查詢的來源%s，即使版本沒變，改接仍須確認", async reason => {
+    await start("discord");
+    const parent = await answeredParent();
+    await send({ text: "測試專案：請查報表設定" });
+    await triage(fresh => [explicitQuery(fresh)]);
+    const task = await latestTask();
+    expect(task.auto_continue_version).toBe(task.version);
+    expect(await run(task.id)).toMatchObject({ status: "answered", code: 1 });
+    const source = task.source_ids[0];
+    if (reason === "已編輯") await ingestDiscord(db, { type: "update", id: source.replace(/^discord:/, ""), channel, botId,
+      text: "測試專案：改查範例欄位", editedAt: new Date().toISOString() });
+    else await db.query("UPDATE messages SET received_at=now()-interval '60 days' WHERE id=$1", [source]);
+    expect((await latestTask()).version).toBe(task.version);
+    expect((await post(task, "relink", { parent_id: parent.id })).json()).toEqual({ id: task.id, status: "awaiting_approval" });
+    expect((await latestTask()).approved_version).toBeNull();
+  });
   it.each(combinations)("%s：回答後按任務類型執行，修改須先編輯與人工確認（%s）", async (where, mode) => {
       await start(where);
       const way = where === "line" ? "LINE 按鈕" : "Discord 按鈕";

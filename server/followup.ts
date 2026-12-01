@@ -3,6 +3,7 @@ import type { Database, DbClient } from "./db.js";
 import { AppError, classifyRisk, queryRisk, redact } from "./policy.js";
 import { approvalNotice, saveProjectConfirmation } from "./project-routing.js";
 import { imageBlockersFor } from "./image-context.js";
+import { changedSourceHashes } from "./task-context.js";
 import { assertContextText } from "./project-context.js";
 import type { Task } from "../shared/types.js";
 import { shortFollowupTitle } from "../shared/task-title.js";
@@ -420,7 +421,16 @@ export async function relinkTask(
       !t.question;
     // 改接不會改變圖片來源；先檢查，再用一次更新同時存下改接結果與狀態。
     const blockers = ready ? await imageBlockersFor(c, t) : undefined;
-    const auto = blockers?.length === 0 && t.auto_continue_version === t.version;
+    let auto = blockers?.length === 0 && t.auto_continue_version === t.version;
+    if (auto) {
+      const review = await c.query("SELECT 1 FROM messages WHERE group_id=$1 AND id=ANY($2::text[]) AND needs_source_review LIMIT 1", [t.group_id, t.source_ids]);
+      try {
+        auto = !review.rowCount && !(await changedSourceHashes(c, t, false)).size;
+      } catch (error) {
+        if (!(error instanceof AppError && error.statusCode === 409)) throw error;
+        auto = false;
+      }
+    }
     const routing = parent
       ? {
           status: "clear",
