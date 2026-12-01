@@ -76,7 +76,7 @@ export async function requestProjectInput(
   db: Database,
   project: Project,
   error: NeedsProjectInput,
-  projectRevision: string,
+  projectRevision: number,
 ) {
   const request: ProjectInputRequest = {
     id: randomUUID(),
@@ -100,12 +100,12 @@ export async function requestProjectInput(
       },
     ];
   }
-  await db.transaction(async (c) => {
+  return db.transaction(async (c) => {
     const changed = await c.query(
-      "UPDATE projects SET setup_input=$3,validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='等待你補充資訊',validation_error=NULL WHERE id=$1 AND config_version=$2 AND setup_input IS NULL AND repo=$4 AND xmin::text=$5 RETURNING id",
+      "UPDATE projects SET setup_input=$3,validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='等待你補充資訊',validation_error=NULL WHERE id=$1 AND config_version=$2 AND setup_input IS NULL AND repo=$4 AND repo_revision=$5 RETURNING id",
       [project.id, project.config_version, JSON.stringify(request), project.repo, projectRevision],
     );
-    if (!changed.rowCount) throw new AppError(409, "環境設定已變更，請重新驗證");
+    if (!changed.rowCount) return false;
     await c.query(
       "INSERT INTO notifications(kind,dedupe_key,text) VALUES('project_input',$1,$2) ON CONFLICT DO NOTHING",
       [
@@ -113,6 +113,7 @@ export async function requestProjectInput(
         `專案「${project.name}」（${project.repo}）需要你補充資訊。\n${request.questions.map((q, i) => `${i + 1}. ${q.question.slice(0, 300)}`).join("\n")}\n請到看板的專案資訊回覆完整問題；登入或驗證碼請在服務本身完成。`,
       ],
     );
+    return true;
   });
 }
 

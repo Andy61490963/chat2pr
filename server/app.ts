@@ -86,6 +86,7 @@ import { GitHub } from "./github.js";
 import { TargetBranch } from "./task-branch.js";
 import { registerProxy } from "./proxy.js";
 import {
+  type CheckedRepo,
   beginBindingChange,
   lockRepoGroups,
   markRepoMissing,
@@ -380,15 +381,15 @@ export async function buildApp(
         : event === "installation" && body.action === "deleted"
           ? (body.repositories ?? [])
           : [];
-    const checkedRepos = new Map<string, { project: string; revision: string; at?: RepoLocation }>();
+    const checkedRepos = new Map<string, { project: CheckedRepo; at?: RepoLocation }>();
     for (const r of removed) {
-      const p = await db.one<Project & { revision: string }>(
-        "SELECT p.*,p.xmin::text AS revision FROM projects p WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL",
+      const p = await db.one<Project & CheckedRepo>(
+        "SELECT p.* FROM projects p WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL",
         [r.full_name],
       );
       if (!p) continue;
-      const checked: { project: string; revision: string; at?: RepoLocation } = { project: p.id, revision: p.revision };
-      checkedRepos.set(r.full_name, checked);
+      const checked: { project: CheckedRepo; at?: RepoLocation } = { project: p };
+      checkedRepos.set(p.id, checked);
       try {
         const at = await github.locateRepo(
           p.repo,
@@ -414,10 +415,11 @@ export async function buildApp(
       )
         await markRepoMissing(c, body.repository.full_name, "deleted");
       if (checkedRepos.size > 1)
-        await lockRepoGroups(c, [...checkedRepos.values()].map(p => p.project));
-      for (const [repo, checked] of checkedRepos) {
-        if (checked.at) await repoFound(c, checked.project, checked.at, checked.revision);
-        else await markRepoMissing(c, repo, "access", checked.revision);
+        await lockRepoGroups(c, [...checkedRepos.keys()]);
+      for (const id of [...checkedRepos.keys()].sort()) {
+        const checked = checkedRepos.get(id)!;
+        if (checked.at) await repoFound(c, id, checked.at, checked.project);
+        else await markRepoMissing(c, checked.project.repo, "access", checked.project);
       }
       // 改名或轉移：GitHub 直接告訴我們新位置，專案跟過去就好。
       if (
@@ -430,15 +432,15 @@ export async function buildApp(
         const before = `${from?.user?.login ?? from?.organization?.login ?? owner}/${body.changes?.repository?.name?.from ?? name}`;
         const hit = (
           await c.query(
-            "SELECT id FROM projects WHERE repo_id=$1 OR (repo_id IS NULL AND lower(repo)=lower($2)) ORDER BY repo_id NULLS LAST LIMIT 1",
+            "SELECT id,repo,repo_revision,config_version FROM projects WHERE repo_id=$1 OR (repo_id IS NULL AND lower(repo)=lower($2)) ORDER BY repo_id NULLS LAST LIMIT 1",
             [body.repository.id, before],
           )
-        ).rows[0] as { id: string } | undefined;
+        ).rows[0] as CheckedRepo | undefined;
         if (hit)
           await repoFound(c, hit.id, {
             id: body.repository.id,
             full_name: body.repository.full_name,
-          });
+          }, hit);
       }
       if (body.pull_request && body.repository) {
         const p = body.pull_request;
@@ -1207,7 +1209,7 @@ export async function buildApp(
         .uuid()
         .parse((req.params as { id: string }).id),
       p = ProjectInput.parse(req.body),
-      old = await db.one<Project & { revision: string }>("SELECT p.*,p.xmin::text AS revision FROM projects p WHERE id=$1", [id]);
+      old = await db.one<Project & CheckedRepo>("SELECT p.* FROM projects p WHERE id=$1", [id]);
     if (!old) throw new AppError(404, "找不到專案");
     // 儲存庫找得到時不能換；找不到的專案才可以改指到現在的位置或另一個儲存庫。
     let repointed: RepoLocation | null = null;
@@ -1251,7 +1253,7 @@ export async function buildApp(
       if (changed) await lockRepoGroups(c, [id]);
       const row = (
         await c.query(
-          "UPDATE projects SET name=$2,base_branch=$3,image=$4,install_command=$5,test_command=$6,sensitive_paths=$7,enabled=$8,validated_at=CASE WHEN $9 THEN NULL ELSE validated_at END,config_version=config_version+CASE WHEN $9 THEN 1 ELSE 0 END,description=$11,index_paths=$12,setup_mode=$13,setup_plan=CASE WHEN $9 THEN NULL ELSE setup_plan END,setup_status=CASE WHEN $9 THEN NULL ELSE setup_status END,setup_input=CASE WHEN $9 THEN NULL ELSE setup_input END,collect_excludes=$14,sql_server=$15 WHERE id=$1 AND config_version=$10 AND xmin::text=$16 RETURNING *",
+          "UPDATE projects SET name=$2,base_branch=$3,image=$4,install_command=$5,test_command=$6,sensitive_paths=$7,enabled=$8,validated_at=CASE WHEN $9 THEN NULL ELSE validated_at END,config_version=config_version+CASE WHEN $9 THEN 1 ELSE 0 END,description=$11,index_paths=$12,setup_mode=$13,setup_plan=CASE WHEN $9 THEN NULL ELSE setup_plan END,setup_status=CASE WHEN $9 THEN NULL ELSE setup_status END,setup_input=CASE WHEN $9 THEN NULL ELSE setup_input END,collect_excludes=$14,sql_server=$15 WHERE id=$1 AND config_version=$10 AND repo_revision=$16 AND repo=$17 AND (NOT $8 OR validated_at IS NOT NULL) RETURNING *",
           [
             id,
             p.name,
@@ -1268,7 +1270,7 @@ export async function buildApp(
             p.setup_mode,
             p.collect_excludes,
             p.sql_server,
-            old.revision,
+            old.repo_revision, old.repo,
           ],
         )
       ).rows[0] as Project | undefined;
@@ -1311,8 +1313,8 @@ export async function buildApp(
       .parse((req.params as { id: string }).id);
     if (!enqueueValidation) throw new AppError(503, "工作佇列尚未啟動");
     // 「重新檢查」先問 GitHub 儲存庫現在在哪；搬家或改名的話直接接回，再照常驗證環境。
-    const missing = await db.one<Project & { revision: string }>(
-      "SELECT p.*,p.xmin::text AS revision FROM projects p WHERE id=$1 AND repo_missing_at IS NOT NULL",
+    const missing = await db.one<Project & CheckedRepo>(
+      "SELECT p.* FROM projects p WHERE id=$1 AND repo_missing_at IS NOT NULL",
       [id],
     );
     if (missing)
@@ -1321,7 +1323,7 @@ export async function buildApp(
           missing.repo,
           missing.repo_id ? Number(missing.repo_id) : null,
         );
-        if (found) await db.transaction((c) => repoFound(c, id, found, missing.revision));
+        if (found) await db.transaction((c) => repoFound(c, id, found, missing));
       } catch {
         // 查不到就照常驗證，由驗證結果說明原因。
       }

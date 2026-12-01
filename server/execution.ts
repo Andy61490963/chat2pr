@@ -167,7 +167,12 @@ export class ValidationPhaseError extends Error {
   }
 }
 
+function transientDatabaseError(error: unknown) {
+  if (!(error instanceof Error) || !("code" in error)) return false;
+  return /^(?:40P01|40001|08[0-9A-Z]{3}|57P0[123]|ECONNRESET|EPIPE)$/.test(String(error.code));
+}
 export function isTransientValidationFailure(error: unknown) {
+  if (transientDatabaseError(error)) return true;
   if (error instanceof ValidationPhaseError)
     return error.notice().failure.category === "transient";
   const message = error instanceof Error ? error.message : String(error);
@@ -655,18 +660,16 @@ export class Execution {
     const lock = await this.db.pool.connect();
     const lockName = `validate:${project.id}`;
     let acquired: boolean;
-    let missingSince: string | null;
-    let projectRevision: string;
+    let state: { locked: boolean; repo_revision: number; row_revision: string; enabled: boolean; valid: boolean; missing: boolean };
     try {
-      // 以資料庫時間保留微秒，驗證途中遺失或接回都會使這次結果過期。
-      const { rows: [state] } = await lock.query(
-        "SELECT pg_try_advisory_lock(hashtext($1)) AS locked,repo_missing_at::text AS missing_since,xmin::text AS revision FROM projects WHERE id=$2",
+      // 以取得驗證鎖當下的專案狀態決定如何保存結果及是否自動啟用。
+      const { rows } = await lock.query(
+        "SELECT pg_try_advisory_lock(hashtext($1)) AS locked,repo_revision,xmin::text AS row_revision,enabled,validated_at IS NOT NULL AS valid,repo_missing_at IS NOT NULL AS missing FROM projects WHERE id=$2",
         [lockName, project.id],
       );
+      state = rows[0];
       if (!state) throw new AppError(409, "專案已變更，請重新整理");
       acquired = state.locked;
-      missingSince = state.missing_since;
-      projectRevision = state.revision;
     } catch (error) {
       lock.release(true);
       throw error;
@@ -678,14 +681,15 @@ export class Execution {
     let plan: SetupPlan | null = null;
     let setupReservation: string | undefined;
     const deadline = Date.now() + 30 * 60 * 1000;
+    const superseded = new AppError(409, "環境設定已變更，請重新驗證");
     const current = async () => {
       if (Date.now() >= deadline)
         throw new AppError(408, "環境驗證已超過 30 分鐘，已停止並清理資源");
       const row = await this.db.one(
-        "SELECT 1 FROM projects WHERE id=$1 AND config_version=$2 AND repo=$3 AND repo_missing_at IS NOT DISTINCT FROM $4::timestamptz",
-        [project.id, project.config_version, project.repo, missingSince],
+        "SELECT 1 FROM projects WHERE id=$1 AND config_version=$2 AND repo=$3 AND repo_revision=$4",
+        [project.id, project.config_version, project.repo, state.repo_revision],
       );
-      if (!row) throw new AppError(409, "環境設定已變更，請重新驗證");
+      if (!row) throw superseded;
     };
     const progress = async (message: string) => {
       await current();
@@ -896,32 +900,39 @@ export class Execution {
           await c.query(
             // 驗證通過後自動啟用，但保留驗證期間管理者較新的停用選擇。
             `UPDATE projects SET validated_at=now(),validation_error=NULL,setup_plan=$4,setup_status=$5,
-               enabled=CASE WHEN enabled=$3 THEN true ELSE enabled END
-             WHERE id=$1 AND config_version=$2 AND repo=$6 AND repo_missing_at IS NOT DISTINCT FROM $7::timestamptz
-               AND (xmin::text=$8 OR (enabled<>$3 AND validated_at IS NOT NULL AND repo_id IS NOT DISTINCT FROM $9::bigint))
+               enabled=CASE WHEN $3 THEN enabled WHEN NOT $8 OR xmin::text=$9 THEN true ELSE enabled END
+             WHERE id=$1 AND config_version=$2 AND repo=$6 AND repo_revision=$7
              RETURNING *`,
             [
               project.id,
               project.config_version,
-              project.enabled,
+              state.enabled,
               plan ? JSON.stringify(plan) : null,
               plan
                 ? verificationLabel(plan).status
                 : "手動指令執行完成；測試範圍依指令設定",
-              project.repo, missingSince, projectRevision, project.repo_id,
+              project.repo, state.repo_revision, state.valid, state.row_revision,
             ],
           )
         ).rows[0] as Project | undefined;
         if (row) await validatedWhileMissing(c, row);
         return row;
       });
-      if (!validated) throw new AppError(409, "環境設定已變更，請重新驗證");
+      if (!validated) throw superseded;
       await recordBaselinePass(this.db, project.id, project.base_branch, sha);
     } catch (e) {
-      // 遺失後又接回時，遺失時間會恢復為空。舊驗證的錯誤或補問不可覆寫新設定。
+      const reportSuperseded = async () => {
+        const text = `專案「${project.name}」在驗證期間已變更，本次結果已略過。請核對儲存庫位置與環境設定，再重新驗證。`;
+        await this.db.query("INSERT INTO notifications(kind,dedupe_key,text) VALUES('validation_superseded',$1,$2) ON CONFLICT DO NOTHING",
+          [`validation-superseded:${runId}`, text]);
+        return superseded;
+      };
+      if (e === superseded) throw await reportSuperseded();
+      // 資料庫交易或連線失敗沒有驗證結果。交回原佇列有限次數重試。
+      if (transientDatabaseError(e) || (state.missing && isTransientValidationFailure(e))) throw e;
       const saveFailure = async (sql: string, params: unknown[]) => {
         const saved = await this.db.one(sql + " RETURNING id", params);
-        if (!saved) throw new AppError(409, "環境設定已變更，請重新驗證");
+        if (!saved) throw await reportSuperseded();
       };
       if (
         e instanceof SubscriptionBlocked &&
@@ -931,13 +942,13 @@ export class Execution {
           ? e.message
           : `${e.message}，確認你有可用額度後會自動繼續驗證。`;
         await saveFailure(
-          "UPDATE projects SET setup_status=$2,validation_error=NULL WHERE id=$1 AND config_version=$3 AND repo=$4 AND xmin::text=$5",
-          [project.id, `${projectQuotaWaitPrefix}${quotaWait}`, project.config_version, project.repo, projectRevision],
+          "UPDATE projects SET setup_status=$2,validation_error=NULL WHERE id=$1 AND config_version=$3 AND repo=$4 AND repo_revision=$5",
+          [project.id, `${projectQuotaWaitPrefix}${quotaWait}`, project.config_version, project.repo, state.repo_revision],
         );
         return { ok: false, quota: quotaWait };
       }
       if (e instanceof NeedsProjectInput) {
-        await requestProjectInput(this.db, project, e, projectRevision);
+        if (!await requestProjectInput(this.db, project, e, state.repo_revision)) throw await reportSuperseded();
         return { ok: false, waiting: true };
       }
       // 已經驗證通過的專案重新驗證時，碰到 AI 服務、訂閱或網路的暫時性問題：
@@ -950,24 +961,24 @@ export class Execution {
         e instanceof ValidationPhaseError ? e.notice(project) : undefined;
       const shown = redact(phaseFailure?.text ?? message);
       if (
-        project.validated_at &&
+        state.valid &&
         (isTransientValidationFailure(e) || subscriptionLimited(message))
       ) {
         await saveFailure(
-          "UPDATE projects SET setup_status=$2,validation_error=$3 WHERE id=$1 AND config_version=$4 AND validated_at IS NOT NULL AND repo=$5 AND xmin::text=$6",
+          "UPDATE projects SET setup_status=$2,validation_error=$3 WHERE id=$1 AND config_version=$4 AND validated_at IS NOT NULL AND repo=$5 AND repo_revision=$6",
           [
             project.id,
             `重新驗證遇到暫時性問題，沿用先前通過的設定；稍後再按「${validateLabel(project)}」`,
             shown,
             project.config_version,
-            project.repo, projectRevision,
+            project.repo, state.repo_revision,
           ],
         );
         throw e;
       }
       await saveFailure(
-        "UPDATE projects SET validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='驗證未完成',validation_error=$2 WHERE id=$1 AND config_version=$3 AND repo=$4 AND xmin::text=$5",
-        [project.id, shown, project.config_version, project.repo, projectRevision],
+        "UPDATE projects SET validated_at=NULL,enabled=false,setup_plan=NULL,setup_status='驗證未完成',validation_error=$2 WHERE id=$1 AND config_version=$3 AND repo=$4 AND repo_revision=$5",
+        [project.id, shown, project.config_version, project.repo, state.repo_revision],
       );
       throw e;
     } finally {

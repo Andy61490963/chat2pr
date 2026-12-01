@@ -38,7 +38,7 @@ const job = {
 } as JobWithMetadata<ValidationJob>;
 
 function scenario() {
-  const active = { pending: false, revision: "17" };
+  const active = { pending: false, revision: 17 };
   const transactionQuery = vi.fn(async (sql: string) => {
     if (sql.includes("SELECT config_version")) return { rows: [project] };
     if (sql.includes("UPDATE projects SET validated_at=now()"))
@@ -56,7 +56,7 @@ function scenario() {
     return [];
   });
   const lock = {
-    query: vi.fn(async () => ({ rows: [{ locked: true, missing_since: null, revision: active.revision }] })),
+    query: vi.fn(async () => ({ rows: [{ locked: true, repo_revision: active.revision, row_revision: '17', enabled: project.enabled, valid: !!project.validated_at, missing: false }] })),
     release: vi.fn(),
   };
   const db = {
@@ -174,7 +174,7 @@ it("暫時查不到訂閱額度時交由佇列重試", async () => {
 it("專案在驗證中變更，舊的連線錯誤直接結束且不重排工作", async () => {
   const s = scenario();
   s.prepare.mockImplementationOnce(async () => {
-    s.active.revision = "18";
+    s.active.revision = 18;
     throw new Error("執行器連線失敗（ETIMEDOUT）");
   });
   await expect(s.queue.work(job, s.execution)).resolves.toBeUndefined();
@@ -194,7 +194,7 @@ it("同一專案重複驗證時，只在交易內排入一個工作", async () =
 it("等舊驗證釋放鎖時保存等待原因與剩餘重試次數", async () => {
   const s = scenario();
   s.active.pending = true;
-  s.lock.query.mockResolvedValueOnce({ rows: [{ locked: false, missing_since: null, revision: s.active.revision }] });
+  s.lock.query.mockResolvedValueOnce({ rows: [{ locked: false, repo_revision: s.active.revision, row_revision: '17', enabled: project.enabled, valid: false, missing: false }] });
   const retry = { ...job, retryCount: 1 };
   await s.queue.work(retry, s.execution);
   expect(s.send).toHaveBeenCalledExactlyOnceWith(

@@ -6,6 +6,7 @@ import { repoNotice } from "../shared/project-setup.js";
 
 export type RepoGoneReason = "deleted" | "access" | "missing";
 export type RepoLocation = { id: number; full_name: string };
+export type CheckedRepo = Pick<Project, "id" | "repo" | "config_version"> & { repo_revision: number };
 const reasons: Record<RepoGoneReason, string> = {
   deleted: "已在 GitHub 上刪除",
   access: "已移除 GitHub App 的存取權",
@@ -51,13 +52,14 @@ export async function markRepoMissing(
   c: DbClient,
   repo: string,
   reason: RepoGoneReason,
-  revision?: string,
+  checked?: CheckedRepo,
 ) {
-  await lockRepoGroups(c, [], [repo]);
+  await lockRepoGroups(c, checked ? [checked.id] : [], checked ? [] : [repo]);
   const project = (
     await c.query(
-      "SELECT * FROM projects WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL AND ($2::text IS NULL OR xmin::text=$2) FOR UPDATE",
-      [repo, revision],
+      `SELECT * FROM projects WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL
+       AND ($2::uuid IS NULL OR (id=$2 AND repo_revision=$3 AND config_version=$4)) FOR UPDATE`,
+      [repo, checked?.id, checked?.repo_revision, checked?.config_version],
     )
   ).rows[0] as Project | undefined;
   if (!project) return null;
@@ -199,11 +201,13 @@ export async function repoFound(
   c: DbClient,
   projectId: string,
   found: RepoLocation,
-  revision?: string,
+  checked?: CheckedRepo,
 ) {
   await lockRepoGroups(c, [projectId]);
   const p = (
-    await c.query("SELECT * FROM projects WHERE id=$1 AND ($2::text IS NULL OR xmin::text=$2) FOR UPDATE", [projectId, revision])
+    await c.query(`SELECT * FROM projects WHERE id=$1 AND ($2::integer IS NULL OR
+      (repo_revision=$2 AND repo=$3 AND config_version=$4)) FOR UPDATE`,
+      [projectId, checked?.repo_revision, checked?.repo, checked?.config_version])
   ).rows[0] as Project | undefined;
   if (!p) return;
   const moved = found.full_name.toLowerCase() !== p.repo.toLowerCase();
@@ -345,9 +349,9 @@ export async function syncProjectRepos(
   github: Pick<GitHub, "locateRepo">,
   scope: "all" | "present" | "missing" = "all",
 ) {
-  const projects = await db.query<Project & { revision: string }>(
+  const projects = await db.query<Project & CheckedRepo>(
     // 從沒驗證過、也沒綁群組的專案（例如剛建立、App 還沒安裝）不需要提醒。
-    "SELECT p.*,p.xmin::text AS revision FROM projects p WHERE (validated_at IS NOT NULL OR repo_missing_at IS NOT NULL OR EXISTS(SELECT 1 FROM group_projects gp WHERE gp.project_id=p.id)) AND ($1='all' OR (repo_missing_at IS NOT NULL)=($1='missing')) ORDER BY created_at",
+    "SELECT p.* FROM projects p WHERE (validated_at IS NOT NULL OR repo_missing_at IS NOT NULL OR EXISTS(SELECT 1 FROM group_projects gp WHERE gp.project_id=p.id)) AND ($1='all' OR (repo_missing_at IS NOT NULL)=($1='missing')) ORDER BY created_at",
     [scope],
   );
   for (const p of projects) {
@@ -359,8 +363,8 @@ export async function syncProjectRepos(
       if (found ? !p.repo_missing_at && p.repo === found.full_name && Number(p.repo_id) === found.id : p.repo_missing_at)
         continue;
       await db.transaction(async (c) => {
-        if (found) await repoFound(c, p.id, found, p.revision);
-        else await markRepoMissing(c, p.repo, "missing", p.revision);
+        if (found) await repoFound(c, p.id, found, p);
+        else await markRepoMissing(c, p.repo, "missing", p);
       });
     } catch {
       // GitHub 暫時查不到（網路、5xx、憑證）不代表儲存庫不在，下次再查。
