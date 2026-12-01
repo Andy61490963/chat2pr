@@ -24,6 +24,12 @@ import {
 } from "../server/execution.js";
 import { GitHub, BranchUnavailable } from "../server/github.js";
 import { Line } from "../server/line.js";
+import { dashboardAlerts } from "../server/dashboard-alerts.js";
+import { flushLinePrivate, prepareDigest } from "../server/line-private.js";
+import { LineChatPlatform } from "../server/line-platform.js";
+import { DiscordChatPlatform } from "../server/discord-platform.js";
+import { flushDiscordNotifications } from "../server/discord-notifications.js";
+import { discordId } from "../server/chat-platform.js";
 import { Budget } from "../server/budget.js";
 import { Tasks } from "../server/tasks.js";
 import { recoverInterrupted, startJobs } from "../server/jobs.js";
@@ -154,6 +160,34 @@ async function scenario() {
     publishedFiles,
   };
 }
+async function checkNotice(taskId: string, kind: string, live: boolean) {
+  const notice = await db.one<{ id: string }>("SELECT id FROM notifications WHERE task_id=$1 AND kind=$2", [taskId, kind]);
+  const alerts = (await dashboardAlerts(db, true)).filter(row => row.id === notice.id ||
+    (kind === "input_required" && row.kind === "group_question" && row.task_id === taskId));
+  expect(alerts.some(row => row.id === notice.id)).toBe(true);
+  expect(alerts.filter(row => row.disposition === "action" || row.disposition === "inbox")).toHaveLength(live ? 1 : 0);
+  if (!live) expect(alerts.every(row => row.disposition === "resolved")).toBe(true);
+  expect(((await prepareDigest(db, "all"))?.itemIds ?? []).includes(notice.id)).toBe(live);
+  return notice.id;
+}
+
+it("必要測試失敗後重試並發布，只提醒目前待處理的結果，不會把群組通知送進私訊", async () => {
+  const run = await scenario();
+  run.change({ failTests: true });
+  await run.execution.execute(run.task.id);
+  await checkNotice(run.task.id, "failed", true);
+  const failed = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [run.task.id]);
+  await dashboardAction(failed.id, "retry", failed.version);
+  await checkNotice(failed.id, "failed", false);
+  run.change({});
+  await run.execution.execute(failed.id);
+  await checkNotice(failed.id, "ready", true);
+  const group = await db.query<{ id: string; kind: string }>("SELECT id,kind FROM notifications WHERE task_id=$1 AND group_id IS NOT NULL ORDER BY kind", [failed.id]);
+  expect(group.map(row => row.kind)).toEqual(expect.arrayContaining(["group_failed", "group_ready"]));
+  const digest = await prepareDigest(db, "all");
+  for (const row of group) expect(digest?.itemIds).not.toContain(row.id);
+});
+
 it("派工只把這筆任務採用的文件文字交給開發執行器", async () => {
   const s = await scenario();
   await db.query(`INSERT INTO messages(id,group_id,type,document_name,text) VALUES
@@ -1033,6 +1067,85 @@ it("原先有風險理由也不代表核准所有敏感檔案", async () => {
   expect(task.pending_paths).toEqual(["server/auth.ts"]);
   expect(s.counts().published).toBe(0);
 });
+it.each([false, true])("敏感候選升版後，鈴鐺與私訊保留待核准的通知（舊鍵：%s）", async (legacy) => {
+  const run = await scenario();
+  run.change({ sensitive: true });
+  await run.execution.execute(run.task.id);
+  const task = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [run.task.id]);
+  expect(task.status).toBe("awaiting_approval");
+  const notice = await db.one<{ id: string; dedupe_key: string }>(
+    "SELECT id,dedupe_key FROM notifications WHERE task_id=$1 AND kind='risk'", [task.id],
+  );
+  if (legacy) {
+    await db.query("UPDATE notifications SET dedupe_key=$2 WHERE id=$1", [notice.id, `risk:${task.id}:${run.task.version}`]);
+  } else {
+    expect(notice.dedupe_key).toBe(`risk:${task.id}:${task.version}`);
+  }
+  expect(await dashboardAlerts(db, true)).toContainEqual(expect.objectContaining({ id: notice.id, disposition: "inbox" }));
+  expect((await prepareDigest(db, "action"))?.itemIds).toContain(notice.id);
+  await dashboardAction(task.id, "approve", task.version);
+  expect(await dashboardAlerts(db, true)).toContainEqual(expect.objectContaining({ id: notice.id, disposition: "resolved" }));
+  expect((await prepareDigest(db, "action"))?.itemIds ?? []).not.toContain(notice.id);
+});
+
+it("升級前已留在看板的舊鍵仍有待核准鈴鐺，不竄改投遞歷史", async () => {
+  const run = await scenario();
+  run.change({sensitive:true});
+  await run.execution.execute(run.task.id);
+  const task = await db.one<Task>("SELECT * FROM tasks WHERE id=$1",[run.task.id]);
+  const stored = await db.one<{id:string;sent_at:Date}>("UPDATE notifications SET dedupe_key=$2,sent_at=now(),last_error='已留在看板鈴鐺' WHERE task_id=$1 AND kind='risk' RETURNING id,sent_at",[task.id,`risk:${task.id}:${run.task.version}`]);
+  expect(await dashboardAlerts(db,true)).toContainEqual(expect.objectContaining({id:stored.id,disposition:"inbox"}));
+  expect((await prepareDigest(db,"action"))?.itemIds ?? []).not.toContain(stored.id);
+  expect(await db.one("SELECT sent_at,last_error FROM notifications WHERE id=$1",[stored.id])).toEqual({sent_at:stored.sent_at,last_error:"已留在看板鈴鐺"});
+  await dashboardAction(task.id,"reject",task.version);
+  expect(await dashboardAlerts(db,true)).toContainEqual(expect.objectContaining({id:stored.id,disposition:"resolved"}));
+});
+
+it.each(["LINE", "Discord"])("%s 送敏感候選提醒失敗，管理者拒絕後不再補送", async platform => {
+  const run = await scenario();
+  run.change({ sensitive: true });
+  await run.execution.execute(run.task.id);
+  const pending = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [run.task.id]);
+  expect(pending.status).toBe("awaiting_approval");
+  await db.query("UPDATE settings SET value=value || $1::jsonb", [JSON.stringify({
+    admin_notify_platform: platform.toLowerCase(), admin_line_id: "ExampleAdmin", admin_discord_id: discordId("305"), line_private_mode: "action",
+  })]);
+  const discord = new DiscordChatPlatform({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn() });
+  const send = vi.spyOn(platform === "LINE" ? LineChatPlatform.prototype : discord, "sendToAdmin").mockRejectedValue(new Error("示範投遞失敗"));
+  const flush = () => platform === "LINE" ? flushLinePrivate(db, "ExampleToken305") : flushDiscordNotifications(db, discord);
+  try {
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1]).toContain(`實際修改需要審核：${pending.title}`);
+    await dashboardAction(pending.id, "reject", pending.version);
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await dashboardAlerts(db, true)).toContainEqual(expect.objectContaining({ task_id: pending.id, kind: "risk", disposition: "resolved" }));
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it("專案設定再次升版後，舊風險通知不取代目前的核准通知", async () => {
+  const run = await scenario();
+  run.change({ sensitive: true });
+  await run.execution.execute(run.task.id);
+  const pending = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [run.task.id]);
+  const old = await db.one<{id:string}>("SELECT id FROM notifications WHERE task_id=$1 AND kind='risk'", [pending.id]);
+  await db.query("UPDATE projects SET config_version=config_version+1 WHERE id=$1", [pending.project_id]);
+  const current = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [pending.id]);
+  expect(current.version).toBeGreaterThan(pending.version);
+  expect(current.status).toBe("awaiting_approval");
+  const live = await db.one<{id:string;dedupe_key:string}>("SELECT id,dedupe_key FROM notifications WHERE task_id=$1 AND kind='approval' ORDER BY created_at DESC LIMIT 1", [pending.id]);
+  expect(live.dedupe_key).toBe(`approval:${current.id}:${current.version}`);
+  const alerts = await dashboardAlerts(db,true);
+  expect(alerts).toContainEqual(expect.objectContaining({id:old.id,disposition:"resolved"}));
+  expect(alerts).toContainEqual(expect.objectContaining({id:live.id,disposition:"inbox"}));
+  const digest = await prepareDigest(db,"action");
+  expect(digest?.itemIds).toContain(live.id);
+  expect(digest?.itemIds).not.toContain(old.id);
+});
+
 it("安裝與基底測試都通過後才自動啟用專案，清除舊錯誤", async () => {
   const s = await scenario();
   await db.query(
@@ -1355,6 +1468,9 @@ it("中斷回收時執行器連不上：同一輪照樣排通知、更新佇列�
   expect(
     await db.query("SELECT 1 FROM notifications WHERE kind='interrupted'"),
   ).toHaveLength(1);
+  await checkNotice(s.task.id, "interrupted", true);
+  await dashboardAction(s.task.id, "retry", (await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [s.task.id])).version);
+  await checkNotice(s.task.id, "interrupted", false);
 });
 it("收尾時取消失敗留下的紀錄：任務已回答就只收尾，不通知「執行曾中斷」", async () => {
   const s = await scenario();
@@ -2547,6 +2663,9 @@ it.each(["change", "query"])(
         "dashboard",
       ),
     ).rejects.toThrow("補充回答");
+    await checkNotice(pending.id, "input_required", true);
+    await dashboardAction(pending.id, "reject", pending.version);
+    await checkNotice(pending.id, "input_required", false);
   },
 );
 

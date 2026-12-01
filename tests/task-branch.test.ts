@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import { checkMigratedApproval } from "./migrated-approval.js";
 import { buildApp } from "../server/app.js";
 import { GitHub, BranchUnavailable } from "../server/github.js";
 import { Triage } from "../server/triage.js";
@@ -335,6 +336,7 @@ it("分支升級不沿用舊確認，歷史已完成任務保持原樣且可重�
   });
   await db.migrate();
   expect((await detail(t.id)).task.version).toBe(2);
+  await checkMigratedApproval(t.id, 2);
 });
 it("向 GitHub 確認分支時不握著任務的鎖", async () => {
   const t = await task();

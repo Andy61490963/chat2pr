@@ -2103,18 +2103,16 @@ ${querySummary(answer)}`,
               "UPDATE runs SET result=jsonb_set(result,'{candidate,resumeVersion}',to_jsonb($2::int)) WHERE id=$1",
               [runId, version],
             );
+            await c.query(
+              "INSERT INTO notifications(task_id,kind,dedupe_key,text) VALUES($1,'risk',$2,$3) ON CONFLICT DO NOTHING",
+              [task.id, `risk:${task.id}:${version}`, `實際修改需要審核：${task.title}`],
+            );
             return true;
           });
           if (!sent) {
             await assertCurrent();
             throw new AppError(409, "任務已取消或狀態已改變，已停止這次執行");
           }
-          await this.line.notify(
-            task.id,
-            "risk",
-            `risk:${task.id}:${task.version}`,
-            `實際修改需要審核：${task.title}`,
-          );
           return;
         }
         const test = await phase("test", { command: testCommand });

@@ -22,6 +22,7 @@ import { livePickListNotice, pickListNotice } from "./pick-lists.js";
 import { groupReplyStillUncertain } from "./reply-uncertain.js";
 import { redact } from "./policy.js";
 import { liveStuckNotice } from "./stuck-tasks.js";
+import { taskNoticeBranches } from "./task-notice.js";
 
 export const privateActionKinds = [
   "connection_secrets_updated",
@@ -67,6 +68,7 @@ export async function prepareDigest(db: Database, mode: LinePrivateMode, lowQuot
            OR ($6 AND n.kind='check' AND (n.dedupe_key LIKE 'check-system:%' OR n.text LIKE '⚠️ %'))))
          OR (n.kind='reply_uncertain' AND NOT ${groupReplyStillUncertain})
          OR (${pickListNotice} AND NOT ${livePickListNotice})
+         OR EXISTS (SELECT 1 FROM tasks t WHERE t.id=n.task_id AND (CASE ${taskNoticeBranches} END) IS FALSE)
          OR (n.kind='stuck_tasks' AND NOT ${liveStuckNotice})
          OR (n.kind='service_down' AND NOT EXISTS (
            SELECT 1 FROM service_health h WHERE h.name=split_part(n.dedupe_key,':',2)
