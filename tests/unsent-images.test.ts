@@ -846,7 +846,10 @@ describe("按鈕回答後的純文字任務", () => {
         expect(await db.query("SELECT * FROM task_project_confirmations WHERE task_id=$1", [task.id])).toEqual([]);
         expect(await db.query("SELECT id FROM runs WHERE task_id=$1", [task.id])).toEqual([]);
         expect(await db.query("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${task.id}:${after.version}`])).toEqual([{ text: expect.stringContaining("已收到回答，等待管理者確認") }]);
-        if (branch === "缺分支") return;
+        if (branch === "缺分支") {
+          vi.spyOn(GitHub.prototype, "base").mockResolvedValue("base-sha");
+          await must(task.id, "target", { target_branch: "main" });
+        }
         await must(task.id, "approve");
       } else expect(after.approved_version).toBe(after.version);
       expect(await run(task.id)).toMatchObject({ status: "answered", code: 1 });
@@ -868,6 +871,37 @@ describe("按鈕回答後的純文字任務", () => {
     expect(updated.auto_continue_version).toBe(valid ? updated.version : null);
     await memberAnswer(updated, "看板回答");
     expect((await latestTask()).status).toBe(valid ? "queued" : "awaiting_approval");
+  });
+
+  it.each(["換分支", "換類型", "改假設", "重新開啟", "修改需求", "指定其他專案", "加入參考專案"] as const)("%s升版後不能沿用先前許可", async action => {
+    const [other] = await db.query<{ id: string }>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('示範專案','sample/example',true,now()) RETURNING id");
+    await db.query("INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)", [group, other.id]);
+    const task = await waitingQuery("可用", 0);
+    expect(task.auto_continue_version).toBe(task.version);
+    switch (action) {
+      case "換分支":
+        vi.spyOn(GitHub.prototype, "base").mockResolvedValue("base-sha");
+        await must(task.id, "target", { target_branch: "develop" }); break;
+      case "換類型":
+        await must(task.id, "mode", { mode: "change" });
+        await must(task.id, "mode", { mode: "query" }); break;
+      case "改假設":
+        await db.query(`UPDATE tasks SET assumptions='["每月整理"]' WHERE id=$1`, [task.id]);
+        await must(task.id, "assumption", { index: 0, value: "每週整理" }); break;
+      case "重新開啟":
+        await must(task.id, "reject", { end_reason: "unclear" });
+        await must(task.id, "reopen"); break;
+      case "修改需求": await must(task.id, "amend", amendment); break;
+      case "指定其他專案": await must(task.id, "assign", { project_id: other.id }); break;
+      case "加入參考專案": await must(task.id, "assign", { related_project_ids: [other.id] }); break;
+    }
+    const updated = await latestTask();
+    expect(updated.version).toBeGreaterThan(task.version);
+    expect(updated.auto_continue_version).not.toBe(updated.version);
+    const response = await post(updated, "answer", { text: "六月" });
+    if (action === "修改需求") expect(response.statusCode).toBe(409);
+    else expect(response.json()).toMatchObject({ status: "awaiting_approval" });
+    expect(await db.query("SELECT id FROM runs WHERE task_id=$1", [task.id])).toEqual([]);
   });
 
   it("改接到已確認的上一題不能替代本版許可", async () => {
