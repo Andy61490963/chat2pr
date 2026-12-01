@@ -297,7 +297,7 @@ it.each([
   }
 });
 
-it("工作程序收到第三次資料庫故障後由佇列結束工作，環境頁可重新驗證", async () => {
+it.each(["載入專案", "執行驗證"])("工作程序%s時第三次資料庫故障，由佇列結束工作，環境頁可重新驗證", async (stage) => {
   const id = await fixture();
   await boss.updateQueue("validate", { retryDelay: 0, retryBackoff: false });
   const queue = new ValidationQueue(db, boss);
@@ -306,13 +306,16 @@ it("工作程序收到第三次資料庫故障後由佇列結束工作，環境�
     "validate",
     { includeMetadata: true, pollingIntervalSeconds: 1 },
     safeQueueHandler(async (jobs: JobWithMetadata<ValidationJob>[]) => {
-      for (const job of jobs)
-        await queue.work(job, {
-          validate: async () => {
-            counts.push(job.retryCount);
-            throw Object.assign(new Error("範例資料庫中斷"), { code: "57P01" });
-          },
-        });
+      for (const job of jobs) {
+        counts.push(job.retryCount);
+        const error = Object.assign(new Error("範例資料庫中斷"), { code: "57P01" });
+        const read = stage === "載入專案" ? vi.spyOn(db, "one").mockRejectedValueOnce(error) : undefined;
+        try {
+          await queue.work(job, { validate: async () => { throw error; } });
+        } finally {
+          read?.mockRestore();
+        }
+      }
     }),
   );
   await queue.enqueue(id);
