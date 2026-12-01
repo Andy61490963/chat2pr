@@ -47,15 +47,6 @@ export function assessBranch(
   const roots = messages.filter(
     (m) => !m.contextOnly && d.sourceIds.includes(m.id),
   );
-  const mentions = (text: string, name: string) =>
-    new RegExp(
-      `(?<![A-Za-z0-9_/.-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_/.-])`,
-      "u",
-    ).test(text);
-  const names = catalog?.names ?? [project.base_branch];
-  const named = names.filter((name) =>
-    roots.some((m) => mentions(m.text ?? "", name)),
-  );
   const branchWords = roots.some((m) =>
     /分支|\bbranch\b|refs\/heads\/|主線|主幹/iu.test(m.text ?? ""),
   );
@@ -67,6 +58,15 @@ export function assessBranch(
       ...result(null, "uncertain", "請先選擇專案，再確認目標分支"),
       unresolved: branchWords || parsed.data?.basis === "explicit",
     };
+  const mentions = (text: string, name: string) =>
+    new RegExp(
+      `(?<![A-Za-z0-9_/.-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_/.-])`,
+      "u",
+    ).test(text);
+  const names = catalog?.names ?? [project.base_branch];
+  const named = names.filter((name) =>
+    roots.some((m) => mentions(m.text ?? "", name)),
+  );
   // 舊版判讀資料只可沿用沒有分支指示的專案預設，不能把未知指示默默降級。
   const choice = parsed.success
     ? parsed.data

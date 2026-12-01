@@ -134,6 +134,10 @@ async function supplement(id: string, extra: (fresh: Message[]) => Partial<Triag
   await triage((fresh) => [query(fresh, { relatedTaskId: id, ...extra(fresh) })]);
   const task = await read(id);
   expect((await latest()).id).toBe(id);
+  if (task.status === "awaiting_approval") {
+    const notice = await db.one<{ text: string }>("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${id}:${task.version}`]);
+    for (const reason of reviewHoldReasons(task)) expect(notice.text).toContain(reason);
+  }
   return task;
 }
 
@@ -190,10 +194,7 @@ async function run(id: string, prompt?: string, base?: () => Promise<string>) {
 async function expectWaiting(task: Task, holds?: ReviewHolds | null) {
   if (holds !== undefined) {
     expect(task.review_holds).toEqual(holds);
-    const shown = (await detail(task.id)).task;
-    expect(shown.review_holds).toEqual(holds);
-    const [notice] = await db.query<{ text: string }>("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${task.id}:${task.version}`]);
-    if (notice) for (const reason of reviewHoldReasons(shown)) expect(notice.text).toContain(reason);
+    expect((await detail(task.id)).task.review_holds).toEqual(holds);
   }
   const runs = await db.query("SELECT id FROM runs WHERE task_id=$1", [task.id]);
   expect(task).toMatchObject({ status: "awaiting_approval", approved_version: null });
@@ -440,12 +441,14 @@ describe("來源原因不會因後續變化而消失", () => {
     await db.query("UPDATE messages SET received_at=now()-interval '31 days' WHERE id=$1", [task.source_ids[0]]);
     await expectWaiting(await supplement(task.id), { source: 2 });
   });
-  it("已回答的查詢來源撤回後重新處理，補充不會自動執行", async () => {
+  it("已回答的查詢來源撤回後改接，補充不會自動執行", async () => {
+    const parent = await ask("測試專案：請查上一題", () => ({ title: "上一題" }));
+    await expectAutomatic(parent);
     const task = await ask("測試專案：請查範例報表");
     await expectAutomatic(task);
     await revoke(task.source_ids[0]);
-    expect((await read(task.id)).version).toBe(task.version);
-    await act(task.id, "amend", { summary: "查範例報表", acceptance: ["列出設定"] });
+    expect(await read(task.id)).toMatchObject({ status: "answered", version: 1, review_holds: {} });
+    expect((await post(task, "relink", { parent_id: parent.id })).json().status).toBe("awaiting_approval");
     await expectWaiting(await supplement(task.id), { source: 3 });
   });
 });
@@ -523,7 +526,8 @@ describe("人工核准只對當時的版本有效", () => {
   it.each(reasons.flatMap((reason) => (["修改需求", "結束後重新開啟"] as const).map((change) => [reason, change] as const)))(
     "%s：核准後%s，後續補充要再次核准", async (reason, change) => {
       if (reason === "來源需要確認") await start("discord");
-      const task = await situations[reason]();
+      let task = await situations[reason]();
+      if (task.missing.length) task = await supplement(task.id);
       const approved = await act(task.id, "approve");
       expect(approved).toMatchObject({ status: "queued", approved_version: task.version, review_holds: task.review_holds });
       if (change === "修改需求") await act(task.id, "amend", { summary: "查範例報表", acceptance: ["列出設定"] });
