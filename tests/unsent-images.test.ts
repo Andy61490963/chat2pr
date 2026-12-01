@@ -28,7 +28,7 @@ import { db, fixture, reset, session } from "./helpers.js";
 // #318：沒送給 AI 的圖片留在需求來源裡。所有名稱、憑證與圖片都是虛構資料。
 vi.mock("../server/config.js", async (original) => ({
   ...(await original<typeof import("../server/config.js")>()),
-  secrets: () => ({ lineSecret: "ExampleSecret318", lineToken: "ExampleToken318" }),
+  secrets: () => ({ lineSecret: "ExampleSecret318", lineToken: "ExampleToken318", githubWebhookSecret: "Example321" }),
 }));
 
 type Platform = "line" | "discord";
@@ -1486,6 +1486,34 @@ it("兩個群組的任務在同一筆交易停下，接回時每筆都要重新�
   await db.transaction(c => repoFound(c, projectId, { id: 17, full_name: "test/repo" }));
   expect(await rows()).toEqual(before.map(r => ({ ...r, status: "awaiting_approval", version: 5, approved_version: null })));
   expect(await db.query("SELECT id FROM notifications WHERE kind IN ('repo_found','repo_missing')")).toHaveLength(2);
+});
+
+it("同一事件移除兩個儲存庫，等第二個群組時尚未修改第一個專案", async () => {
+  await db.query("INSERT INTO groups(id,name) VALUES('group-b','範例乙群組')");
+  const other = await db.one<{ id: string }>(
+    "INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例乙','example/second',true,now()) RETURNING id");
+  await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)", [other.id]);
+  vi.spyOn(GitHub.prototype, "locateRepo").mockResolvedValue(null);
+  const payload = JSON.stringify({ action: "removed", repositories_removed: [{ full_name: "test/repo" }, { full_name: "example/second" }] });
+  const deliver = () => app.inject({ method: "POST", url: "/webhooks/github", payload, headers: {
+    "content-type": "application/json", "x-github-event": "installation_repositories", "x-github-delivery": "Example321",
+    "x-hub-signature-256": "sha256=" + createHmac("sha256", "Example321").update(payload).digest("hex"),
+  } }).then(r => r.statusCode);
+  const results = await queuedAt(groupGate, "group-b", deliver, deliver,
+    () => db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT", [projectId]));
+  expect(results).toEqual([200, 200]);
+  expect(await db.query("SELECT id FROM projects WHERE repo_missing_at IS NOT NULL")).toHaveLength(2);
+  expect(await db.query("SELECT group_id FROM group_projects")).toHaveLength(0);
+  expect(await db.query("SELECT id FROM notifications WHERE kind='repo_missing'")).toHaveLength(2);
+});
+
+it("接回時先鎖已暫時解除的群組，重複接回只恢復一次", async () => {
+  await db.transaction(c => markRepoMissing(c, "test/repo", "missing"));
+  const found = () => db.transaction(c => repoFound(c, projectId, { id: 17, full_name: "test/repo" }));
+  await queuedAt(groupGate, group, found, found,
+    () => db.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE NOWAIT", [projectId]));
+  expect(await db.query("SELECT group_id FROM group_projects WHERE project_id=$1", [projectId])).toEqual([{ group_id: group }]);
+  expect(await db.query("SELECT id FROM notifications WHERE kind='repo_found'")).toHaveLength(1);
 });
 
 it("執行中儲存庫遺失，版本失效後不能發布，接回也不會繼續舊執行", async () => {
