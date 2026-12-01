@@ -29,6 +29,14 @@ const live = (id: string) =>
     [id],
   );
 
+it("儲存庫仍遺失時重新排入驗證，保留管理者看得到的原因", async () => {
+  const id = await fixture();
+  await db.query("UPDATE projects SET repo_missing_at=now(),enabled=false,validated_at=NULL,validation_error='範例儲存庫已移除存取權' WHERE id=$1", [id]);
+  expect(await new ValidationQueue(db,boss).enqueue(id)).toBe(true);
+  expect(await live(id)).toHaveLength(1);
+  expect(await db.one("SELECT validation_error FROM projects WHERE id=$1",[id])).toEqual({validation_error:"範例儲存庫已移除存取權"});
+});
+
 it("同一版設定重複按驗證只排一次，改版後可以再排", async () => {
   const id = await fixture();
   const queue = new ValidationQueue(db, boss);

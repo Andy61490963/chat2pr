@@ -1352,7 +1352,11 @@ it("驗證結果遇到搬家時保留新原因，另行通知管理者重新驗�
   };
   await expect(s.execution.validate(original)).rejects.toMatchObject({ statusCode: 409 });
   expect(await db.one("SELECT validation_error FROM projects")).toEqual({ validation_error: "請核對新位置" });
-  expect(await db.query("SELECT text FROM notifications WHERE kind='validation_superseded'")).toMatchObject([{ text: expect.stringContaining("重新驗證") }]);
+  const { dashboardAlerts } = await import("../server/dashboard-alerts.js");
+  const { notificationPath } = await import("../shared/notifications.js");
+  const alert=(await dashboardAlerts(db,true)).find(row=>row.text?.toString().includes("本次結果已略過"));
+  expect(alert).toMatchObject({project_id:original.id,text:expect.stringContaining("重新驗證")});
+  expect(notificationPath({kind:String(alert!.kind),task_id:null,project_id:original.id})).toContain(original.id);
 });
 it.each(["40P01","08006"])("驗證遇到暫時資料庫錯誤 %s 時不作廢專案，保留原錯誤供佇列重試", async code => {
   const s = await scenario();

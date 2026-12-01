@@ -124,6 +124,36 @@ it("管理者補建對話、任務、記憶與結果索引可重跑；版本變�
     await api.close();
   }
 });
+it.each(["群組","專案"])("任務索引等候%s外鍵時，工作票仍可由其他交易讀取與鎖定", async parent => {
+  const project=await fixture();
+  await turnOn();
+  const id=await task(project);
+  // 只觀察任務來源，移除同一筆虛構任務另外產生的結果索引工作。
+  await db.query("DELETE FROM rag_pending WHERE kind<>'task'");
+  const gate=await db.pool.connect();
+  let indexing: Promise<number> | undefined;
+  try {
+    await gate.query("BEGIN");
+    const owner=(await gate.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+    await gate.query(parent==="群組" ? "SELECT id FROM groups WHERE id=$1 FOR UPDATE" :
+      "SELECT id FROM projects WHERE id=$1 FOR UPDATE", [parent==="群組"?"group-a":project]);
+    indexing=new Retrieval(db,model()).indexBatch();
+    await vi.waitFor(async () => {
+      const waiting=await db.query<{query:string;mode:string}>(`SELECT a.query,l.mode FROM pg_stat_activity a
+        JOIN pg_locks l ON l.pid=a.pid AND NOT l.granted
+        WHERE a.datname=current_database() AND $1=ANY(pg_blocking_pids(a.pid))`,[owner]);
+      expect(waiting).toEqual([{query:expect.stringContaining(parent==="群組"?"FROM groups":"FROM projects"),mode:"ShareLock"}]);
+    },{timeout:5000});
+    expect(await db.query("SELECT ref_id FROM rag_pending WHERE kind='task' AND ref_id=$1 FOR UPDATE NOWAIT",[id])).toEqual([{ref_id:id}]);
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+    await indexing;
+  }
+  expect(await db.query("SELECT ref_id,group_id,project_id FROM embeddings WHERE kind='task'")).toEqual([{ref_id:id,group_id:"group-a",project_id:project}]);
+  expect(await db.query("SELECT ticket FROM rag_pending")).toHaveLength(0);
+});
+
 it("第二筆向量無法保存時，第一筆已完成，其餘工作可在下一批完成", async () => {
   await fixture();
   await turnOn();
