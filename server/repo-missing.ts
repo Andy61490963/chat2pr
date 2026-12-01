@@ -1,6 +1,6 @@
 import type { Database, DbClient } from "./db.js";
 import type { GitHub } from "./github.js";
-import type { Project, RepoMissingState } from "../shared/types.js";
+import type { Project, RepoMissingState, Task } from "../shared/types.js";
 // 看板靠這兩句分辨「接回後請重新驗證」和真正的驗證失敗（src/app/project-form.ts）。
 import { repoNotice } from "../shared/project-setup.js";
 
@@ -71,13 +71,26 @@ export async function markRepoMissing(
   ).rows as { id: string; name: string }[];
   const waiting = (
     await c.query(
-      "UPDATE tasks SET status='awaiting_approval',approved_version=NULL,version=version+1,project_id=NULL,last_error=$2,updated_at=now() WHERE project_id=$1 AND status IN ('awaiting_approval','queued','budget_wait','failed','running','reviewing') RETURNING id",
+      `WITH previous AS MATERIALIZED (
+        SELECT id,branch,target_branch,status FROM tasks WHERE project_id=$1 AND status IN
+          ('awaiting_approval','queued','budget_wait','failed','running','reviewing') ORDER BY id FOR UPDATE
+       ) UPDATE tasks t SET status='awaiting_approval',approved_version=NULL,version=t.version+1,project_id=NULL,last_error=$2,updated_at=now()
+         FROM previous p WHERE t.id=p.id RETURNING t.id,CASE WHEN p.status='reviewing' THEN p.branch END AS branch,p.target_branch`,
       [
         project.id,
         `專案「${project.name}」的儲存庫找不到了，請重新指定專案、拒絕，或等儲存庫接回`,
       ],
     )
-  ).rows as { id: string }[];
+  ).rows as { id: string; branch: string | null; target_branch: string | null }[];
+  const publishing = waiting.filter(task => task.branch && task.target_branch);
+  if (publishing.length) {
+    // 遺失會清空任務分支。保留已開始發布的來源與目標，供管理者重新核准後核對遠端。
+    await c.query(`UPDATE runs r SET result=coalesce(r.result,'{}') || jsonb_build_object('lostPublication',
+        jsonb_build_object('branch',p.branch,'base',p.target_branch,'repo',$3::text,'repoId',$4::text))
+      FROM jsonb_to_recordset($1::jsonb) p(id uuid,branch text,target_branch text)
+      WHERE r.task_id=p.id AND r.change_project_id=$2 AND r.completed_at IS NULL AND r.status='publish'`,
+      [JSON.stringify(publishing), project.id, project.repo, project.repo_id ?? null]);
+  }
   const deleted = reason === "deleted";
   const ready = (
     await c.query(
@@ -127,6 +140,36 @@ export async function markRepoMissing(
   ].join("");
   await announce(c, "repo_missing", project.id, text);
   return project;
+}
+
+/** 接回專案後須先確認上次發布的結果；管理者核准了新版本也不能把舊 PR 當作新成果。 */
+export async function checkLostPublication(db: Database, github: GitHub, project: Project, task: Task) {
+  const previous = await db.one<{ target: { repo: string; repoId: string | null; branch: string; base: string } }>(
+    `SELECT result->'lostPublication' AS target FROM runs
+     WHERE task_id=$1 AND change_project_id=$2 AND result ? 'lostPublication' ORDER BY started_at DESC LIMIT 1`,
+    [task.id, project.id],
+  );
+  if (!previous) return false;
+  const { target } = previous;
+  const repo = project.repo.toLowerCase();
+  const same = target.repoId && project.repo_id
+    ? target.repoId === String(project.repo_id)
+    : target.repo.toLowerCase() === repo;
+  const pr = same ? await github.findPr(project, target.branch) : undefined;
+  const confirmed = pr && pr.head.ref === target.branch && pr.base.ref === target.base &&
+    pr.head.repo?.full_name.toLowerCase() === repo && pr.base.repo.full_name.toLowerCase() === repo;
+  if (confirmed && pr.state === "closed" && !pr.merged_at) return false;
+  const detail = confirmed
+    ? `儲存庫遺失前已發布 PR #${pr.number}。請先檢視該 PR；若已合併，請結束此任務；若決定另做，請先關閉原 PR 再重試。`
+    : "儲存庫遺失前可能已發布修改，目前無法核對原 PR。請檢視原儲存庫與執行紀錄，確認後再處理這個任務。";
+  await db.transaction(async c => {
+    const changed = await c.query(`UPDATE tasks SET status='failed',approved_version=NULL,last_error=$4,
+      pr_number=$5,pr_url=$6,updated_at=now() WHERE id=$1 AND project_id=$2 AND version=$3
+      AND approved_version=$3 AND status='queued' RETURNING id`,
+      [task.id, project.id, task.version, detail, confirmed ? pr.number : null, confirmed ? pr.html_url : null]);
+    if (changed.rowCount) await db.audit(task.id, "publish_race", detail, c);
+  });
+  return true;
 }
 
 // 把找不到時記下的群組綁定與任務掛回專案；已經不存在的群組、被改派或處理掉的任務不動。

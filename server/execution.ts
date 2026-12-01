@@ -39,7 +39,7 @@ import {
 } from "./image-context.js";
 import { recordContextEvidence } from "./task-context.js";
 import { scheduleRepoIndex } from "./repo-index.js";
-import { lockRepoGroups, validatedWhileMissing } from "./repo-missing.js";
+import { checkLostPublication, lockRepoGroups, validatedWhileMissing } from "./repo-missing.js";
 import { GitHub, BranchUnavailable } from "./github.js";
 import { Line } from "./line.js";
 import { config, secrets, token } from "./config.js";
@@ -1216,6 +1216,7 @@ export class Execution {
         return;
       // 專案設定提供執行環境；本次來源與 PR 基底只使用任務已確認的分支。
       project.base_branch = task.target_branch!;
+      if (task.mode === "change" && await checkLostPublication(this.db, this.github, project, task)) return;
       if (task.branch && task.branch.endsWith(`-v${task.version}`)) {
         const pr = await this.github.findPr(project, task.branch);
         if (pr) {
