@@ -1241,6 +1241,21 @@ it("重新驗證通過時，標成找不到儲存庫的專案接回、重新啟�
   expect(task.project_id).toBe(p.id);
   expect(task.approved_version).toBeNull();
 });
+it.each(["成功", "失敗"])("驗證途中儲存庫遺失，舊驗證%s仍保留遺失狀態與原因", async outcome => {
+  const s = await scenario();
+  const original = await db.one<Project>("SELECT * FROM projects");
+  s.github.archive = async () => {
+    await syncProjectRepos(db, { locateRepo: async () => null });
+    if (outcome === "失敗") throw new Error("虛構的驗證失敗");
+    return new Blob(["archive"]).stream();
+  };
+  await expect(s.execution.validate(original)).rejects.toThrow();
+  const saved = await db.one<Project>("SELECT * FROM projects");
+  expect(saved).toMatchObject({ enabled: false, validated_at: null, validation_error: expect.stringContaining("找不到") });
+  expect(saved.repo_missing_at).not.toBeNull();
+  expect(await db.query("SELECT group_id FROM group_projects")).toHaveLength(0);
+  expect(await db.query("SELECT id FROM notifications WHERE kind='repo_found'")).toHaveLength(0);
+});
 it("沒有測試命令時驗證失敗、停用專案並依儲存庫建議命令", async () => {
   const s = await scenario();
   await db.query("UPDATE projects SET test_command=''");
