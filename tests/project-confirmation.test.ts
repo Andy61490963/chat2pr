@@ -1,6 +1,7 @@
 import { beforeEach, afterEach, afterAll, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
+import { checkMigratedApproval } from "./migrated-approval.js";
 import { db, reset, fixture, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { Triage, type Classifier } from "../server/triage.js";
@@ -685,4 +686,5 @@ it("升級只退回缺少有效確認的舊待執行任務，保留歷史與新�
     (await app.inject({ url: `/api/tasks/${legacy.id}`, headers })).json().task
       .version,
   ).toBe(first.task.version);
+  await checkMigratedApproval(legacy.id, first.task.version);
 });
