@@ -1292,3 +1292,22 @@ it("執行器拒絕過舊映像時留下安全代碼與狀態，隱藏原始錯�
   expect(result.detail).not.toContain("琥珀");
   expect(await db.one("SELECT failure FROM spec_plans WHERE id=$1",[plan.id])).toEqual({failure:{code:"worker_image_invalid",runnerStatus:400}});
 });
+
+it("保存期限縮短後首次讀取即清除整份規劃，保留有效項目的風險與固定提示", async () => {
+  const list = await seed(2);
+  await db.query("UPDATE messages SET received_at=now()-interval '3 days' WHERE id='extra'");
+  const plan = await start(list.source);
+  await work(plan, ({ items }) => {
+    const draft = JSON.parse(output(items));
+    draft.steps[0].risks = ["虛構青瓷校訂風險"];
+    return JSON.stringify(draft);
+  });
+  expect(JSON.stringify((await get(plan.id)).steps)).toContain("虛構青瓷校訂風險");
+  await db.query(`UPDATE settings SET value=value||'{"retention_days":1}'::jsonb WHERE id=1`);
+  const stale = await get(plan.id);
+  expect(stale.status).toBe("stale");
+  expect.soft(stale.detail).toContain("先前規劃曾標示風險");
+  expect.soft(JSON.stringify(stale)).not.toContain("處理欄位");
+  expect.soft(JSON.stringify(stale)).not.toContain("虛構青瓷校訂風險");
+  expect(await db.one("SELECT draft_steps,prior_risks,work_id FROM spec_plans WHERE id=$1",[plan.id])).toEqual({draft_steps:[],prior_risks:{},work_id:null});
+});

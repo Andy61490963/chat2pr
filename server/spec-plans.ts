@@ -108,6 +108,7 @@ function view(p: Stored, input: Inputs, invalidItems: string[]): SpecPlan {
     .filter((i) => !invalid.has(i.id))
     .map((i) => ({
       ...i,
+      ...(stale ? { title: "有效來源項目", summary: "", acceptance: [], missing: [] } : {}),
       risks: [...new Set([...i.risks, ...(stale ? [] : p.prior_risks[i.id] ?? [])])].sort(),
     }));
   const steps = stale ? [] : p.draft_steps.filter(
@@ -219,7 +220,16 @@ export class SpecPlans {
         : !bound || !head || head !== p.base_sha
           ? "專案、綁定或分支基底已改變，請重新確認後規劃。"
           : "");
-    if (!["discarded", "stale"].includes(p.status) && reason) {
+    const sourceIds = [...new Set(Object.values(p.snapshot).flatMap(item => item.sourceIds))];
+    if (reason && p.status !== "discarded" && (await c.query(
+      `SELECT 1 FROM unnest($2::text[]) source(id) WHERE NOT EXISTS (
+         SELECT 1 FROM messages m WHERE m.group_id=$1 AND m.id=source.id
+         AND NOT m.revoked AND m.received_at>message_retention_cutoff()) LIMIT 1`,
+      [p.group_id, sourceIds],
+    )).rowCount) {
+      await c.query("SELECT erase_spec_plan($1)", [p.id]);
+      Object.assign(p, (await c.query<Stored>("SELECT * FROM spec_plans WHERE id=$1", [p.id])).rows[0]);
+    } else if (!["discarded", "stale"].includes(p.status) && reason) {
       await stopWork(c, p);
       Object.assign(
         p,
