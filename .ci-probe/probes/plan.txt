@@ -1,0 +1,11 @@
+
+// ===== 診斷：判讀鎖定專案時的查詢計畫 =====
+it("PROBE PLAN 判讀鎖定專案的查詢計畫", async () => {
+  const small = "00000000-0000-4000-8000-00000000000a", large = "ffffffff-ffff-4fff-bfff-fffffffffff0";
+  for (const id of [large, small])
+    await db.query("INSERT INTO projects(id,name,repo,enabled,validated_at) VALUES($1,$2,$2,true,now())", [id, "example/" + id.slice(0, 2)]);
+  const rel = await db.one("SELECT relpages,reltuples FROM pg_class WHERE relname='projects'");
+  const plan = await db.query("EXPLAIN SELECT id,config_version FROM projects WHERE id=ANY($1) FOR SHARE", [[projectId, small, large]]);
+  const order = await db.query("SELECT id FROM projects WHERE id=ANY($1) FOR SHARE", [[projectId, small, large]]);
+  console.log("PROBE PLAN", JSON.stringify({ rel, plan: plan.map((r: any) => r["QUERY PLAN"]), order: order.map((r: any) => r.id.slice(0, 2)) }));
+});

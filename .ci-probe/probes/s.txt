@@ -1,0 +1,161 @@
+
+// ===== 審查探針 A =====
+import { RepoIndexer } from "../server/repo-index.js";
+
+import { runCheck } from "../server/checks.js";
+import { createBaselineRepair } from "../server/baseline.js";
+import { flushDiscordNotifications } from "../server/discord-notifications.js";
+import { syncProjectRepos } from "../server/repo-missing.js";
+import { baselineFailurePlain } from "../shared/failure-text.js";
+
+const errs: { code: string; where?: string; detail?: string }[] = [];
+function watch() {
+  errs.length = 0;
+  const tx = db.transaction.bind(db);
+  vi.spyOn(db, "transaction").mockImplementation(((fn: any) => tx(async (c: any) => {
+    const { rows: [{ pid }] } = await c.query("SELECT pg_backend_pid() AS pid");
+    try { return await fn(c); }
+    catch (e: any) { if (e.code) errs.push({ pid, code: e.code, where: String(e.where ?? "").slice(0, 400), detail: String(e.detail ?? "").slice(0, 600) } as any); throw e; }
+  })) as any);
+}
+const graph = async () => db.query(`SELECT a.pid,pg_blocking_pids(a.pid) AS by,left(regexp_replace(a.query,'\\s+',' ','g'),90) AS q FROM pg_stat_activity a
+  WHERE a.datname=current_database() AND a.wait_event_type='Lock' ORDER BY a.query_start`);
+/** 停點先鎖住；依序啟動並各自確認在等鎖；放行前可多等 pause 毫秒，只用來決定哪一方先做死結檢查。 */
+async function race(label: string, gateSql: string, params: unknown[], works: (() => PromiseLike<unknown>)[], pause = 0) {
+  watch();
+  const gate = await db.pool.connect();
+  const pending: Promise<unknown>[] = [];
+  const waits: unknown[] = [];
+  try {
+    await gate.query("BEGIN");
+    await gate.query(gateSql, params);
+    let n = 0;
+    for (const w of works) {
+      pending.push(settle(w()));
+      n++;
+      try {
+        await vi.waitFor(async () => expect((await graph()).length).toBeGreaterThanOrEqual(n), { timeout: 3000, interval: 10 });
+      } catch { waits.push(`第 ${n} 筆沒有在等鎖`); n--; }
+    }
+    waits.push(await graph());
+    if (pause) await new Promise(r => setTimeout(r, pause));
+  } finally {
+    await gate.query("COMMIT");
+    gate.release();
+  }
+  const results = await Promise.all(pending);
+  vi.mocked(db.transaction).mockRestore?.();
+  console.log("PROBE", label, JSON.stringify({ results, errs, waits }));
+  return { results, errs: [...errs] };
+}
+const loss = () => db.transaction(c => markRepoMissing(c, "test/repo", "access"));
+const unsend = (id: string, ev = "EvtProbe") => webhook({ type: "unsend", webhookEventId: ev, unsend: { messageId: id } });
+const context = async (pid = projectId) => {
+  const p = await db.one<any>("SELECT config_version FROM projects WHERE id=$1", [pid]);
+  return app.inject({ method: "PUT", url: `/api/projects/${pid}/context`, headers,
+    payload: { configVersion: p.config_version, context: { purpose: "範例用途", branches: "", environment: "", testing: "", constraints: "", notes: "範例筆記" + Math.random() } } });
+};
+
+
+// ===== 審查探針 C（接在探針 A 的共用函式後） =====
+const gh = (event: string, body: object, delivery: string) => {
+  const payload = JSON.stringify(body);
+  return app.inject({ method: "POST", url: "/webhooks/github", payload, headers: {
+    "content-type": "application/json", "x-github-event": event, "x-github-delivery": delivery,
+    "x-hub-signature-256": "sha256=" + createHmac("sha256", "Example321").update(payload).digest("hex") } }).then(r => r.statusCode);
+};
+const repoState = (id = projectId) => db.one("SELECT enabled,validated_at IS NOT NULL AS valid,repo_missing_at IS NOT NULL AS missing,(SELECT count(*)::int FROM group_projects WHERE project_id=p.id) AS bound FROM projects p WHERE id=$1", [id]);
+const removedBody = { action: "removed", repositories_removed: [{ full_name: "test/repo", id: 17 }] };
+
+for (const pause of [0, 1500]) {
+  it(`PROBE S1 遺失對核准 pause=${pause}`, async () => {
+    const t = await ready("change", 0);
+    const body = { ...await actionBody(t.id), action: "approve" };
+    await race(`S1 p${pause}`, "SELECT 1 FROM tasks WHERE id=$1 FOR UPDATE", [t.id], [loss, () => post(t, "actions", body)], pause);
+    console.log("PROBE S1 state", JSON.stringify((await detail(t.id)).task, ["status", "project_id", "approved_version", "version"]));
+  });
+  for (const kind of ["query", "change"] as const)
+    it(`PROBE S2 追問對撤回 ${kind} pause=${pause}`, async () => {
+      const parent = await ready(kind, 0);
+      await db.query("UPDATE tasks SET status=$2,answer='原回答' WHERE id=$1", [parent.id, kind === "query" ? "answered" : "ready"]);
+      const id = parent.source_ids[0];
+      const r = await race(`S2 ${kind} p${pause}`, "LOCK TABLE group_projects IN ACCESS EXCLUSIVE MODE", [],
+        [() => post(parent, "followup", { text: "補充範例內容" }), () => unsend(id)], pause);
+      console.log("PROBE S2 state", r.results.join(), JSON.stringify(await db.one("SELECT revoked FROM messages WHERE id=$1", [id])));
+    });
+  it(`PROBE S2d 追問對 Discord 刪除 pause=${pause}`, async () => {
+    await start("discord");
+    const parent = await ready("query", 0);
+    await db.query("UPDATE tasks SET status='answered',answer='原回答' WHERE id=$1", [parent.id]);
+    const id = parent.source_ids[0];
+    await race(`S2d p${pause}`, "LOCK TABLE group_projects IN ACCESS EXCLUSIVE MODE", [],
+      [() => post(parent, "followup", { text: "補充範例內容" }), () => ingestDiscord(db, { type: "delete", id: id.replace(/^discord:/, ""), channel })], pause);
+    console.log("PROBE S2d state", JSON.stringify(await db.one("SELECT revoked,text IS NULL AS cleared FROM messages WHERE id=$1", [id])));
+  });
+  it(`PROBE S3 修復目標分支對撤回 pause=${pause}`, async () => {
+    await start("discord");
+    const t = await ready("change", 0);
+    await db.query("UPDATE tasks SET status='failed',last_error=$2 WHERE id=$1", [t.id, `專案問題：${baselineFailurePlain}。\n錯誤重點：範例\n建議：範例。`]);
+    console.log("PROBE S3 parse", JSON.stringify(parseFailure((await detail(t.id)).task.last_error)));
+    const id = t.source_ids[0];
+    await race(`S3 p${pause}`, "LOCK TABLE group_projects IN ACCESS EXCLUSIVE MODE", [],
+      [() => post(t, "baseline-repair", {}), () => ingestDiscord(db, { type: "delete", id: id.replace(/^discord:/, ""), channel })], pause);
+    console.log("PROBE S3 state", JSON.stringify(await db.one("SELECT revoked FROM messages WHERE id=$1", [id])),
+      JSON.stringify(await db.query("SELECT status,baseline_repair FROM tasks ORDER BY created_at")));
+  });
+  it(`PROBE S4 遺失對修復目標分支 pause=${pause}`, async () => {
+    const t = await ready("change", 0);
+    await db.query("UPDATE tasks SET status='failed',last_error=$2 WHERE id=$1", [t.id, `專案問題：${baselineFailurePlain}。\n錯誤重點：範例\n建議：範例。`]);
+    await race(`S4 p${pause}`, "SELECT 1 FROM projects WHERE id=$1 FOR UPDATE", [projectId], [loss, () => createBaselineRepair(db, t.id, "示範管理者")], pause);
+    console.log("PROBE S4 state", JSON.stringify(await db.query("SELECT status,project_id FROM tasks ORDER BY created_at")),
+      JSON.stringify(await db.one("SELECT repo_missing_at IS NOT NULL AS missing FROM projects WHERE id=$1", [projectId])));
+  });
+  it(`PROBE S5 專案資訊對群組解除綁定 pause=${pause}`, async () => {
+    await ready("change", 0);
+    const g = await db.one<any>("SELECT * FROM groups WHERE id=$1", [group]);
+    const unbind = () => app.inject({ method: "PUT", url: `/api/groups/${group}`, headers, payload: { name: g.name, project_ids: [], enabled: false } });
+    await race(`S5 p${pause}`, "SELECT 1 FROM projects WHERE id=$1 FOR UPDATE", [projectId], [context, unbind], pause);
+  });
+  it(`PROBE S6 撤回對專案資訊，兩題同來源 pause=${pause}`, async () => {
+    await start("discord");
+    await send({ text: "兩件事" });
+    const m = await db.one<any>("SELECT id FROM messages ORDER BY received_at DESC LIMIT 1");
+    const a = "00000000-0000-4000-8000-000000000001", b = "ffffffff-0000-4000-8000-000000000002";
+    for (const id of [b, a])
+      await db.query("INSERT INTO tasks(id,group_id,project_id,status,version,approved_version,title,summary,dedupe_key,source_ids) VALUES($1,$2,$3,'queued',1,1,'範例','範例',$5,$4)", [id, group, projectId, [m.id], id]);
+    await race(`S6 p${pause}`, "SELECT 1 FROM tasks WHERE id=$1 FOR UPDATE", [a],
+      [() => ingestDiscord(db, { type: "delete", id: m.id.replace(/^discord:/, ""), channel }), context], pause);
+    console.log("PROBE S6 state", JSON.stringify(await db.one("SELECT revoked FROM messages WHERE id=$1", [m.id])),
+      JSON.stringify(await db.query("SELECT status,approved_version,missing FROM tasks ORDER BY id")));
+  });
+  it(`PROBE S7 遺失對程式索引存檔 pause=${pause}`, async () => {
+    await db.query("UPDATE settings SET value=value||'{\"rag_enabled\":true}' WHERE id=1");
+    const idx = await db.one<any>("INSERT INTO repo_indexes(project_id,wanted_sha,phase) VALUES($1,'sha1','indexing') RETURNING generation,project_id,wanted_sha", [projectId]);
+    const save = () => (new RepoIndexer(db, new GitHub(), { embed: async () => [] } as any) as any).save(idx,
+      [{ path: "a.ts", chunk: 0, line_start: 1, line_end: 2, content: "範例", embedding: Array(1024).fill(0.1) }]);
+    await race(`S7 p${pause}`, "SELECT 1 FROM projects WHERE id=$1 FOR UPDATE", [projectId], [loss, save], pause);
+    console.log("PROBE S7 state", JSON.stringify(await db.one("SELECT repo_missing_at IS NOT NULL AS missing FROM projects WHERE id=$1", [projectId])));
+  });
+  it(`PROBE S8 遺失對定期檢查建立調查 pause=${pause}`, async () => {
+    await db.query("INSERT INTO groups(id,name,enabled) VALUES('group-b','乙',true)");
+    await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)", [projectId]);
+    const check = await db.one<any>(`INSERT INTO scheduled_checks(group_id,project_id,name,kind,target,interval_minutes,status,state,next_run_at)
+      VALUES('group-a',$1,'範例檢查','tcp','example.test:1',15,'active','ok',now()) RETURNING *`, [projectId]);
+    const call = (async () => ({ result: { ok: false, ms: 1 } })) as any;
+    await race(`S8 p${pause}`, "SELECT 1 FROM groups WHERE id='group-b' FOR UPDATE", [], [loss, () => runCheck(db, call, check)], pause);
+    console.log("PROBE S8 state", JSON.stringify(await db.one("SELECT repo_missing_at IS NOT NULL AS missing FROM projects WHERE id=$1", [projectId])),
+      JSON.stringify(await db.query("SELECT title,status FROM tasks")), JSON.stringify(await db.one("SELECT state FROM scheduled_checks")));
+  });
+  it(`PROBE S9 遺失對訊息索引 pause=${pause}`, async () => {
+    await db.query("INSERT INTO groups(id,name,enabled) VALUES('group-b','乙',true)");
+    await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-b',$1)", [projectId]);
+    await db.query("UPDATE settings SET value=value||'{\"rag_enabled\":true}' WHERE id=1");
+    for (const [id, g] of [["m1", "group-b"], ["m2", "group-a"]])
+      await db.query("INSERT INTO messages(id,group_id,type,text) VALUES($1,$2,'text','範例訊息')", [id, g]);
+    await db.query("UPDATE rag_pending SET available_at=now()-interval '1 hour' WHERE ref_id='m1'");
+    const index = () => new Retrieval(db, { embed: async (t: string[]) => t.map(() => Array(1024).fill(0.1)) } as any).indexBatch();
+    await race(`S9 p${pause}`, "SELECT 1 FROM rag_pending WHERE ref_id='m2' FOR UPDATE", [], [index, loss], pause);
+    console.log("PROBE S9 state", JSON.stringify(await db.one("SELECT repo_missing_at IS NOT NULL AS missing FROM projects WHERE id=$1", [projectId])),
+      JSON.stringify(await db.one("SELECT count(*)::int AS n FROM embeddings")));
+  });
+}
