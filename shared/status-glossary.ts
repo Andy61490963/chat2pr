@@ -205,6 +205,7 @@ export const inboxStatusLabels = {
 export const taskClarificationLabels = {
   action: "回答問題",
   amend: "修改這一題",
+  amendEvidence: "補充需求",
 } as const;
 
 export const taskAcceptanceLabels = {

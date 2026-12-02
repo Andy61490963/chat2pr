@@ -42,6 +42,14 @@ UI 改動先讀 [`src/AGENTS.md`](../src/AGENTS.md)，以便重用已有元件�
 
 ## 3. 一定要一起改的地方
 
+獨立審查的證據欄位同時涉及 `server/execution.ts`、`server/pr-body.ts`、`server/test-comparison.ts` 與 `worker/review-prompt.mjs`。修改時用 `tests/baseline-repair.test.ts` 確認審查收到哪些系統觀測，用 `tests/review-decision.test.ts` 確認判決、原因與按鈕。設定快取不是執行紀錄；工作區的檔案與日誌不是系統取得的逐項報告。
+
+審查測試使用 `tests/review-fixture.ts` 的五欄判決，與工作映像的 `reviewSchema` 核對；只有相容性與無效輸入測試才刻意缺欄。判決格式或欄位意義改變時，`server/pr-body.ts` 的 `reviewFormat` 與 `worker/review-prompt.mjs` 的 `reviewSchema` 要一起改，兩邊的 `reviewProtocol` 也要一起換成新名稱，再依工作映像規則升版。原因：不換名稱，舊服務或舊映像會用另一種意思解讀判決。服務只有在確定協定值不同時，才能說版本不相容；輸出被截斷或沒有回執時，說成版本問題會讓管理者去核對錯的地方。
+
+審查只做一次就決定結果，不為了取得證據重跑同一候選。明確缺證以外，只要 `findings` 列出問題，就全部交給修復，欄位互相矛盾也一樣；沒有可修的項目又矛盾時視為無效，不發布。只有 `passed=true`、`blocker=none`，而且 `findings` 全是完整的「沒有問題」結論，才算通過；原文接在審查者備註後面，列入「待人工確認」。PR 只列前 10 項，每項約 400 字；超過的部分可能看不到。文字不能讓退回或缺證的判決通過。原因：審查偶爾會把「未發現缺陷」寫進 `findings`，不應停下；但「沒有錯誤處理，會刪除資料」是真正的缺陷，以前只比對開頭會把它當成沒有問題。結論後面仍可能寫了缺陷，所以要在顯示上限內保留原文給人確認。缺證與無效判決的說明用 `shared/failure-text.ts` 的 `reviewAmendPlain`、`reviewRetryPlain` 決定按鈕，不看審查寫的內容；審查意見可能提到「逾時」或「修改已保留」。
+
+審查提示分成「系統規則與觀測」「已核准需求」「待查資料」三區，後兩區與觀測都要經過 `encode`。新增內容時先決定放在哪一區，並在 `tests/worker-rev.test.ts` 放入假的界線與規則。原因：差異、測試輸出和需求都可能含有假冒系統規則的文字；需求仍是驗收依據，不能放進待查資料。
+
 群組判讀失敗時，從能確認原因的邊界填入 `shared/triage-diagnostic.ts` 的固定類別和批次數量。`groups.triage_recent` 與 `triage_last_stop` 只供管理者讀取；調整群組回應欄位時要一起核對 `/api/state` 的成員投影。原因是群組清單同時提供給一般成員，服務最近一次讀數也可能來自其他群組。訊息、檔名、提示、模型輸出與例外文字都不能拿來回填原因。
 
 訂閱轉送層的 502 只代表轉送失敗；請看該階段執行事件裡訂閱代理記錄的固定類別與上游 HTTP 狀態碼（若有），不要從轉送層的 502 推測上游也回了 502。

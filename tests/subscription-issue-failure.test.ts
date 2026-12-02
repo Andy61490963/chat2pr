@@ -8,8 +8,9 @@ import { buildApp } from "../server/app.js";
 import { CodexClassifier, ModeClassifier, Triage } from "../server/triage.js";
 import { triageNextStep, triageReason } from "../shared/triage-diagnostic.js";
 import { modelFailure } from "../server/triage-diagnostic.js";
-import { WorkerImageError } from "../server/containers.js";
+import { ContainerDeadline, WorkerImageError } from "../server/containers.js";
 import { Budget } from "../server/budget.js";
+import { reviewProtocol } from "../server/pr-body.js";
 import { GitHub } from "../server/github.js";
 import { Line } from "../server/line.js";
 import { subscriptionGateName } from "../server/subscription-gate.js";
@@ -28,6 +29,7 @@ const fixture = vi.hoisted(() => ({
   key: "SyntheticRunner123456789012345678901234",
   credentials: vi.fn<() => Promise<SubscriptionIdentity>>(),
   container: vi.fn(),
+  inspectImage: vi.fn(),
 }));
 vi.mock("fastify", async (load) => {
   const original = await load<typeof import("fastify")>();
@@ -44,7 +46,12 @@ vi.mock("fastify", async (load) => {
 });
 vi.mock("../server/containers.js", async (load) => ({
   ...await load<typeof import("../server/containers.js")>(),
-  Containers: class { cleanup = async () => {}; phase = fixture.container; },
+  Containers: class {
+    cleanup = async () => {};
+    phase = fixture.container;
+    begin = (_runId:string,timeout:number,error:AppError) => new ContainerDeadline(timeout,error);
+    docker = {getImage:(image:string) => ({inspect:() => fixture.inspectImage(image)})};
+  },
 }));
 vi.mock("../server/check-environments.js", () => ({
   CheckEnvironments: class { cleanupAll = async () => {}; },
@@ -89,8 +96,51 @@ const runner = new HttpRunner(() => fixture.key, async (address, options) => {
   return { status: response.statusCode, body: response.body };
 });
 function work(phase: string, job = { mode: "subscription" }) {
-  return { runId: randomUUID(), image: "test-worker", phase, job, timeoutMs: 10000 };
+  return { runId: randomUUID(), image: "test-worker", phase, job: {...job,...(phase === "review" ? {review:true,reviewProtocol} : {})}, timeoutMs: 10000 };
 }
+
+it("可信執行器的測試介面回傳實際映像身分", async () => {
+  const imageId = `sha256:${"a".repeat(64)}`;
+  fixture.container.mockResolvedValue({exitCode:0,stdout:"",stderr:"",imageId});
+  const result = await runner.call<PhaseResult>("phase",{runId:randomUUID(),phase:"test",timeoutMs:10000,image:"test-worker",command:"npm test"});
+  expect(result).toMatchObject({exitCode:0,imageId});
+  expect(fixture.container).toHaveBeenCalledOnce();
+  expect(fixture.container.mock.calls[0][9]).toMatchObject({reportTestImage:true});
+});
+
+it.each([false,true])("可信執行器保留映像識別碼的資料庫複驗，失敗不進入模型審查（明訂資料庫：%s）", async required => {
+  const image = `sha256:${"b".repeat(64)}`;
+  fixture.inspectImage.mockResolvedValue({Id:image,Config:{Labels:required ? {} : {"io.agentflow.sqlserver-helper":"1"}}});
+  fixture.container.mockResolvedValue({exitCode:1,stdout:"",stderr:"示範必要測試失敗"});
+  const result = await runner.call<PhaseResult>("phase",{...work("review"),image,command:"npm test",requiresSqlServer:required});
+  expect(fixture.inspectImage).toHaveBeenCalledWith(image);
+  expect(fixture.container).toHaveBeenCalledOnce();
+  expect(fixture.container.mock.calls[0].slice(1,4)).toEqual([image,["node","/opt/agentflow/review-sql.mjs"],"none"]);
+  expect(result).toMatchObject({sqlReviewFailure:true,exitCode:1});
+  expect(fixture.credentials).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["一般", {}],
+  ["SQL Server", { "io.agentflow.sqlserver-helper": "1" }],
+  ["專案衍生", { "io.agentflow.derived": "v1" }],
+  ["SQL Server 專案衍生", { "io.agentflow.derived": "v1", "io.agentflow.sqlserver-helper": "1" }],
+] as const)("%s映像的審查結果都要有相同協定回執，SQL 複驗輸出不能代替", async (_name, labels) => {
+  fixture.credentials.mockResolvedValue(identity);
+  fixture.inspectImage.mockResolvedValue({ Id: "sha256:" + "c".repeat(64), Config: { Labels: labels } });
+  let receipt = {};
+  fixture.container.mockImplementation(async (_run, _image, command: string[]) =>
+    command.includes("/opt/agentflow/review-sql.mjs")
+      ? { exitCode: 0, stdout: JSON.stringify({ reviewProtocol }), stderr: "" }
+      : { exitCode: 0, stdout: JSON.stringify({ final: "{}", ...receipt }), stderr: "" });
+  const review = () => runner.call<PhaseResult>("phase", { ...work("review"), command: "npm test" });
+  await expect(review()).rejects.toThrow("審查輸出無效或不完整");
+  receipt = { reviewProtocol: "review-checks-v1" };
+  await expect(review()).rejects.toThrow("審查協定版本不相容");
+  receipt = { reviewProtocol };
+  await expect(review()).resolves.toMatchObject({ exitCode: 0 });
+  expect(fixture.container).toHaveBeenCalledTimes("io.agentflow.sqlserver-helper" in labels ? 6 : 3);
+});
 
 const privateData = "SyntheticPrivate312";
 const eventStream = (event: unknown) => new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
@@ -365,7 +415,7 @@ it.each(["code", "review"])("%s 只把主機代理的失敗類別交給健康檢
       });
       expect(response.statusCode).toBeGreaterThanOrEqual(400);
     }
-    return { exitCode, stdout: JSON.stringify({ inferenceCompleted: true, upstreamFailure: { kind: "auth" } }), stderr: "" };
+    return { exitCode, stdout: JSON.stringify({ ...(phase === "review" ? {reviewProtocol} : {}), inferenceCompleted: true, upstreamFailure: { kind: "auth" } }), stderr: "" };
   });
   fixture.upstream.mockImplementation(async () => new Response(null, { status: 502 }));
   const run = () => diagnostics.phase(true, phase, runner.call<PhaseResult>("phase", work(phase)), current, recover, evidence);
@@ -388,7 +438,7 @@ it.each(["code", "review"])("%s 只把主機代理的失敗類別交給健康檢
 it.each(["code", "review"])("%s 只有本階段代理真的傳回完成的推論才回報恢復", async (phase) => {
   fixture.credentials.mockResolvedValue(identity);
   const recoveredWork = vi.fn(async () => {});
-  const result = { exitCode: 0, stdout: "推論成功", stderr: "" };
+  const result = { exitCode: 0, stdout: phase === "review" ? JSON.stringify({reviewProtocol,final:"推論成功"}) : "推論成功", stderr: "" };
   const diagnostics = new RunInferenceDiagnostics();
   const body = work(phase);
   const run = () => diagnostics.phase(true, phase, runner.call<PhaseResult>("phase", body), current, recoveredWork);

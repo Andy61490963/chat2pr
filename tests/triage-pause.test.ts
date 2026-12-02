@@ -1,3 +1,4 @@
+import { reviewDecision } from "./review-fixture.js";
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { createHmac } from "node:crypto";
 vi.mock("../server/config.js", async (original) => ({
@@ -307,7 +308,7 @@ async function approvedExecution() {
       });
     if (path === "phase" && b.phase === "review")
       r.stdout = JSON.stringify({
-        final: JSON.stringify({ passed: true, findings: [] }),
+        final: JSON.stringify(reviewDecision()),
       });
     return r as T;
   });

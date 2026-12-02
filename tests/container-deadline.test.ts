@@ -4,7 +4,7 @@ import { request } from "node:http";
 import { PassThrough } from "node:stream";
 import type Docker from "dockerode";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { Containers } from "../server/containers.js";
+import { Containers, WORKER_REV } from "../server/containers.js";
 import { SourceCache } from "../server/source-cache.js";
 
 // @ts-expect-error 工作容器採用原生 ESM，無需 TypeScript 編譯。
@@ -112,6 +112,21 @@ function fixture() {
     );
   return { c, runId, stream, container, create, phase, inputPhase, source };
 }
+it.each([false,true])("執行器以不可變映像身分啟動測試並回報同一身分（含資料庫工具：%s）", async sql => {
+  const { c, runId, container, create, stream } = fixture();
+  const image = `sha256:${"a".repeat(64)}`;
+  vi.mocked(c.ready).mockRestore();
+  const inspect = vi.fn(async () => ({Id:image,Config:{Labels:{"io.agentflow.worker":"v1","io.agentflow.worker-rev":WORKER_REV,...(sql ? {"io.agentflow.sqlserver-helper":"1"} : {})}}}));
+  vi.spyOn(c.docker,"getImage").mockReturnValue({inspect} as unknown as Docker.Image);
+  vi.spyOn(c,"finishContainer").mockResolvedValue();
+  Object.assign(container,{wait:async () => {stream.end();stream.resume();return {StatusCode:0};}});
+  const result = await c.phase(runId,image,["sh","-c","true"],"none",undefined,1000,false,false,undefined,{reportTestImage:true});
+  expect(c.docker.getImage).toHaveBeenCalledWith(image);
+  expect(inspect).toHaveBeenCalledTimes(1);
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({Image:image}));
+  expect(result).toMatchObject({exitCode:0,imageId:image});
+});
+
 function fakeRequest(immediate: boolean) {
   const stream = Object.assign(new PassThrough(), { setTimeout: vi.fn() });
   const req = Object.assign(new EventEmitter(), {
