@@ -33,6 +33,31 @@ export function assessBranch(
   messages: Message[],
   catalog?: BranchCatalog,
 ) {
+  const roots = messages.filter(
+    (m) => !m.contextOnly && d.sourceIds.includes(m.id),
+  );
+  const branchWords = roots.some((m) =>
+    /分支|\bbranch\b|refs\/heads\/|主線|主幹/iu.test(m.text ?? ""),
+  );
+  const parsed = BranchChoice.safeParse(d.targetBranch);
+  const mentions = (text: string, name: string) =>
+    new RegExp(
+      `(?<![A-Za-z0-9_/.-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_/.-])`,
+      "u",
+    ).test(text);
+  const names = project ? (catalog?.names ?? [project.base_branch]) : [];
+  const named = names.filter((name) =>
+    roots.some((m) => mentions(m.text ?? "", name)),
+  );
+  // 需求確實提到 Git 分支。「分支機構」這類組織用語不算，否則專案不明的一般查詢會多等一次。
+  const mentioned =
+    named.length > 0 ||
+    parsed.data?.basis === "explicit" ||
+    roots.some((m) =>
+      /分支(?!機構|單位|據點|公司|門市|辦公室|營業所)|\bbranch\b|refs\/heads\/|主線|主幹/iu.test(
+        m.text ?? "",
+      ),
+    );
   const result = (
     name: string | null,
     basis: TaskBranchSelection["basis"],
@@ -42,31 +67,16 @@ export function assessBranch(
     name,
     automatic: basis === "default" || basis === "explicit",
     unresolved: basis === "uncertain",
+    mentioned,
     selection: { basis, reason, sourceIds },
   });
-  const roots = messages.filter(
-    (m) => !m.contextOnly && d.sourceIds.includes(m.id),
-  );
-  const branchWords = roots.some((m) =>
-    /分支|\bbranch\b|refs\/heads\/|主線|主幹/iu.test(m.text ?? ""),
-  );
-  const parsed = BranchChoice.safeParse(d.targetBranch);
   // 沒有專案就無法選分支，這是專案不明，不算分支不明；需求已提到分支時才另外保留，
   // 否則之後只補專案，就會改用預設分支。
   if (!project)
     return {
       ...result(null, "uncertain", "請先選擇專案，再確認目標分支"),
-      unresolved: branchWords || parsed.data?.basis === "explicit",
+      unresolved: mentioned,
     };
-  const mentions = (text: string, name: string) =>
-    new RegExp(
-      `(?<![A-Za-z0-9_/.-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_/.-])`,
-      "u",
-    ).test(text);
-  const names = catalog?.names ?? [project.base_branch];
-  const named = names.filter((name) =>
-    roots.some((m) => mentions(m.text ?? "", name)),
-  );
   // 舊版判讀資料只可沿用沒有分支指示的專案預設，不能把未知指示默默降級。
   const choice = parsed.success
     ? parsed.data

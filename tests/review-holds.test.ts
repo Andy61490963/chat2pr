@@ -163,7 +163,7 @@ async function answer(task: Task) {
 }
 
 /** 真正的執行流程；只替換 GitHub 和工作容器。 */
-async function run(id: string, prompt?: string, base?: () => Promise<string>) {
+async function run(id: string, prompt?: string | string[], base?: () => Promise<string>) {
   let code = 0;
   const github = new GitHub();
   if (base) github.base = base;
@@ -178,7 +178,7 @@ async function run(id: string, prompt?: string, base?: () => Promise<string>) {
       if (phase === "code") {
         code++;
         result.stdout = JSON.stringify({ final: prompt
-          ? `AGENTFLOW_NEEDS_INPUT:${JSON.stringify({ questions: [{ kind: "information", question: prompt }] })}`
+          ? `AGENTFLOW_NEEDS_INPUT:${JSON.stringify({ questions: [prompt].flat().map((question) => ({ kind: "information", question })) })}`
           : "範例報表已查詢完成。" });
       }
       if (phase === "collect") result.stdout = JSON.stringify({ files: [] });
@@ -603,12 +603,32 @@ describe("不知道和已知沒有原因", () => {
         .toEqual([{ conname: "tasks_review_holds_check" }]);
     });
     await expectWaiting(await supplement(task.id), null);
-    for (const holds of ['{"member":1}', "[]", "1", "null", '{"branch":"第一版"}', '{"branch":0}', '{"branch":99}'])
+    expect((await read(task.id)).version).toBe(2);
+    for (const holds of ['{"member":1}', "[]", "1", "null", '{"branch":"第一版"}', '{"branch":0}', '{"branch":99}',
+      '{"branch":[1]}', '{"branch":[]}', '{"branch":1.5}', '{"branch":{}}', '{"branch":null}', '{"branch":true}'])
       await expect(db.query("UPDATE tasks SET review_holds=$2 WHERE id=$1", [task.id, holds]), holds)
         .rejects.toMatchObject({ code: "23514", constraint: "tasks_review_holds_check" });
     await db.query("UPDATE tasks SET review_holds='{\"branch\":1,\"mode\":2}' WHERE id=$1", [task.id]);
     await db.migrate();
+    await db.migrate();
     expect((await read(task.id)).review_holds).toEqual({ branch: 1, mode: 2 });
+    await expect(db.query("UPDATE tasks SET review_holds='{\"branch\":[1]}' WHERE id=$1", [task.id]))
+      .rejects.toMatchObject({ code: "23514", constraint: "tasks_review_holds_check" });
+  });
+  it("舊資料不合格時遷移失敗，不會自動刪除原因；修正後可再遷移", async () => {
+    const task = await ask("測試專案：請查範例報表", () => ({ acceptance: [] }));
+    await db.query("ALTER TABLE tasks DROP CONSTRAINT tasks_review_holds_check");
+    try {
+      await db.query("UPDATE tasks SET review_holds='{\"branch\":[1]}' WHERE id=$1", [task.id]);
+      await expect(db.migrate()).rejects.toMatchObject({ code: "23514", message: expect.stringContaining("tasks_review_holds_check") });
+      expect((await read(task.id)).review_holds).toEqual({ branch: [1] });
+    } finally {
+      await db.query("UPDATE tasks SET review_holds='{\"branch\":1}' WHERE id=$1", [task.id]);
+      await db.migrate();
+    }
+    expect((await read(task.id)).review_holds).toEqual({ branch: 1 });
+    await expect(db.query("UPDATE tasks SET review_holds='{\"branch\":[]}' WHERE id=$1", [task.id]))
+      .rejects.toMatchObject({ code: "23514", constraint: "tasks_review_holds_check" });
   });
   it("看板追問是已知沒有原因的新任務", async () => {
     const parent = await ask("測試專案：請查上一題");
@@ -702,5 +722,170 @@ describe("重複送達與同時操作", () => {
     const updated = await read(task.id);
     await expectWaiting(updated, { source: order === "撤回先完成" ? 2 : 3 });
     await expectWaiting(await supplement(task.id), updated.review_holds!);
+  });
+});
+
+/** 已核准、執行中只問一題，正在等回答的查詢。 */
+async function approvedQuestion(reason: Situation | "沒有原因" | "不知道", prompts: string | string[] = "要查哪一月？") {
+  if (reason === "來源需要確認") await start("discord");
+  let task: Task;
+  if (reason === "沒有原因" || reason === "不知道") {
+    task = await ask("測試專案：請查範例報表");
+    if (reason === "不知道") await db.query("UPDATE tasks SET review_holds=NULL WHERE id=$1", [task.id]);
+  } else {
+    task = await situations[reason]();
+    if (task.missing.length) task = await supplement(task.id);
+    if (task.status === "awaiting_approval") await act(task.id, "approve");
+  }
+  expect(await read(task.id)).toMatchObject({ status: "queued" });
+  expect(await run(task.id, prompts)).toMatchObject({ code: 1, status: "awaiting_approval" });
+  return read(task.id);
+}
+
+describe("補問例外只延續同一連串的問與答", () => {
+  it.each([...reasons, "沒有原因", "不知道"] as const)("%s：補問後指定同一專案再回答，只有已知沒有原因才自動執行", async (reason) => {
+    const pending = await approvedQuestion(reason);
+    if (reason !== "不知道") expect(pending.auto_continue_version).toBe(pending.version);
+    const assigned = await act(pending.id, "assign");
+    expect(assigned).toMatchObject({ version: pending.version + 1, approved_version: null, review_holds: pending.review_holds });
+    expect(assigned.question?.text).toBe("要查哪一月？");
+    const answered = await answer(assigned);
+    if (reason !== "沒有原因") return expectWaiting(answered, pending.review_holds);
+    expect(answered).toMatchObject({ status: "queued", review_holds: {} });
+    expect(await run(pending.id)).toMatchObject({ code: 1, status: "answered" });
+  });
+  it.each(["改接", "修改假設", "換類型兩次", "選分支", "換專案", "專案設定變更", "來源撤回", "兩個問題"] as const)(
+    "分支不明：補問後%s，再回答要等人確認", async (change) => {
+      let parent: Task | undefined;
+      if (change === "改接") {
+        parent = await ask("測試專案：請查上一題", () => ({ title: "上一題" }));
+        await expectAutomatic(parent);
+      }
+      const pending = await approvedQuestion("分支不明", change === "兩個問題" ? ["要查哪一月？", "要查哪個部門？"] : undefined);
+      switch (change) {
+        case "改接": expect((await post(pending, "relink", { parent_id: parent!.id })).statusCode).toBe(200); break;
+        case "修改假設":
+          await db.query(`UPDATE tasks SET assumptions='["每月整理"]' WHERE id=$1`, [pending.id]);
+          await act(pending.id, "assumption", { index: 0, value: "每週整理" });
+          break;
+        case "換類型兩次": for (const mode of ["change", "query"]) await act(pending.id, "mode", { mode }); break;
+        case "選分支": await act(pending.id, "target", { target_branch: "develop" }); break;
+        case "換專案": await act(pending.id, "assign", { project_id: await secondProject() }); break;
+        case "專案設定變更": await db.query("UPDATE projects SET config_version=config_version+1 WHERE id=$1", [projectId]); break;
+        case "來源撤回": await revoke(pending.source_ids[0]);
+      }
+      const current = await read(pending.id);
+      if (change === "兩個問題") expect(current.auto_continue_version).not.toBe(current.version);
+      else expect(current.version).toBeGreaterThan(pending.version);
+      await expectWaiting(await answer(current));
+    });
+  it("分支不明：第二次補問也可回答，之後的一般補充要等人確認", async () => {
+    const first = await approvedQuestion("分支不明");
+    expect(await answer(first)).toMatchObject({ status: "queued", review_holds: { branch: 1 } });
+    expect(await run(first.id, "要比較哪一月？")).toMatchObject({ code: 1, status: "awaiting_approval" });
+    const second = await read(first.id);
+    expect(second.auto_continue_version).toBe(second.version);
+    await expectWaiting(await supplement(first.id), { branch: 1 });
+  });
+});
+
+const unclearProject = { status: "uncertain", basis: "none", reason: "專案不明", evidence: [] } satisfies TriageDecision["routing"];
+const guessedBranch = (name: string | null) =>
+  ({ targetBranch: { name, basis: "uncertain", reason: "專案還不明", evidence: [] } }) satisfies Partial<TriageDecision>;
+const naming = (fresh: Message[], id: string, name: string): Partial<TriageDecision> => ({ projectId: id,
+  routing: { status: "clear", basis: "explicit", reason: "訊息指名專案",
+    evidence: [{ kind: "message", sourceId: fresh.find((m) => m.text?.includes(name))!.id, quote: name }] } });
+
+describe("專案不明時，只有確實提到分支才保留分支原因", () => {
+  it.each(platforms.flatMap((where) => (["main", null] as const).map((name) => [where, name] as const)))(
+    "%s：專案證據不足、建議分支 %s，之後指名另一專案仍自動執行", async (where, name) => {
+      await start(where);
+      const other = await secondProject();
+      const task = await ask("請查範例報表", () => ({ routing: unclearProject, ...guessedBranch(name) }));
+      expect(task).toMatchObject({ status: "awaiting_approval", project_id: projectId, review_holds: {} });
+      await send("示範專案：查六月設定");
+      await triage((fresh) => [query(fresh, { relatedTaskId: task.id, ...naming(fresh, other, "示範專案") })]);
+      const updated = await read(task.id);
+      expect(updated).toMatchObject({ project_id: other, version: 2 });
+      await expectAutomatic(updated);
+    });
+  it("專案證據不足、建議分支 main，之後確認同一專案仍自動執行", async () => {
+    const task = await ask("請查範例報表", () => ({ routing: unclearProject, ...guessedBranch("main") }));
+    await expectAutomatic(await supplement(task.id));
+  });
+  it("專案證據不足、沒有建議分支，之後確認同一專案要確認分支，和 main 相同", async () => {
+    const task = await ask("請查範例報表", () => ({ routing: unclearProject, ...guessedBranch(null) }));
+    expect(task.review_holds).toEqual({});
+    await expectWaiting(await supplement(task.id), { branch: 2 });
+  });
+  it.each(["請查 develop 分支的範例報表", "請查 develop 的範例報表"])("專案不明但需求提到分支（%s），補充後仍要確認分支", async (text) => {
+    const task = await ask(text, () => ({ routing: unclearProject, ...uncertainBranch }));
+    expect(task).toMatchObject({ target_branch: "main", review_holds: { branch: 1 } });
+    await expectWaiting(await supplement(task.id), { branch: 1 });
+  });
+  // 已知限制：release-2 不在分支清單，也沒有分支字詞，無法和只缺專案的一般查詢分開；和 main 一樣自動執行。
+  it("專案不明、提到不在清單的 release-2，補充後自動執行，和 main 相同", async () => {
+    const task = await ask("請查 release-2 的報表", () => ({ routing: unclearProject, ...uncertainBranch }));
+    expect(task.review_holds).toEqual({});
+    await expectAutomatic(await supplement(task.id));
+  });
+  it.each([
+    ["請查 develop 分支的範例報表", { branch: 1 }],
+    ["請查這個分支的範例報表", { branch: 1 }],
+    ["請查各分支機構的報表", {}],
+    ["請查各分支單位的報表", {}],
+  ] as const)("沒有專案、需求是「%s」", async (text, holds) => {
+    const task = await ask(text, () => ({ projectId: null, routing: undefined }));
+    expect(task).toMatchObject({ project_id: null, status: "awaiting_approval", review_holds: holds });
+    const updated = await supplement(task.id);
+    if (Object.keys(holds).length) await expectWaiting(updated, holds);
+    else await expectAutomatic(updated);
+  });
+});
+
+describe("待挑選清單與同時寫入", () => {
+  it.each(["沿用預設", "明確指定"] as const)("清單項目分支不明，補充%s後建立的任務", async (way) => {
+    await send("測試專案：請調整標題、欄寬與排序");
+    await triage((fresh) => ["標題", "欄寬", "排序"].map((name) => query(fresh, {
+      taskType: "change", title: `調整${name}`, summary: `調整範例報表的${name}`, ...uncertainBranch })));
+    const before = await db.one<{ items: { id: string; title: string; review_holds: ReviewHolds }[] }>("SELECT items FROM pick_lists");
+    const item = before.items.find((i) => i.title === "調整標題")!;
+    expect(item.review_holds).toEqual({ branch: 1 });
+    await send(way === "明確指定" ? useDevelop : "測試專案：標題用粗體");
+    await triage((fresh) => [query(fresh, { taskType: "change", relatedListItemId: item.id, ...(way === "明確指定" && explicitBranch(fresh)) })]);
+    const list = await db.one<{ id: string; version: number }>("SELECT id,version FROM pick_lists");
+    const response = await app.inject({ method: "POST", url: `/api/pick-lists/${list.id}/resolve`, headers,
+      payload: { version: list.version, itemIds: [item.id] } });
+    expect(response.statusCode, response.body).toBe(200);
+    const created = await latest();
+    expect(created).toMatchObject({ status: "awaiting_approval", approved_version: null,
+      review_holds: way === "明確指定" ? {} : { branch: 1 }, target_branch: way === "明確指定" ? "develop" : "main" });
+    expect(created.source_ids).toHaveLength(2);
+  });
+  it("併入檢查來源之後、寫入之前來源被標記需要確認，不給許可", async () => {
+    const task = await ask("測試專案：請查範例報表", () => ({ acceptance: [] }));
+    await send("測試專案：補充查六月設定");
+    const transaction = db.transaction.bind(db);
+    let flagged = 0;
+    const spy = vi.spyOn(db, "transaction").mockImplementation((work) => transaction((client) => work(new Proxy(client, {
+      get(target, key) {
+        if (key !== "query") return Reflect.get(target, key);
+        return async (sql: string, params?: unknown[]) => {
+          if (!flagged && typeof sql === "string" && sql.startsWith("UPDATE tasks SET title=$2")) {
+            flagged++;
+            spy.mockRestore();
+            // 不經群組鎖、從另一個連線直接改旗標：檢查已經做過，寫入還沒開始。
+            await db.query("UPDATE messages SET needs_source_review=true WHERE id=$1", [task.source_ids[0]]);
+          }
+          return target.query(sql, params);
+        };
+      },
+    }))));
+    await triage((fresh) => [query(fresh, { relatedTaskId: task.id })]);
+    expect(flagged).toBe(1);
+    const updated = await read(task.id);
+    expect(updated.version).toBe(2);
+    expect(updated.auto_continue_version).toBeNull();
+    expect(await db.one("SELECT needs_source_review FROM messages WHERE id=$1", [task.source_ids[0]])).toEqual({ needs_source_review: true });
   });
 });

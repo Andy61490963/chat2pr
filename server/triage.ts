@@ -1764,6 +1764,7 @@ export class Triage {
             name: related.target_branch,
             automatic: false,
             unresolved: true,
+            mentioned: true,
             selection: {
               basis: "uncertain",
               reason: "補充需求保留原任務分支，請重新確認需求與分支",
@@ -1776,6 +1777,7 @@ export class Triage {
             name: followupOf.target_branch,
             automatic: true,
             unresolved: false,
+            mentioned: false,
             selection: {
               basis: "followup",
               reason: `延續上一題的目標分支「${followupOf.target_branch}」`,
@@ -1818,7 +1820,8 @@ export class Triage {
               ...(merging?.source_ids ?? []),
               ...sourceIds,
             ]),
-            branch: branch.unresolved,
+            // 專案還不明確時，猜到的專案判斷出的分支不確定只算專案不明；文字或模型確實提到分支才保留。
+            branch: branch.unresolved && (routing.status === "clear" || branch.mentioned),
             attachment: unsupported.length > 0,
           },
           branch.selection.basis === "explicit" ? "branch" : undefined,
@@ -1930,7 +1933,7 @@ export class Triage {
           const t = (
             await c.query(
               `UPDATE tasks SET title=$2,summary=$3,acceptance=$4,missing=$5,risk_reasons=$6,suggestions=$7,project_id=$8,source_ids=ARRAY(SELECT DISTINCT unnest(source_ids||$9::text[])),version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,question=$10,assumptions=$11,updated_at=now(),
-                auto_continue_version=CASE WHEN $12 THEN version+1 END,review_holds=$13
+                auto_continue_version=CASE WHEN $12 AND NOT EXISTS (SELECT 1 FROM unnest(source_ids||$9::text[]) AS src(id) WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id=src.id AND m.group_id=tasks.group_id AND NOT m.needs_source_review)) THEN version+1 END,review_holds=$13
                 WHERE id=$1 AND status='awaiting_approval' AND version=$14 RETURNING *`,
               [
                 merging.id,

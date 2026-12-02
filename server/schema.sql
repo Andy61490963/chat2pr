@@ -857,10 +857,13 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS auto_continue_version integer
   CONSTRAINT tasks_auto_continue_version_check CHECK (auto_continue_version IS NULL OR auto_continue_version <= version);
 -- 只能由人處理、或由成員明確指定分支才能解決的原因，值是開始未解決的需求版本（shared/review-holds.ts）。
 -- 不設預設值也不回填：NULL 是不知道，{} 是已知沒有。漏寫的新增入口會等人確認。
-ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_holds jsonb
-  CONSTRAINT tasks_review_holds_check CHECK (review_holds IS NULL OR CASE WHEN jsonb_typeof(review_holds)='object'
+-- 每個值都必須是 1 到 version 的整數。用 strict，否則陣列會被展開，{"branch":[1]} 和 {"branch":[]} 也會通過。
+-- 每次遷移都重新建立並檢查全部資料；不合格的舊資料會讓遷移失敗，由管理者處理，不會自動刪除原因。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_holds jsonb;
+ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_review_holds_check;
+ALTER TABLE tasks ADD CONSTRAINT tasks_review_holds_check CHECK (review_holds IS NULL OR CASE WHEN jsonb_typeof(review_holds)='object'
     THEN review_holds - ARRAY['mode','source','branch','attachment'] = '{}'::jsonb
-      AND NOT jsonb_path_exists(review_holds,'$.* ? (@.type() != "number" || @ < 1 || @ > $version)',jsonb_build_object('version',version))
+      AND NOT jsonb_path_exists(review_holds,'strict $.* ? (@.type() != "number" || @ != @.floor() || @ < 1 || @ > $version)',jsonb_build_object('version',version))
     ELSE false END);
 CREATE TABLE IF NOT EXISTS discord_request_threads (
   thread_id text PRIMARY KEY, group_id text NOT NULL REFERENCES groups(id) ON DELETE CASCADE, source_id text NOT NULL UNIQUE

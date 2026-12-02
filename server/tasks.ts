@@ -28,7 +28,7 @@ import { AppError, assertTransition, canEndTask, containsCredential } from "./po
 import { assertContextText } from "./project-context.js";
 import { notifyGroup } from "./group-replies.js";
 import { taskQueue } from "./capacity.js";
-import { hasContinuePermit, nextReviewHolds } from "../shared/review-holds.js";
+import { hasContinuePermit, nextReviewHolds, reviewHoldsClear } from "../shared/review-holds.js";
 import {
   taskGroups,
   UNFINISHED_LIMIT,
@@ -468,7 +468,7 @@ export class Tasks {
         await c.query(
           `UPDATE tasks SET project_id=$2,version=version+$3,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,issue_number=NULL,issue_url=NULL,issue_version=NULL,status='awaiting_approval',updated_at=now(),
              auto_continue_version=CASE WHEN auto_continue_version=version AND project_id=$2 AND target_branch IS NOT NULL AND $4 THEN version+$3 END WHERE id=$1`,
-          [id, a.project_id, binding ? 0 : 1, !binding && !relatedIds?.length && !t.project_routing?.relatedProjects?.length && hasContinuePermit(t)],
+          [id, a.project_id, binding ? 0 : 1, !binding && !relatedIds?.length && !t.project_routing?.relatedProjects?.length && hasContinuePermit(t) && reviewHoldsClear(t.review_holds)],
         );
         if (binding)
           await c.query(
