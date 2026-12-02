@@ -1,0 +1,216 @@
+
+// ===== 審查探針 A =====
+import { RepoIndexer } from "../server/repo-index.js";
+
+import { runCheck } from "../server/checks.js";
+import { createBaselineRepair } from "../server/baseline.js";
+import { flushDiscordNotifications } from "../server/discord-notifications.js";
+import { syncProjectRepos } from "../server/repo-missing.js";
+import { baselineFailurePlain } from "../shared/failure-text.js";
+
+const errs: { code: string; where?: string; detail?: string }[] = [];
+function watch() {
+  errs.length = 0;
+  const tx = db.transaction.bind(db);
+  vi.spyOn(db, "transaction").mockImplementation(((fn: any) => tx(async (c: any) => {
+    const { rows: [{ pid }] } = await c.query("SELECT pg_backend_pid() AS pid");
+    try { return await fn(c); }
+    catch (e: any) { if (e.code) errs.push({ pid, code: e.code, where: String(e.where ?? "").slice(0, 400), detail: String(e.detail ?? "").slice(0, 600) } as any); throw e; }
+  })) as any);
+}
+const graph = async () => db.query(`SELECT a.pid,pg_blocking_pids(a.pid) AS by,left(regexp_replace(a.query,'\\s+',' ','g'),90) AS q FROM pg_stat_activity a
+  WHERE a.datname=current_database() AND a.wait_event_type='Lock' ORDER BY a.query_start`);
+/** 停點先鎖住；依序啟動並各自確認在等鎖；放行前可多等 pause 毫秒，只用來決定哪一方先做死結檢查。 */
+async function race(label: string, gateSql: string, params: unknown[], works: (() => PromiseLike<unknown>)[], pause = 0) {
+  watch();
+  const gate = await db.pool.connect();
+  const pending: Promise<unknown>[] = [];
+  const waits: unknown[] = [];
+  try {
+    await gate.query("BEGIN");
+    await gate.query(gateSql, params);
+    let n = 0;
+    for (const w of works) {
+      pending.push(settle(w()));
+      n++;
+      try {
+        await vi.waitFor(async () => expect((await graph()).length).toBeGreaterThanOrEqual(n), { timeout: 3000, interval: 10 });
+      } catch { waits.push(`第 ${n} 筆沒有在等鎖`); n--; }
+    }
+    waits.push(await graph());
+    if (pause) await new Promise(r => setTimeout(r, pause));
+  } finally {
+    await gate.query("COMMIT");
+    gate.release();
+  }
+  const results = await Promise.all(pending);
+  vi.mocked(db.transaction).mockRestore?.();
+  console.log("PROBE", label, JSON.stringify({ results, errs, waits }));
+  return { results, errs: [...errs] };
+}
+const loss = () => db.transaction(c => markRepoMissing(c, "test/repo", "access"));
+const unsend = (id: string, ev = "EvtProbe") => webhook({ type: "unsend", webhookEventId: ev, unsend: { messageId: id } });
+const context = async (pid = projectId) => {
+  const p = await db.one<any>("SELECT config_version FROM projects WHERE id=$1", [pid]);
+  return app.inject({ method: "PUT", url: `/api/projects/${pid}/context`, headers,
+    payload: { configVersion: p.config_version, context: { purpose: "範例用途", branches: "", environment: "", testing: "", constraints: "", notes: "範例筆記" + Math.random() } } });
+};
+
+
+// ===== 審查探針 C（接在探針 A 的共用函式後） =====
+const gh = (event: string, body: object, delivery: string) => {
+  const payload = JSON.stringify(body);
+  return app.inject({ method: "POST", url: "/webhooks/github", payload, headers: {
+    "content-type": "application/json", "x-github-event": event, "x-github-delivery": delivery,
+    "x-hub-signature-256": "sha256=" + createHmac("sha256", "Example321").update(payload).digest("hex") } }).then(r => r.statusCode);
+};
+const repoState = (id = projectId) => db.one("SELECT enabled,validated_at IS NOT NULL AS valid,repo_missing_at IS NOT NULL AS missing,(SELECT count(*)::int FROM group_projects WHERE project_id=p.id) AS bound FROM projects p WHERE id=$1", [id]);
+const removedBody = { action: "removed", repositories_removed: [{ full_name: "test/repo", id: 17 }] };
+
+
+// ===== 第 1 項：發布途中遺失、接回、重新核准 =====
+type Remote = { number: number; state: "open" | "closed"; merged_at: string | null; ref: string; base: string; repoId: number; repo: string };
+type World = { remote: Remote[]; branches: string[]; created: string[]; calls: string[]; repo: string; failFind?: unknown };
+const world = (): World => ({ remote: [], branches: [], created: [], calls: [], repo: "test/repo" });
+const view = (r: Remote) => ({ number: r.number, html_url: `https://github.com/${r.repo}/pull/${r.number}`, state: r.state, merged_at: r.merged_at,
+  head: { ref: r.ref, repo: { id: r.repoId, full_name: r.repo } }, base: { ref: r.base, repo: { id: r.repoId, full_name: r.repo } } });
+let deliveries = 0;
+/** 真正的移除存取權 Webhook；接回走定期檢查。 */
+async function lose() {
+  vi.spyOn(GitHub.prototype, "locateRepo").mockResolvedValue(null);
+  const code = await gh("installation_repositories", { action: "removed", repositories_removed: [{ full_name: "test/repo", id: 17 }] }, "Lose" + ++deliveries);
+  expect(code).toBe(200);
+  expect(await repoState()).toMatchObject({ missing: true });
+}
+const recover = (full_name = "test/repo") => syncProjectRepos(db, { locateRepo: async () => ({ id: 17, full_name }) }, "all");
+/** 執行器與 GitHub 是替身；publish 依 mode 在不同時點遺失。世界狀態跨執行保留。 */
+async function execute(id: string, w: World, mode?: "未推送" | "只有分支" | "有 PR" | "有 PR 但回覆遺失") {
+  const before = w.created.length;
+  let code = 0;
+  const github = new GitHub();
+  github.base = async () => "base-sha";
+  github.archive = async () => new Blob(["archive"]).stream();
+  github.ensureIssue = async () => ({ number: 1, url: "https://github.com/test/repo/issues/1" });
+  (github as any).findPr = async (p: any, branch: string, number?: number) => {
+    w.calls.push(`findPr ${branch} ${number ?? "-"}`);
+    if (w.failFind) throw w.failFind;
+    const inRepo = w.remote.filter(r => r.repo === p.repo);
+    const r = number !== undefined ? inRepo.find(x => x.number === number) : inRepo.find(x => x.ref === branch);
+    return r ? view(r) : undefined;
+  };
+  (github as any).pullHead = async (p: any, n: number) => {
+    const r = w.remote.find(x => x.number === n)!;
+    return { state: r.state, merged: !!r.merged_at, headRef: r.ref, headSha: "head-sha", base: r.base, sameRepo: r.repo === p.repo };
+  };
+  const push = async (task: Task, guard: any, existing?: number) => {
+    if (mode === "未推送") { await lose(); await guard?.(); throw new Error("守門沒有擋下"); }
+    w.branches.push(task.branch!);
+    if (mode === "只有分支") { await lose(); await guard?.(); throw new Error("守門沒有擋下"); }
+    let r = existing !== undefined ? w.remote.find(x => x.number === existing)! : undefined;
+    if (!r) {
+      r = { number: 100 + w.remote.length, state: "open", merged_at: null, ref: task.branch!, base: task.target_branch ?? "main", repoId: 17, repo: w.repo };
+      w.remote.push(r);
+    }
+    w.created.push(`${task.branch}#${r.number}`);
+    if (mode) await lose();
+    if (mode === "有 PR 但回覆遺失") throw new Error("連線中斷，沒有收到回覆");
+    return view(r) as any;
+  };
+  (github as any).publish = (_p: any, task: Task, _f: any, _r: any, guard: any) => push(task, guard);
+  (github as any).continuePr = (_p: any, task: Task, n: number, _f: any, _r: any, guard: any) => push(task, guard, n);
+  const runner: Runner = { async upload() {}, async call<T>(path: string, raw: unknown): Promise<T> {
+    const body = raw as { phase?: string };
+    const result: PhaseResult = { exitCode: 0, stdout: "", stderr: "" };
+    if (path === "phase" && body.phase === "code") { code++; result.stdout = JSON.stringify({ final: "範例表格已處理完成。" }); }
+    if (path === "phase" && body.phase === "collect") result.stdout = JSON.stringify({ files: [{ path: "src/table.ts", content: "YQ==", mode: "100644" }] });
+    if (path === "phase" && body.phase === "review") result.stdout = JSON.stringify({ final: JSON.stringify({ passed: true, findings: [] }) });
+    return result as T;
+  } };
+  await new Execution(db, github, line, new Budget(db), runner).execute(id);
+  return { code, published: w.created.length - before };
+}
+const brief = async (id: string) => {
+  const t = (await detail(id)).task;
+  return { status: t.status, v: t.version, ok: t.approved_version, pr: t.pr_number, err: (t.last_error ?? "").slice(0, 70) };
+};
+const notes = async (id: string) => (await db.query<any>("SELECT kind,count(*)::int n FROM notifications WHERE task_id=$1 AND group_id IS NULL GROUP BY kind ORDER BY kind", [id])).map(r => `${r.kind}=${r.n}`).join(",");
+const say = (l: string, ...v: unknown[]) => console.log("PROBE", l, v.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" | "));
+/** main 接回後不會自動掛回執行中的任務，先由管理者指定專案。 */
+async function approveAgain(id: string) {
+  const assigned = !(await detail(id)).task.project_id;
+  if (assigned) await must(id, "assign");
+  const r = await act(id, "approve");
+  return `${assigned ? "先指定專案，" : ""}核准 ${r.statusCode}${r.statusCode === 200 ? "" : " " + r.json().error}`;
+}
+async function firstLoss(mode: Parameters<typeof execute>[2], w: World) {
+  await db.query("UPDATE projects SET repo_id=17 WHERE id=$1", [projectId]);
+  const t = await ready("change", 0);
+  await must(t.id, "approve");
+  const r = await execute(t.id, w, mode);
+  return { id: t.id, r };
+}
+for (const [mode, after] of [["未推送", ""], ["只有分支", ""], ["有 PR", "open"], ["有 PR", "merged"], ["有 PR", "closed"], ["有 PR", "404"],
+  ["有 PR", "503"], ["有 PR 但回覆遺失", "open"], ["有 PR", "改名"], ["未推送", "換儲存庫"]] as const)
+  it(`PROBE H1 ${mode} ${after}`, async () => {
+    const label = `H1 ${mode} ${after}`, w = world();
+    const { id, r } = await firstLoss(mode, w);
+    say(label, "第一次", r, await brief(id), "通知 " + await notes(id));
+    const pr = w.remote[0];
+    if (after === "merged") { pr.state = "closed"; pr.merged_at = "2026-12-01T00:00:00Z"; }
+    if (after === "closed") pr.state = "closed";
+    if (after === "404") w.remote = [];
+    if (after === "改名") { w.repo = pr.repo = "test/renamed"; await recover("test/renamed"); }
+    else if (after === "換儲存庫") {
+      const p = await db.one<any>("SELECT * FROM projects WHERE id=$1", [projectId]);
+      vi.spyOn(GitHub.prototype, "locateRepo").mockResolvedValue({ id: 99, full_name: "example/other" });
+      const put = await app.inject({ method: "PUT", url: `/api/projects/${projectId}`, headers, payload: { ...p, repo: "example/other", enabled: false } });
+      w.repo = "example/other";
+      // 重新驗證通過由直接改資料代替
+      await db.query("UPDATE projects SET enabled=true,validated_at=now() WHERE id=$1", [projectId]);
+      say(label, "改指儲存庫", put.statusCode, (await db.one<any>("SELECT repo,repo_id FROM projects WHERE id=$1", [projectId])));
+    } else await recover();
+    if (after === "503") w.failFind = Object.assign(new Error("Service Unavailable"), { status: 503 });
+    const before = await notes(id);
+    say(label, "接回後", await brief(id), await approveAgain(id));
+    const second = await execute(id, w);
+    say(label, "第二次", second, await brief(id), "通知前 " + before, "通知後 " + await notes(id),
+      "稽核 " + (await db.query<any>("SELECT kind FROM audit WHERE task_id=$1 ORDER BY id DESC LIMIT 1", [id]))[0].kind);
+    if ((await detail(id)).task.status === "failed") {
+      w.failFind = undefined;
+      say(label, "照說明按重試", (await act(id, "retry").then(x => `${x.statusCode} ${x.statusCode === 200 ? "" : x.json().error}`)));
+      if (after === "open") { w.remote[0].state = "closed"; say(label, "關閉原 PR 後重試", await act(id, "retry").then(x => `${x.statusCode} ${x.statusCode === 200 ? "" : x.json().error}`)); }
+      const st = (await detail(id)).task.status;
+      if (st === "failed") { await must(id, "amend", amendment); say(label, "修改後", await approveAgain(id)); }
+      const third = await execute(id, w);
+      say(label, "第三次", third, await brief(id));
+      if ((await detail(id)).task.status === "failed") {
+        await must(id, "cancel");
+        await must(id, "reopen");
+        say(label, "取消後重新開啟", await approveAgain(id), await execute(id, w), await brief(id));
+      }
+      if (["failed"].includes((await detail(id)).task.status)) {
+        await must(id, "cancel");
+        await send({ text: "請依附圖調整範例表格欄寬（重新提出）" });
+        await triage(fresh => [decision(ids(fresh), { taskType: "change" })]);
+        const fresh = await latestTask();
+        say(label, "重新提出", "不同任務 " + (fresh.id !== id), await approveAgain(fresh.id), await execute(fresh.id, w), await brief(fresh.id));
+      }
+    }
+    say(label, "發布紀錄", w.created, w.calls, "未清的標記", (await db.query<any>("SELECT count(*)::int n FROM runs WHERE result ? 'lostPublication'"))[0].n);
+  });
+for (const mode of ["未推送", "有 PR"] as const)
+  for (const parentState of ["open", "merged"] as const)
+    it(`PROBE H2 追加修改 ${mode} 上一題的 PR ${parentState}`, async () => {
+      const label = `H2 ${mode} 上一題 ${parentState}`, w = world();
+      await db.query("UPDATE projects SET repo_id=17 WHERE id=$1", [projectId]);
+      const parent = await ready("change", 0);
+      await must(parent.id, "approve");
+      await execute(parent.id, w);
+      say(label, "上一題", await brief(parent.id));
+      const child = (await post(parent, "followup", { text: "再加寬一欄" })).json();
+      say(label, "子題", await approveAgain(child.id), await execute(child.id, w, mode), await brief(child.id));
+      if (parentState === "merged") { w.remote[0].state = "closed"; w.remote[0].merged_at = "2026-12-01T00:00:00Z"; await db.query("UPDATE tasks SET status='merged' WHERE id=$1", [parent.id]); }
+      await recover();
+      say(label, "接回後", await approveAgain(child.id), await execute(child.id, w), await brief(child.id));
+      say(label, "發布紀錄", w.created, w.calls, "標記", (await db.query<any>("SELECT result->'lostPublication' AS m FROM runs WHERE result ? 'lostPublication'"))[0] ?? "無");
+    });

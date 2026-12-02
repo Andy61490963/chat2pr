@@ -1,0 +1,4 @@
+{
+ "locks": [["unsent-images", "判讀或改派會鎖定"], ["retrieval", "X1"], ["pick-lists", "清單項目的專案順序"]],
+ "new": [["repo-missing", "改名或轉移事件等綁定表時"], ["validation-queue-pgboss", "真正的佇列與驗證用完重試"], ["unsent-images", "判讀或改派會鎖定"], ["retrieval", "X1"], ["pick-lists", "清單項目的專案順序"]]
+}
