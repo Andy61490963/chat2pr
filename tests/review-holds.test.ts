@@ -15,6 +15,7 @@ import type { ReviewHolds } from "../shared/review-holds.js";
 import { reviewHoldLabels, reviewHoldReasons, reviewHoldsUnknown } from "../shared/status-glossary.js";
 import type { Action, Message, Task, TriageDecision } from "../shared/types.js";
 import { db, fixture, reset, session } from "./helpers.js";
+import { reviewDecision } from "./review-fixture.js";
 
 // #330：補充訊息不可解除尚未處理的人工確認。所有名稱、憑證與內容都是虛構資料。
 vi.mock("../server/config.js", async (original) => ({
@@ -182,7 +183,7 @@ async function run(id: string, prompt?: string | string[], base?: () => Promise<
           : "範例報表已查詢完成。" });
       }
       if (phase === "collect") result.stdout = JSON.stringify({ files: [] });
-      if (phase === "review") result.stdout = JSON.stringify({ final: JSON.stringify({ passed: true, findings: [] }) });
+      if (phase === "review") result.stdout = JSON.stringify({ final: JSON.stringify(reviewDecision()) });
       return result as T;
     },
   };

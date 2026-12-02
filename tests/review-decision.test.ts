@@ -524,3 +524,45 @@ it("服務與工作程式使用同一個協定名稱，而且和 bca1d95 不同"
   expect(worker.reviewProtocol).toBe(reviewProtocol);
   expect(reviewProtocol).not.toBe("review-checks-v1");
 });
+
+// #330：審查停下不改變等待原因；補充需求升版後仍要人工核准。
+it("有等待原因時審查缺證：補充需求會升版、保留原因並要核准，核准後才重新修改", async () => {
+  const run = await reviewRun({
+    review: (nth) => (nth === 1 ? evidence(["缺少量測"]) : reviewDecision()),
+  });
+  await db.query(`UPDATE tasks SET review_holds='{"branch":1}' WHERE id=$1`, [run.task.id]);
+  await run.execute();
+  expect((await failure(run)).plain).toBe(reviewAmendPlain);
+  await dashboardAction(run.task.id, "amend", run.task.version, {
+    summary: "扣帳後更新示範庫存，量測改由人工確認",
+    acceptance: ["扣帳後庫存正確"],
+  });
+  const amended = await run.reload();
+  expect(amended).toMatchObject({
+    status: "awaiting_approval",
+    version: run.task.version + 1,
+    approved_version: null,
+    review_holds: { branch: 1 },
+  });
+  expect(amended.auto_continue_version).not.toBe(amended.version);
+  await run.execute();
+  expect(run.counts.coded).toBe(1);
+  await dashboardAction(run.task.id, "approve", amended.version);
+  await run.execute();
+  expect(await run.reload()).toMatchObject({ status: "ready", review_holds: { branch: 1 } });
+  expect(run.counts).toMatchObject({ coded: 2, published: 1 });
+});
+
+it("有等待原因時審查判決無效：重試沿用同一版的核准，不清除原因", async () => {
+  let valid = false;
+  const run = await reviewRun({ review: () => (valid ? reviewDecision() : null) });
+  await db.query(`UPDATE tasks SET review_holds='{"branch":1}' WHERE id=$1`, [run.task.id]);
+  await run.execute();
+  expect((await failure(run)).plain).toBe(reviewRetryPlain);
+  valid = true;
+  await dashboardAction(run.task.id, "retry", run.task.version);
+  expect(await run.reload()).toMatchObject({ version: run.task.version, review_holds: { branch: 1 } });
+  await run.execute();
+  expect(await run.reload()).toMatchObject({ status: "ready", version: run.task.version, review_holds: { branch: 1 } });
+  expect(run.counts).toMatchObject({ coded: 1, published: 1 });
+});
