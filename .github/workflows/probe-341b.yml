@@ -1,0 +1,32 @@
+name: 暫時驗證（不合併）
+on: push
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: compare-main, cmd: "node .ci-probe/run.mjs compare e3339ca" }
+          - { name: compare-head, cmd: "node .ci-probe/run.mjs compare HEAD" }
+          - { name: mutants-0, cmd: "node .ci-probe/run.mjs mutants 0 4" }
+          - { name: mutants-1, cmd: "node .ci-probe/run.mjs mutants 1 4" }
+          - { name: mutants-2, cmd: "node .ci-probe/run.mjs mutants 2 4" }
+          - { name: mutants-3, cmd: "node .ci-probe/run.mjs mutants 3 4" }
+    name: probe-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: |
+          npm ci
+          npm run init
+          docker compose --profile full --profile test up -d --build --wait db-test
+      - run: ${{ matrix.cmd }}
