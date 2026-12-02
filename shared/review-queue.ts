@@ -53,7 +53,7 @@ export function reviewTaskStatus(task: ReviewTask, admin: boolean): string {
   if (fix.kind === "page" && admin)
     return inboxStatusLabels.fix(fixPageLabels[fix.page]);
   if (fix.kind === "amend")
-    return inboxStatusLabels.fix(taskClarificationLabels.amend);
+    return inboxStatusLabels.fix(fix.reviewEvidence ? taskClarificationLabels.amendEvidence : taskClarificationLabels.amend);
   return inboxStatusLabels.fix(
     fix.kind === "retry"
       ? inboxStatusLabels.retry

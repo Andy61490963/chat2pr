@@ -106,7 +106,7 @@ export class WorkerImageError extends AppError {
   }
 }
 /** 執行器接受的最低工作映像版本；與 worker/Dockerfile 的 io.agentflow.worker-rev 同步。 */
-export const WORKER_REV = "2026-11-30.1";
+export const WORKER_REV = "2026-12-02.3";
 /** 完全存取時唯一允許傳進工作容器的環境變數：專案登記的資料庫連線與 SSH 主機。 */
 export const FULL_ACCESS_ENV = /^AGENTFLOW_(DB_[A-Z]+|SSH_HOSTS)=/;
 export const containerPolicy = (
@@ -451,6 +451,7 @@ export class Containers {
     observe?: (event: Partial<RunEvent> & { kind: string }) => void,
     options?: {
       output?: "collect";
+      reportTestImage?: boolean;
       onRejectedWorkerEvent?: ReportWorkerRejection;
       /** SQL 審查複驗在全新匿名卷工作，候選原稿只掛載在 /candidate。 */
       reviewCopy?: boolean;
@@ -721,6 +722,7 @@ export class Containers {
       if (diagnostic.text)
         error += `${error.endsWith("\n") || !error ? "" : "\n"}${diagnostic.text}`;
       return { exitCode: result.StatusCode, stdout: output, stderr: error,
+        ...(options?.reportTestImage && { imageId }),
         ...(typeof diagnostic.oomKilled === "boolean" && { oomKilled: diagnostic.oomKilled }) };
     } catch (error) {
       failure = error;

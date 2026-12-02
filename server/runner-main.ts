@@ -571,6 +571,7 @@ app.post("/phase", async (req, reply) => {
               ? { output: "collect" as const }
               : {}),
             ...(b.phase === "install" ? { nugetFeed: true } : {}),
+            ...(b.phase === "test" ? { reportTestImage: true } : {}),
             onRejectedWorkerEvent: (kind, reason) =>
               observations.rejectWorkerEvent(b.runId, b.phase, kind, reason),
             ...(b.env?.length && b.phase !== "collect" ? { env: b.env } : {}),

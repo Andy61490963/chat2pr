@@ -1,5 +1,18 @@
 import { formatBytes, type ExcludedSummary } from "../shared/build-output.js";
 import type { InstallReport } from "../shared/install-plan.js";
+import { z } from "zod";
+
+/** 服務與工作程式共用的審查協定；判決格式或意義改變時，和 worker/review-prompt.mjs 一起改名。 */
+export const reviewProtocol = "review-verdict-v2";
+
+/** 與 worker/review-prompt.mjs 的 reviewSchema 相同。 */
+export const reviewFormat = z.strictObject({
+  passed: z.boolean(),
+  blocker: z.enum(["none", "change", "evidence"]),
+  evidenceBasis: z.enum(["none", "commandPair", "selectionReviewed", "individualCases"]),
+  findings: z.array(z.string()),
+  notes: z.array(z.string()),
+});
 
 // 組成給人閱讀的 PR 說明：先說做了什麼，再用一行交代測試結果，
 // 完整測試輸出收進可展開區塊並略過編譯警告，避免警告洗版蓋掉重點。
@@ -67,6 +80,7 @@ export function prReport(o: {
   dataSource?: "project" | "snapshot" | "inferred" | "none";
   limitations?: string;
   reviewNotes?: string[];
+  systemNotes?: string[];
   /** 測試在容器內的 SQL Server 執行，LocalDB 連線由系統暫時導向。 */
   sqlServer?: boolean;
   excluded?: ExcludedSummary;
@@ -108,6 +122,7 @@ export function prReport(o: {
     .map((n) => n.trim())
     .filter(Boolean)
     .slice(0, 10);
+  if (o.systemNotes?.length) lines.push("", "## 系統觀測限制", "", ...o.systemNotes.map(note=>`- ${note}`));
   if (notes.length)
     lines.push(
       "",
@@ -157,29 +172,75 @@ function excludedSection(e: ExcludedSummary) {
   ];
 }
 
+// 只認完整的「沒有問題」結論；結論後面必須是標點、換行或結尾，
+// 「沒有錯誤處理」「No issues handling」這類開頭相同的缺陷不算。
 const noDefect =
-  /^(?:經檢查)?(?:未|沒有|無)(?:發現|找到)?(?:任何)?(?:會?阻[擋礙](?:發布)?的?)?(?:缺陷|問題|錯誤)|^no (?:blocking )?(?:issues|defects|findings)\b/i;
+  /^(?:經檢查)?(?:未|沒有|無)(?:發現|找到)?(?:任何)?(?:會?阻[擋礙](?:發布)?的?)?(?:缺陷|問題|錯誤)(?=$|[\n。．.，,；;！!（(])|^no (?:blocking )?(?:issues|defects|findings)(?:$|[.,;!]| (?:were )?(?:found|detected|identified)\b)/i;
+
+export type ReviewVerdict =
+  | { kind: "passed"; basis: "none" | "commandPair" | "selectionReviewed"; notes: string[] }
+  | { kind: "change"; findings: string[] }
+  | { kind: "evidence"; reasons: string[]; individualCases: boolean }
+  | { kind: "invalid"; reasons: string[] };
 
 /**
- * 解讀審查結果：只有阻擋問題會讓驗證失敗。
- * 審查員把「未發現缺陷」之類的結論寫進 findings 時不算阻擋；
- * passed=false 卻沒有任何阻擋問題時也視為通過，否則自動修復沒有東西可以修。
+ * 解讀工作程式輸出的審查判決。兩個欄位都通過才可能發布；
+ * 明確缺證以外，只要列出問題就全部交給修復，欄位矛盾也一樣。
+ * 兩個欄位都通過，而且 findings 全是「沒有問題」的結論時才算通過，原文留給人確認。
  */
-export function reviewVerdict(result: unknown): {
-  passed: boolean;
-  findings: string[];
-  notes: string[];
-} {
-  const r = (result ?? {}) as Record<string, unknown>;
-  const list = (value: unknown) =>
-    Array.isArray(value)
-      ? value
-          .filter((v): v is string => typeof v === "string")
-          .map((v) => v.trim())
-          .filter(Boolean)
-      : [];
-  if (!Array.isArray(r.findings))
-    return { passed: false, findings: ["審查結果格式不符"], notes: [] };
-  const findings = list(r.findings).filter((f) => !noDefect.test(f));
-  return { passed: findings.length === 0, findings, notes: list(r.notes) };
+export function reviewVerdict(stdout: string, acceptance: string[]): ReviewVerdict {
+  let decision: unknown;
+  try {
+    decision = JSON.parse(JSON.parse(stdout).final);
+  } catch {
+    return { kind: "invalid", reasons: ["審查輸出無效或不完整"] };
+  }
+  const parsed = reviewFormat.safeParse(decision);
+  if (!parsed.success)
+    return {
+      kind: "invalid",
+      reasons: ["審查結果格式不符：必要欄位、欄位型別或判決選項不符合規格"],
+    };
+  const { passed, blocker, evidenceBasis: basis } = parsed.data;
+  const list = (values: string[]) => values.map((v) => v.trim()).filter(Boolean);
+  const findings = list(parsed.data.findings);
+  const notes = list(parsed.data.notes);
+  const invalid = (reason: string): ReviewVerdict => ({
+    kind: "invalid",
+    reasons: [reason, ...findings, ...notes],
+  });
+  if (blocker !== "evidence") {
+    const clear =
+      passed && blocker === "none" && findings.every((f) => noDefect.test(f));
+    if (findings.length && !clear) return { kind: "change", findings };
+    if (!clear)
+      return invalid(
+        passed || blocker === "none"
+          ? "審查結果與阻擋原因不一致"
+          : "審查要求修改，卻沒有列出要修正的項目",
+      );
+    if (basis === "individualCases")
+      return invalid("逐項報告的審查判決無效：系統未取得逐項報告");
+    return { kind: "passed", basis, notes: [...notes, ...findings] };
+  }
+  if (passed) return invalid("審查結果與阻擋原因不一致");
+  if (basis !== "individualCases")
+    return { kind: "evidence", reasons: [...findings, ...notes], individualCases: false };
+  const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
+  const criterion = acceptance.find(
+    (value) =>
+      normalize(value) &&
+      findings.some((finding) => normalize(finding).includes(normalize(value))),
+  );
+  if (!criterion)
+    return invalid("逐項測試判決沒有對應的驗收條件，請核對審查紀錄與核准內容");
+  return {
+    kind: "evidence",
+    reasons: [
+      `驗收條件「${criterion}」要求既有測試的逐項結果；系統未取得逐項報告`,
+      ...findings,
+      ...notes,
+    ],
+    individualCases: true,
+  };
 }

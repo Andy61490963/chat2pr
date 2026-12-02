@@ -1,3 +1,4 @@
+import { reviewDecision } from "./review-fixture.js";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   db,
@@ -98,7 +99,7 @@ async function scenario(opts: { full: boolean; leak?: boolean }) {
           });
         if (body.phase === "review")
           result.stdout = JSON.stringify({
-            final: JSON.stringify({ passed: true, findings: [] }),
+            final: JSON.stringify(reviewDecision()),
           });
       }
       return result as T;
