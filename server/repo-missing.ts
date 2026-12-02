@@ -6,6 +6,9 @@ import { repoNotice } from "../shared/project-setup.js";
 
 export type RepoGoneReason = "deleted" | "access" | "missing";
 export type RepoLocation = { id: number; full_name: string };
+export type CheckedRepo = Pick<Project, "id" | "repo"> & {
+  repo_revision: number;
+};
 const reasons: Record<RepoGoneReason, string> = {
   deleted: "已在 GitHub 上刪除",
   access: "已移除 GitHub App 的存取權",
@@ -13,6 +16,28 @@ const reasons: Record<RepoGoneReason, string> = {
     "在 GitHub 上找不到了（已刪除、搬到沒有安裝 GitHub App 的帳號或組織，或被移出 GitHub App 的存取範圍）",
 };
 const quoted = (names: string[]) => names.map((n) => `「${n}」`).join("");
+
+// 一般綁定異動提早取得本來寫入時就會取得的表鎖。不同群組的設定仍可同時更新。
+export const beginBindingChange = (c: DbClient) =>
+  c.query("LOCK TABLE group_projects IN ROW EXCLUSIVE MODE");
+
+const lockRepoBindings = (c: DbClient) =>
+  c.query("LOCK TABLE group_projects IN SHARE ROW EXCLUSIVE MODE");
+
+// 固定綁定清單後再依序鎖群組。接回時的綁定已暫時移除，須包含遺失時記下的群組。
+export async function lockRepoGroups(c: DbClient, ids: string[], repos: string[] = []) {
+  await lockRepoBindings(c);
+  await c.query(
+    `WITH affected AS (
+       SELECT id,repo_missing_state FROM projects WHERE id=ANY($1::uuid[]) OR lower(repo)=ANY($2::text[])
+     ) SELECT g.id FROM groups g WHERE g.id IN (
+       SELECT gp.group_id FROM group_projects gp JOIN affected p ON gp.project_id=p.id
+       UNION ALL SELECT jsonb_array_elements_text(p.repo_missing_state->'groups') FROM affected p
+       UNION ALL SELECT t.group_id FROM tasks t JOIN affected p ON t.project_id=p.id
+     ) ORDER BY g.id FOR NO KEY UPDATE OF g`,
+    [ids, repos.map(repo => repo.toLowerCase())],
+  );
+}
 
 async function announce(c: DbClient, kind: string, id: string, text: string) {
   await c.query("INSERT INTO audit(task_id,kind,detail) VALUES(NULL,$1,$2)", [
@@ -32,11 +57,14 @@ export async function markRepoMissing(
   c: DbClient,
   repo: string,
   reason: RepoGoneReason,
+  checked?: CheckedRepo,
 ) {
+  await lockRepoGroups(c, checked ? [checked.id] : [], checked ? [] : [repo]);
   const project = (
     await c.query(
-      "SELECT * FROM projects WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL FOR UPDATE",
-      [repo],
+      `SELECT * FROM projects WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL
+       AND ($2::uuid IS NULL OR (id=$2 AND repo_revision=$3)) FOR UPDATE`,
+      [repo, checked?.id, checked?.repo_revision],
     )
   ).rows[0] as Project | undefined;
   if (!project) return null;
@@ -48,13 +76,18 @@ export async function markRepoMissing(
   ).rows as { id: string; name: string }[];
   const waiting = (
     await c.query(
-      "UPDATE tasks SET status='awaiting_approval',approved_version=NULL,version=version+1,project_id=NULL,last_error=$2,updated_at=now() WHERE project_id=$1 AND status IN ('awaiting_approval','queued','budget_wait','failed') RETURNING id",
+      `WITH previous AS MATERIALIZED (
+        SELECT id,status FROM tasks WHERE project_id=$1 AND status IN
+          ('awaiting_approval','queued','budget_wait','failed','running','reviewing') ORDER BY id FOR UPDATE
+       ) UPDATE tasks t SET status='awaiting_approval',approved_version=NULL,version=t.version+1,project_id=NULL,last_error=$2,updated_at=now()
+         FROM previous p WHERE t.id=p.id RETURNING t.id,p.status`,
       [
         project.id,
-        `專案「${project.name}」的儲存庫找不到了，請重新指定專案、拒絕，或等儲存庫接回`,
+        `專案「${project.name}」的儲存庫找不到了，請檢查專案綁定，重新指定專案或拒絕任務`,
       ],
     )
-  ).rows as { id: string }[];
+  ).rows as { id: string; status: string }[];
+  const restorable = waiting.filter(t => t.status !== "running" && t.status !== "reviewing");
   const deleted = reason === "deleted";
   const ready = (
     await c.query(
@@ -77,7 +110,7 @@ export async function markRepoMissing(
     validated_at: project.validated_at,
     config_version: project.config_version,
     groups: groups.map((g) => g.id),
-    tasks: waiting.map((t) => t.id),
+    tasks: restorable.map((t) => t.id),
     closed: deleted ? ready.map((t) => t.id) : [],
   };
   await c.query(
@@ -91,7 +124,7 @@ export async function markRepoMissing(
       ? `，並暫時從群組${quoted(groups.map((g) => g.name))}解除綁定`
       : "",
     waiting.length
-      ? `；${waiting.length} 個還沒做的任務請重新指定專案，或等儲存庫接回`
+      ? `；${waiting.length} 個待處理或執行中的任務已撤銷核准。接回後，原已開始執行的任務須重新指定專案`
       : "",
     ready.length
       ? deleted
@@ -173,15 +206,60 @@ async function relocate(
     );
 }
 
+// 找出改名或轉移事件對應的專案。等表鎖時其他操作可能先完成，所以取得表鎖後要重查。
+// 這裡只鎖表，確定專案後才由 repoFound 依序鎖群組。
+export async function findMovedProject(
+  c: DbClient,
+  repoId: number,
+  oldRepo: string,
+) {
+  const first = (
+    await c.query<CheckedRepo & Pick<Project, "repo_id" | "repo_missing_at">>(
+      "SELECT id,repo,repo_revision,repo_id,repo_missing_at FROM projects WHERE repo_id=$1 OR (repo_id IS NULL AND lower(repo)=lower($2)) ORDER BY repo_id NULLS LAST LIMIT 1",
+      [repoId, oldRepo],
+    )
+  ).rows[0];
+  if (!first) return;
+  await lockRepoBindings(c);
+  // 編號相同就用最新資料。驗證接回會清空編號，同名的也可能是另一個儲存庫，
+  // 所以只有第一次就以舊名稱找到、仍是同一個專案，且版本不變或剛好被標成遺失，才再用舊名稱。
+  return (
+    await c.query<CheckedRepo>(
+      `SELECT id,repo,repo_revision FROM projects WHERE repo_id=$1 OR
+         ($3::boolean AND id=$4 AND repo_id IS NULL AND lower(repo)=lower($2) AND
+          (repo_revision=$5::integer OR ($6::boolean AND repo_missing_at IS NOT NULL AND repo_revision=$5::integer+1)))
+       ORDER BY repo_id NULLS LAST LIMIT 1`,
+      [
+        repoId,
+        oldRepo,
+        first.repo_id === null,
+        first.id,
+        first.repo_revision,
+        first.repo_missing_at === null,
+      ],
+    )
+  ).rows[0];
+}
+
 // GitHub 確認儲存庫在 found 這個位置：路徑變了就跟過去；先前標成找不到的，照記下的原狀復原。
 export async function repoFound(
   c: DbClient,
   projectId: string,
   found: RepoLocation,
+  checked?: CheckedRepo,
 ) {
+  await lockRepoGroups(c, [projectId]);
   const p = (
-    await c.query("SELECT * FROM projects WHERE id=$1 FOR UPDATE", [projectId])
-  ).rows[0] as Project | undefined;
+    await c.query(
+      `SELECT * FROM projects WHERE id=$1 AND ($2::integer IS NULL OR
+      (repo_revision=$2 AND repo=$3)) FOR UPDATE`,
+      [
+        projectId,
+        checked?.repo_revision,
+        checked?.repo,
+      ],
+    )
+  ).rows[0] as (Project & CheckedRepo) | undefined;
   if (!p) return;
   const moved = found.full_name.toLowerCase() !== p.repo.toLowerCase();
   if (moved) {
@@ -191,7 +269,7 @@ export async function repoFound(
       [found.full_name, p.id],
     );
     if (taken.rowCount) {
-      await markRepoMissing(c, p.repo, "missing");
+      await markRepoMissing(c, p.repo, "missing", p);
       return;
     }
   }
@@ -322,9 +400,9 @@ export async function syncProjectRepos(
   github: Pick<GitHub, "locateRepo">,
   scope: "all" | "present" | "missing" = "all",
 ) {
-  const projects = await db.query<Project>(
+  const projects = await db.query<Project & CheckedRepo>(
     // 從沒驗證過、也沒綁群組的專案（例如剛建立、App 還沒安裝）不需要提醒。
-    "SELECT * FROM projects p WHERE (validated_at IS NOT NULL OR repo_missing_at IS NOT NULL OR EXISTS(SELECT 1 FROM group_projects gp WHERE gp.project_id=p.id)) AND ($1='all' OR (repo_missing_at IS NOT NULL)=($1='missing')) ORDER BY created_at",
+    "SELECT p.* FROM projects p WHERE (validated_at IS NOT NULL OR repo_missing_at IS NOT NULL OR EXISTS(SELECT 1 FROM group_projects gp WHERE gp.project_id=p.id)) AND ($1='all' OR (repo_missing_at IS NOT NULL)=($1='missing')) ORDER BY created_at",
     [scope],
   );
   for (const p of projects) {
@@ -333,9 +411,11 @@ export async function syncProjectRepos(
         p.repo,
         p.repo_id ? Number(p.repo_id) : null,
       );
+      if (found ? !p.repo_missing_at && p.repo === found.full_name && Number(p.repo_id) === found.id : p.repo_missing_at)
+        continue;
       await db.transaction(async (c) => {
-        if (found) await repoFound(c, p.id, found);
-        else await markRepoMissing(c, p.repo, "missing");
+        if (found) await repoFound(c, p.id, found, p);
+        else await markRepoMissing(c, p.repo, "missing", p);
       });
     } catch {
       // GitHub 暫時查不到（網路、5xx、憑證）不代表儲存庫不在，下次再查。

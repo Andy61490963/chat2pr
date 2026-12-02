@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { db, reset, fixture, session } from "./helpers.js";
+import { withTransactionOrder } from "./transaction-order.js";
 import { buildApp } from "../server/app.js";
 
 let app: Awaited<ReturnType<typeof buildApp>>;
@@ -41,11 +42,11 @@ const detail = async (id: string) =>
 describe("拒絕時記錄原因", () => {
   it("拒絕帶原因與補充時寫入任務與稽核，任務詳情的結束摘要看得到", async () => {
     const t = await task("reason-1");
-    const response = await act(t.id, {
+    const response = await withTransactionOrder(() => act(t.id, {
       action: "reject",
       end_reason: "not_for_ai",
       reason: "小林會自己處理",
-    });
+    }), /FROM groups g .*FOR SHARE OF g/i, /FROM tasks WHERE id=\$1 FOR UPDATE/i);
     expect(response.statusCode).toBe(200);
     expect(await ended(t.id)).toEqual({
       status: "rejected",
@@ -118,10 +119,13 @@ describe("拒絕時記錄原因", () => {
   it("因重複而批次拒絕或取消的任務，詳情都顯示重複需求及補充說明", async () => {
     const pending = await task("batch-1");
     const failed = await task("batch-2", "failed");
-    const response = await app.inject({
+    await db.query("INSERT INTO groups(id,name) VALUES('group-b','第二範例群組')");
+    await db.query("UPDATE tasks SET group_id='group-b' WHERE id=$1", [pending.id]);
+    const headers = await session();
+    const response = await withTransactionOrder(() => app.inject({
       method: "POST",
       url: "/api/tasks/batch-end",
-      headers: await session(),
+      headers,
       payload: {
         tasks: [
           { id: pending.id, version: 1, status: "awaiting_approval" },
@@ -131,7 +135,7 @@ describe("拒絕時記錄原因", () => {
         reason: "和範例群組上週的需求相同",
         notify: false,
       },
-    });
+    }), /ORDER BY g.id FOR SHARE OF g/i, /ORDER BY id FOR UPDATE/i);
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ ended: 2, skipped: 0 });
     expect(await ended(pending.id)).toEqual({
