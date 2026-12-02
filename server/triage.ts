@@ -1073,6 +1073,7 @@ export class Triage {
           })),
         );
         // 即使模型只回傳指令 ID，也一併保存明確引用的附件，供派工與撤回檢查。
+        const needsHumanReview = new Set<TriageDecision>();
         for (const d of decisions) {
           // 同事分工與未定案討論不因引用或附件不清楚而轉成補問。
           if (isTeamConversation(d)) continue;
@@ -1096,6 +1097,7 @@ export class Triage {
               d.kind !== "ignore"
             ) {
               d.kind = "clarification";
+              needsHumanReview.add(d);
               d.missing.push("圖片未表達明確修改意圖，請補充需求");
             }
           }
@@ -1111,6 +1113,7 @@ export class Triage {
             )
           ) {
             d.kind = "clarification";
+            needsHumanReview.add(d);
             d.missing.push(
               "指令引用的訊息無法讀取，可能尚未收到、已撤回或到期，請重新提供",
             );
@@ -1145,6 +1148,7 @@ export class Triage {
                 omittedImageCandidates.length > 0))
           ) {
             d.kind = "clarification";
+            needsHumanReview.add(d);
             d.missing.push("無法唯一確認參考圖片，請重新提供圖片或明確引用");
             d.sourceIds = d.sourceIds.filter((id) => !ragIds.includes(id));
             d.imageSourceIds = [];
@@ -1170,6 +1174,7 @@ export class Triage {
             )
           ) {
             d.kind = "clarification";
+            needsHumanReview.add(d);
             d.missing.push(
               "需求引用的歷史圖片尚未確認，請明確引用或重新提供原圖",
             );
@@ -1180,7 +1185,7 @@ export class Triage {
             );
           if (
             priorSpec &&
-            d.kind === "request" &&
+            (d.kind === "request" || d.kind === "clarification") &&
             !d.relatedTaskId &&
             !d.relatedListItemId &&
             !d.contextSourceIds?.length &&
@@ -1188,10 +1193,11 @@ export class Triage {
               messages.some((m) => m.id === id && m.image),
             )
           ) {
-            d.kind = "clarification";
-            d.missing.push(
-              "需求依賴歷史規格，但未指定實際採用的有效來源，請補充或確認",
-            );
+            needsHumanReview.add(d);
+            if (d.kind === "request") {
+              d.kind = "clarification";
+              d.missing.push("需求依賴歷史規格，但未指定實際採用的有效來源，請補充或確認");
+            }
           }
           if (
             d.kind !== "ignore" &&
@@ -1231,6 +1237,7 @@ export class Triage {
               .filter((p) => p.branches)
               .map((p) => [p.id, p.branches]),
           ),
+          needsHumanReview,
         );
         return true;
       } catch (error) {
@@ -1281,6 +1288,7 @@ export class Triage {
     settingsRevision?: string,
     routingSources: RoutingSource[] = [],
     branchCatalogs: Record<string, BranchCatalog> = {},
+    needsHumanReview = new Set<TriageDecision>(),
   ) {
     // 直接呼叫 apply 也在入口固定版本；正式 process 使用開始判讀時的同一份快照。
     const expectedRevision =
@@ -1304,6 +1312,7 @@ export class Triage {
         if (isTeamConversation(d)) d.kind = "ignore";
         else {
           d.kind = "clarification";
+          needsHumanReview.add(d);
           d.missing = [...d.missing, "訊息看起來沒有說完，請確認需求"];
         }
       }
@@ -1349,7 +1358,9 @@ export class Triage {
         throw new TriageFailure("invalid_output", 422, undefined, undefined, { outputProblem: "fields",
           schemaIssues: [...codes].map(code => ({ field: "decisions", code })) });
       }
+      const specificQuestion = !!d.question || (d.missing.length === 1 && d.kind === "request");
       adjustments.set(d, clarifyDecision(d));
+      if (d.question && !specificQuestion) needsHumanReview.add(d);
       if (d.sourceIds.some((id) => !allowed.has(id)))
         throw new TriageFailure("invalid_reference", 422, "AI 引用了不屬於此批次的來源");
       if (
@@ -1629,11 +1640,11 @@ export class Triage {
               routing.basis === "project_description"))
             ? d.projectId
             : null;
-        let related: Task | undefined;
+        let related: (Task & { project_confirmed: boolean }) | undefined;
         if (d.relatedTaskId) {
           related = (
             await c.query(
-              "SELECT * FROM tasks WHERE id=$1 AND group_id=$2 AND discord_thread_id IS NOT DISTINCT FROM $3::text",
+              "SELECT *,task_project_confirmed(id) AS project_confirmed FROM tasks WHERE id=$1 AND group_id=$2 AND discord_thread_id IS NOT DISTINCT FROM $3::text",
               [d.relatedTaskId, group.id, threadId],
             )
           ).rows[0];
@@ -1873,6 +1884,14 @@ export class Triage {
           } else await updatePickItem(c, group.id, item);
           continue;
         }
+        function review(project: string | null | undefined, risky: boolean, relationRequiresReview: boolean) {
+          const retained = !branch.automatic || relationRequiresReview || d.sourceIds.some(id => reviewSources.has(id));
+          return {
+            hold: retained || !isQuery || routing.status !== "clear" || risky || !!missing.length || d.kind === "clarification" || !project,
+            permit: !retained && (branch.selection.basis !== "followup" || related?.project_confirmed === true) &&
+              !needsHumanReview.has(d) && !unsupported.length && !!d.acceptance.length && !!d.summary.trim(),
+          };
+        }
         if (
           related &&
           absorbsFollowups(related) &&
@@ -1886,19 +1905,12 @@ export class Triage {
             ? related.risk_reasons.filter((r) => r === secretValueRisk)
             : related.risk_reasons;
           const risks = [...kept, ...(risk ? [risk] : [])];
-          const hold =
-            d.sourceIds.some((id) => reviewSources.has(id)) ||
-            !branch.automatic ||
-            related.mode !== (d.taskType ?? "change") ||
-            (d.taskType ?? "change") === "change" ||
-            routing.status !== "clear" ||
-            risks.length > 0 ||
-            missing.length > 0 ||
-            d.kind === "clarification" ||
-            !merged;
+          const { hold, permit } = review(merged, risks.length > 0, related.mode !== (d.taskType ?? "change"));
           const t = (
             await c.query(
-              "UPDATE tasks SET title=$2,summary=$3,acceptance=$4,missing=$5,risk_reasons=$6,suggestions=$7,project_id=$8,source_ids=ARRAY(SELECT DISTINCT unnest(source_ids||$9::text[])),version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,question=$10,assumptions=$11,updated_at=now() WHERE id=$1 AND status='awaiting_approval' RETURNING *",
+              `UPDATE tasks SET title=$2,summary=$3,acceptance=$4,missing=$5,risk_reasons=$6,suggestions=$7,project_id=$8,source_ids=ARRAY(SELECT DISTINCT unnest(source_ids||$9::text[])),version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,question=$10,assumptions=$11,updated_at=now(),
+                auto_continue_version=CASE WHEN $12 AND NOT EXISTS (SELECT 1 FROM unnest(source_ids||$9::text[]) AS src(id) WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id=src.id AND m.group_id=tasks.group_id AND NOT m.needs_source_review)) THEN version+1 END
+                WHERE id=$1 AND status='awaiting_approval' RETURNING *`,
               [
                 related.id,
                 d.title || related.title,
@@ -1911,6 +1923,7 @@ export class Triage {
                 d.sourceIds,
                 JSON.stringify(d.question),
                 JSON.stringify(d.assumptions),
+                permit,
               ],
             )
           ).rows[0] as Task | undefined;
@@ -1969,21 +1982,11 @@ export class Triage {
           if (held && t.question) await askInGroup(c, t);
           continue;
         }
-        const manual =
-          d.sourceIds.some((id) => reviewSources.has(id)) ||
-          !branch.automatic ||
-          (d.taskType ?? "change") === "change" ||
-          routing.status !== "clear" ||
-          !!risk ||
-          missing.length > 0 ||
-          d.kind === "clarification" ||
-          // 查詢接續舊任務（例如追問上一題）不改動任何東西，不因關聯就強制人工確認。
-          (!!related && !isQuery) ||
-          !projectId;
+        const { hold: manual, permit } = review(projectId, !!risk, !!related && !isQuery);
         const key = `${group.id}:${[...d.sourceIds].sort().join(",")}:${d.title}`;
         const t = (
           await c.query(
-            "INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,parent_id,dedupe_key,suggestions,mode,question,assumptions,check_draft,discord_thread_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'awaiting_approval',$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT(dedupe_key) DO NOTHING RETURNING *",
+            "INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,parent_id,dedupe_key,suggestions,mode,question,assumptions,check_draft,discord_thread_id,auto_continue_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'awaiting_approval',$9,$10,$11,$12,$13,$14,$15,$16,$17) ON CONFLICT(dedupe_key) DO NOTHING RETURNING *",
             [
               projectId,
               group.id,
@@ -2004,6 +2007,7 @@ export class Triage {
                 ? JSON.stringify(d.schedule)
                 : null,
               threadId,
+              permit ? 1 : null,
             ],
           )
         ).rows[0] as Task | undefined;

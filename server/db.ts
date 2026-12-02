@@ -36,8 +36,8 @@ export class Database {
       c.release();
     }
   }
-  async migrate() {
-    await this.pool.query(
+  async migrate(client: DbClient = this.pool) {
+    await client.query(
       await readFile(new URL("./schema.sql", import.meta.url), "utf8"),
     );
   }

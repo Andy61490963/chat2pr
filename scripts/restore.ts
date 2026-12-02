@@ -17,8 +17,8 @@ const withoutMembers = snapshot.version < 3 && !("members" in snapshot.tables);
 const withoutClarification = snapshot.version < 4;
 const db = new Database(config().databaseUrl);
 try {
-  await db.migrate();
   await db.transaction(async (c) => {
+    await db.migrate(c);
     for (const table of backupTables.filter((t) => t !== "settings")) {
       if ((await c.query(`SELECT 1 FROM ${table} LIMIT 1`)).rowCount)
         throw Error("目的資料庫不是空白，已停止還原；請建立新的資料庫。");
@@ -41,7 +41,8 @@ try {
       // 只寫回快照當時的欄位。升級新增的欄位由目前資料表套用預設值。
       const { rows: columns } = await c.query<{ name: string }>(
         "SELECT quote_ident(attname) AS name FROM pg_attribute WHERE attrelid=$1::regclass AND attnum>0 AND NOT attisdropped AND attname=ANY($2::text[]) ORDER BY attnum",
-        [table, Object.keys(rows[0])],
+        [table, table === "tasks" && rows.some(row => "auto_continue_version" in row)
+          ? [...Object.keys(rows[0]), "auto_continue_version"] : Object.keys(rows[0])],
       );
       if (!columns.length) throw Error("備份資料表缺少必要欄位");
       const fields = columns.map((col) => col.name).join(",");
@@ -88,6 +89,10 @@ try {
       "這份舊備份沒有結構化的補問與假設；原需求摘要仍保留，請在任務詳情核對。",
     );
   if (snapshot.version < 5) console.log("這份舊備份沒有待挑選清單。");
+} catch (error) {
+  if (error instanceof Error && "constraint" in error && error.constraint === "tasks_auto_continue_version_check")
+    throw new Error("備份中的自動繼續許可超過需求版本，已取消還原。");
+  throw error;
 } finally {
   await db.close();
 }

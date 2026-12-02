@@ -64,7 +64,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
       text: "要保留哪個日期格式？",
       choices: ["西元年", "民國年"],
     };
-    await db.query("UPDATE tasks SET question=$1,assumptions=$2", [
+    await db.query("UPDATE tasks SET question=$1,assumptions=$2,auto_continue_version=version", [
       JSON.stringify(question),
       JSON.stringify(["保留原有欄位順序"]),
     ]);
@@ -133,6 +133,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
     expect(await db.one("SELECT repo_revision FROM projects")).toEqual({
       repo_revision: 2,
     });
+    expect(await db.one("SELECT auto_continue_version=version AS valid FROM tasks")).toEqual({ valid: true });
     expect(await db.one("SELECT question,assumptions FROM tasks")).toEqual({
       question,
       assumptions: ["保留原有欄位順序"],
@@ -198,6 +199,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
 
     // 納入成員名單之前產生的備份仍可還原：其餘資料照舊，成員名單留空並提示重新加入。
     const previous = structuredClone(decoded);
+    delete previous.tables.tasks[0].auto_continue_version;
     previous.version = 2;
     delete previous.tables.tasks[0].question;
     delete previous.tables.tasks[0].assumptions;
@@ -207,6 +209,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
       await encrypt("previous.afbackup", previous),
     );
     expect(stdout).toContain("這份備份沒有成員名單");
+    expect(await db.one("SELECT auto_continue_version FROM tasks")).toEqual({ auto_continue_version: null });
     expect(stdout).toContain("沒有結構化的補問與假設");
     expect(await db.one("SELECT question,assumptions FROM tasks")).toEqual({
       question: null,
@@ -219,6 +222,27 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
 
     // 新格式的備份少了成員名單就是不完整，不能當成空名單還原。
     const broken = structuredClone(decoded);
+    const future = structuredClone(decoded);
+    future.tables.tasks[0].auto_continue_version = Number(future.tables.tasks[0].version) + 1;
+    await emptyDestination();
+    const settings = await db.query("SELECT * FROM settings");
+    await expect(restore(await encrypt("future.afbackup", future))).rejects.toMatchObject({
+      stderr: expect.stringMatching(/備份中的自動繼續許可超過需求版本/),
+      message: expect.not.stringContaining("保留的驗收摘要"),
+    });
+    expect(await db.query("SELECT * FROM settings")).toEqual(settings);
+    expect(await db.query("SELECT id FROM groups")).toEqual([]);
+    expect(await db.query("SELECT id FROM tasks")).toEqual([]);
+    const mixed = structuredClone(future);
+    mixed.tables.tasks.unshift({ ...mixed.tables.tasks[0], id: "00000000-0000-4000-8000-000000000324", dedupe_key: "舊格式的第一列" });
+    delete mixed.tables.tasks[0].auto_continue_version;
+    await expect(restore(await encrypt("mixed.afbackup", mixed))).rejects.toMatchObject({
+      stderr: expect.stringContaining("備份中的自動繼續許可超過需求版本"),
+      message: expect.not.stringContaining("保留的驗收摘要"),
+    });
+    expect(await db.query("SELECT * FROM settings")).toEqual(settings);
+    expect(await db.query("SELECT id FROM groups")).toEqual([]);
+    expect(await db.query("SELECT id FROM tasks")).toEqual([]);
     delete broken.tables.members;
     await emptyDestination();
     await expect(

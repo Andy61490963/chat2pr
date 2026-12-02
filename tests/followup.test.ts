@@ -21,7 +21,7 @@ vi.mock("../server/config.js", async (original) => ({
     lineToken: "fictional-line-token",
   }),
 }));
-import { db, reset, fixture, session } from "./helpers.js";
+import { db, reset, fixture, session, confirmTask } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { Line } from "../server/line.js";
 import { CodexClassifier, Triage } from "../server/triage.js";
@@ -186,6 +186,16 @@ describe("在 LINE 追問", () => {
         .answer,
     ).toBe(parent.answer);
   });
+  it.each([true, false])("追問補問只有在父題的專案與分支仍確認時才給許可（%s）", async confirmed => {
+    if (confirmed) await db.query(`INSERT INTO task_project_confirmations(task_id,version,project_id,config_version,binding_version,mode,kind,actor,target_branch)
+      SELECT t.id,t.version,p.id,p.config_version,g.binding_version,t.mode,'manual','範例管理者',t.target_branch
+      FROM tasks t JOIN projects p ON p.id=t.project_id JOIN groups g ON g.id=t.group_id WHERE t.id=$1`, [parent.id]);
+    await botAnswered(parent);
+    const id = await receive("那另一欄呢？", "bot-msg-1");
+    const task = await triage(id, { question: { text: "要看哪一欄？", choices: ["第二欄"] } });
+    expect(task.branch_selection?.basis).toBe("followup");
+    expect(task.auto_continue_version).toBe(confirmed ? task.version : null);
+  });
   it("引用優先：AI 關聯到別題時，以引用的那一題為準", async () => {
     const other = await answered("查詢其他東西", "無關");
     await botAnswered(parent);
@@ -308,6 +318,10 @@ describe("接錯題時改正", () => {
   it("改接到另一題：沿用它的專案與分支並重新排程", async () => {
     const right = await answered("查詢 PLC 欄位", "PLC 的回答");
     const t = await wrong();
+    await db.query("UPDATE tasks SET auto_continue_version=version WHERE id=$1", [t.id]);
+    await db.query(`INSERT INTO task_project_confirmations(task_id,version,project_id,config_version,binding_version,mode,kind,actor,target_branch)
+      SELECT t.id,t.version,p.id,p.config_version,g.binding_version,t.mode,'manual','範例管理者',t.target_branch
+      FROM tasks t JOIN projects p ON p.id=t.project_id JOIN groups g ON g.id=t.group_id WHERE t.id=$1`, [right.id]);
     const r = await withTransactionOrder(
       () => relink(t, right.id),
       /FOR NO KEY UPDATE OF g/i,
@@ -379,7 +393,38 @@ describe("接錯題時改正", () => {
     const after = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [t.id]);
     expect(after.parent_id).toBeNull();
     expect(after.project_routing?.status).toBe("uncertain");
+    expect(after.project_routing?.reason).toBe("已改成獨立話題，不再接續先前的任務。");
   });
+  it.each(["父題未確認", "專案不同且父題不在預設分支", "原題沒有專案", "看板追問沒有許可", "跨專案但缺許可", "修改任務", "有問題", "有風險"] as const)(
+    "%s：改接原因只在本次通知說明，專案判斷保持中性", async reason => {
+      const right = await answered("範例報表", "範例答案");
+      let child = await wrong();
+      if (reason === "看板追問沒有許可") {
+        const response = await app.inject({ method: "POST", url: `/api/tasks/${parent.id}/followup`, headers, payload: { text: "請查下一月" } });
+        child = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [response.json().id]);
+      }
+      if (reason === "父題未確認" || reason === "專案不同且父題不在預設分支")
+        await db.query("UPDATE tasks SET auto_continue_version=version WHERE id=$1", [child.id]);
+      if (reason === "專案不同且父題不在預設分支" || reason === "跨專案但缺許可") {
+        const second = await db.one<{id: string}>("INSERT INTO projects(name,repo,enabled,validated_at) VALUES('範例倉庫','example/second',true,now()) RETURNING id");
+        await db.query("INSERT INTO group_projects(group_id,project_id) VALUES('group-a',$1)", [second.id]);
+        await db.query("UPDATE tasks SET project_id=$2 WHERE id=$1", [right.id, second.id]);
+        if (reason === "專案不同且父題不在預設分支") await db.query("UPDATE tasks SET target_branch='release' WHERE id=$1", [right.id]);
+      }
+      if (reason === "修改任務") await db.query("UPDATE tasks SET mode='change' WHERE id=$1", [child.id]);
+      if (reason === "有問題") await db.query(`UPDATE tasks SET question='{"text":"要查哪一月？","choices":[]}' WHERE id=$1`, [child.id]);
+      if (reason === "有風險") await db.query(`UPDATE tasks SET risk_reasons='["範例風險"]' WHERE id=$1`, [child.id]);
+      if (reason === "原題沒有專案") await db.query("UPDATE tasks SET project_id=NULL WHERE id=$1", [child.id]);
+      if (reason !== "父題未確認") await confirmTask(right.id);
+      const response = await relink(child, right.id);
+      expect(response.json()).toMatchObject({ status: "awaiting_approval" });
+      const expected = { 父題未確認: "父題的專案或分支尚未確認", 專案不同且父題不在預設分支: "專案不同", 原題沒有專案: "原任務尚未指定專案", 看板追問沒有許可: "這個需求版本沒有自動繼續許可",
+        跨專案但缺許可: "這個需求版本沒有自動繼續許可", 修改任務: "修改任務須由管理者核准", 有問題: "先回答", 有風險: "風險" }[reason];
+      const notice = await db.one<{text: string}>("SELECT text FROM notifications WHERE dedupe_key=$1", [`approval:${child.id}:${child.version+1}`]);
+      expect(notice.text).toContain(expected);
+      expect(notice.text).toContain("請到看板");
+      expect(await db.one("SELECT project_routing->>'reason' AS reason FROM tasks WHERE id=$1", [child.id])).toEqual({ reason: `改接到「${right.title}」，依父題選擇目標專案與分支。` });
+    });
   it("不能接到自己後面的追問、處理中不能改、版本過期拒絕", async () => {
     const t = await wrong();
     const child = await db.one<Task>(

@@ -13,6 +13,7 @@ import { withAssumptions } from "../shared/clarification.js";
 import type { Task } from "../shared/types.js";
 import { asksForSchedule, parseSchedule } from "../shared/checks.js";
 import { assertContextText } from "./project-context.js";
+import { sourcesUnchanged } from "./task-context.js";
 
 /**
  * 補問在原地回答：在提出需求的群組發問，成員用「回覆」或在看板直接作答，
@@ -88,8 +89,7 @@ export async function answerByPostback(
   c: DbClient,
   groupId: string,
   data: string,
-  eventId: string,
-  actor = "群組成員（LINE）",
+  platform: "LINE" | "Discord",
 ) {
   const m = answerPostback.exec(data);
   if (!m) return null;
@@ -108,15 +108,7 @@ export async function answerByPostback(
     containsCredential(choice)
   )
     return null;
-  return applyAnswer(
-    db,
-    c,
-    t,
-    choice,
-    actor,
-    false,
-    `postback:${eventId}`,
-  );
+  return applyAnswer(db, c, t, choice, `群組成員（${platform}）按鈕作答`);
 }
 
 /** 成員引用的是這一版需求的補問，且需求仍在等回答時，回傳該任務（已鎖定）。 */
@@ -180,7 +172,9 @@ export async function applyAnswer(
     (byMember || task.project_routing?.status === "clear");
   // 回答不會增加圖片；先檢查，再用一次更新同時存下回答與狀態。
   const blockers = ready ? await imageBlockersFor(c, task) : undefined;
-  const auto = blockers?.length === 0;
+  let auto = blockers?.length === 0 && task.auto_continue_version === task.version;
+  if (auto && (await c.query("SELECT 1 FROM notifications WHERE task_id=$1 AND kind='input_required' LIMIT 1", [task.id])).rowCount)
+    auto = await sourcesUnchanged(c, task);
   const t = (
     await c.query<Task>(
       `UPDATE tasks SET summary=$3,missing=$4,risk_reasons=$5,question=NULL,suggestions='[]',version=version+1,
@@ -225,7 +219,7 @@ export async function applyAnswer(
       byMember ? "manual" : "evidence",
       byMember ? actor : "延續已確認的專案",
     );
-  else await approvalNotice(c, t, true, blockers);
+  else await approvalNotice(c, t, true, blockers?.length ? blockers : undefined, true);
   return t;
 }
 
