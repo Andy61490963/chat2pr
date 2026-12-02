@@ -1,5 +1,7 @@
 import { beforeEach, afterAll, it, expect, vi } from "vitest";
-import { reviewVerdict } from "../server/pr-body.js";
+import { reviewFormat, reviewVerdict } from "../server/pr-body.js";
+import { z } from "zod";
+import { reviewDecision } from "./review-fixture.js";
 import { phaseEndEvents } from "../server/test-failures.js";
 import { transientFailure, claimAutoResume } from "../server/execution.js";
 import { codexSdkCrash } from "./failure-samples.js";
@@ -37,7 +39,15 @@ import { subscriptionGateName } from "../server/subscription-gate.js";
 import { parseFailure, primaryFix } from "../shared/failure-text.js";
 beforeEach(reset);
 afterAll(() => db.close());
-async function scenario() {
+type CommandBasis = "none" | "commandPair";
+const comparisonModes: CommandBasis[] = ["none", "commandPair"];
+async function checkPublishedReview(id: string, basis: CommandBasis) {
+  const task = await db.one<{status:string;review_note:string}>("SELECT status,review_note FROM tasks WHERE id=$1", [id]);
+  expect(task.status).toBe("ready");
+  expect(task.review_note).toContain("獨立審查通過");
+  expect(task.review_note.includes("不能證明既有測試未受影響")).toBe(basis === "commandPair");
+}
+async function scenario(basis: CommandBasis = "none") {
   const projectId = await fixture();
   const task = await db.one<Task>(
     "INSERT INTO tasks(project_id,group_id,title,summary,acceptance,status,approved_version,dedupe_key) VALUES($1,'group-a','修正按鈕','按鈕顯示綠色','[\"顯示綠色\"]','queued',1,'one') RETURNING *",
@@ -114,9 +124,7 @@ async function scenario() {
           const passed = ++reviewCalls > failReviews;
           result.stdout = JSON.stringify({
             final: JSON.stringify(
-              passed
-                ? { passed: true, findings: [] }
-                : { passed: false, findings: ["範例按鈕在深色主題仍是灰色"] },
+              { ...reviewDecision(passed ? [] : ["範例按鈕在深色主題仍是灰色"]), evidenceBasis: basis },
             ),
           });
         }
@@ -1033,6 +1041,40 @@ it("原先有風險理由也不代表核准所有敏感檔案", async () => {
   expect(task.pending_paths).toEqual(["server/auth.ts"]);
   expect(s.counts().published).toBe(0);
 });
+it.each([true,false])("預設審查替身的判決符合工作映像全部必要欄位（通過：%s）", async passed => {
+  const run = await scenario();
+  run.change({failReviews:passed ? 0 : 1});
+  const response = await run.runner.call<PhaseResult>("phase", {phase:"review"});
+  const verdict = JSON.parse(JSON.parse(response.stdout).final);
+  const schemaPath = "../worker/review-prompt.mjs";
+  const { reviewSchema } = await import(schemaPath);
+  const { $schema: _dialect, ...actual } = z.toJSONSchema(reviewFormat);
+  expect(actual).toEqual(reviewSchema);
+  expect(Object.keys(verdict).sort()).toEqual([...reviewSchema.required].sort());
+  expect(verdict).toMatchObject({passed,blocker:passed ? "none" : "change"});
+});
+
+it.each(["缺少備註", "備註不是文字", "多出欄位", "缺少問題清單", "未知的判決"])("新版審查格式不符時保留候選、不修復也不發布：%s", async invalid => {
+  const run = await scenario();
+  const call = run.runner.call.bind(run.runner);
+  run.runner.call = async <T>(path: string, body: unknown): Promise<T> => {
+    const response = await call<T>(path,body);
+    if (path !== "phase" || (body as {phase?:string}).phase !== "review") return response;
+    const verdict: Record<string,unknown> = reviewDecision();
+    if (invalid === "缺少備註") delete verdict.notes;
+    if (invalid === "備註不是文字") verdict.notes = [42];
+    if (invalid === "多出欄位") verdict.extra = true;
+    if (invalid === "缺少問題清單") delete verdict.findings;
+    if (invalid === "未知的判決") verdict.blocker = "unknown";
+    return {...response,stdout:JSON.stringify({final:JSON.stringify(verdict)})};
+  };
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toMatchObject({published:0,codeCalls:1});
+  const task = await db.one<Task>("SELECT * FROM tasks WHERE id=$1",[run.task.id]);
+  expect(task.status).toBe("failed");
+  expect(task.last_error).toContain("有效判決");
+});
+
 it("安裝與基底測試都通過後才自動啟用專案，清除舊錯誤", async () => {
   const s = await scenario();
   await db.query(
@@ -1539,8 +1581,8 @@ const attempts = async () =>
       "SELECT detail FROM audit WHERE kind='attempt' ORDER BY id",
     )
   ).map((a) => a.detail);
-it("獨立審查時系統暫停：恢復後沿用已收集的修改，從測試與審查接續，不重新修改", async () => {
-  const s = await scenario();
+it.each(comparisonModes)("獨立審查時系統暫停：恢復後沿用已收集的修改，從測試與審查接續，不重新修改（%s）", async basis => {
+  const s = await scenario(basis);
   failPhase(
     s,
     "review",
@@ -1557,6 +1599,7 @@ it("獨立審查時系統暫停：恢復後沿用已收集的修改，從測試�
   await s.execution.execute(s.task.id);
   expect((await db.one<Task>("SELECT * FROM tasks")).status).toBe("ready");
   expect(s.counts()).toEqual({ published: 1, testCalls: 2, codeCalls: 1 });
+  await checkPublishedReview(s.task.id,basis);
   expect(s.applied).toEqual([
     [{ path: "src/button.ts", content: "YQ==", mode: "100644" }],
   ]);
@@ -1565,6 +1608,28 @@ it("獨立審查時系統暫停：恢復後沿用已收集的修改，從測試�
     "沿用上一次已收集的修改，從測試與獨立審查接續",
   ]);
 });
+it("缺證停下後由管理者重試，沿用原修改而不再次寫程式", async () => {
+  const run = await scenario();
+  const original = run.runner.call.bind(run.runner);
+  let missing = true;
+  run.runner.call = async <T>(path: string, raw: unknown): Promise<T> => {
+    if (path === "phase" && (raw as { phase?: string }).phase === "review" && missing) {
+      missing = false;
+      return { exitCode: 0, stdout: JSON.stringify({ final: JSON.stringify({
+        ...reviewDecision(), passed: false, blocker: "evidence", findings: ["缺少基底收據"],
+      }) }), stderr: "" } as T;
+    }
+    return original<T>(path, raw);
+  };
+  await run.execution.execute(run.task.id);
+  expect((await db.one<Task>("SELECT * FROM tasks")).status).toBe("failed");
+  expect(run.counts().published).toBe(0);
+  await new Tasks(db).action(run.task.id, "retry", 1, "管理者");
+  await run.execution.execute(run.task.id);
+  expect(run.counts()).toEqual({ published: 1, testCalls: 2, codeCalls: 1 });
+  expect(run.applied).toHaveLength(1);
+});
+
 it("修復後的審查逾時：自動接續一次，沿用修復結果接續審查，不再多修一次", async () => {
   const s = await scenario();
   s.change({ failReviews: 1 });
@@ -1614,8 +1679,8 @@ it("修復中逾時：自動接續時沿用第一次的修改與審查意見直�
     "沿用上一次已收集的修改與審查意見，開始唯一一次自動修復",
   );
 });
-it("實際修改碰到敏感路徑：核准後沿用同一份修改接續測試與審查，不從基底重新修改", async () => {
-  const s = await scenario();
+it.each(comparisonModes)("實際修改碰到敏感路徑：核准後沿用同一份修改接續測試與審查，不從基底重新修改（%s）", async basis => {
+  const s = await scenario(basis);
   s.change({ sensitive: true });
   await s.execution.execute(s.task.id);
   const pending = await db.one<Task>("SELECT * FROM tasks");
@@ -1629,6 +1694,7 @@ it("實際修改碰到敏感路徑：核准後沿用同一份修改接續測試�
     [{ path: "server/auth.ts", content: "YQ==", mode: "100644" }],
   ]);
   expect(s.publishedFiles).toEqual(s.applied);
+  await checkPublishedReview(s.task.id,basis);
 });
 const startedBases = async () =>
   (
@@ -2154,8 +2220,8 @@ it("修復後仍未通過、記錄結論前中斷：這份修改不再接續", a
   expect(s.applied).toHaveLength(0);
   expect(s.counts().codeCalls).toBe(3);
 });
-it("SQL Server 複驗未通過時剛好暫停：恢復後不沿用沒通過複驗的修改", async () => {
-  const s = await scenario();
+it.each(comparisonModes)("SQL Server 複驗未通過時剛好暫停：恢復後不沿用沒通過複驗的修改（%s）", async basis => {
+  const s = await scenario(basis);
   const call = s.runner.call.bind(s.runner);
   let reviews = 0;
   s.runner.call = async <T>(path: string, raw: unknown): Promise<T> => {
@@ -2180,6 +2246,8 @@ it("SQL Server 複驗未通過時剛好暫停：恢復後不沿用沒通過複�
   expect((await db.one<Task>("SELECT * FROM tasks")).status).toBe("ready");
   expect(s.applied).toHaveLength(0);
   expect(s.counts().codeCalls).toBe(2);
+  expect(s.counts().published).toBe(1);
+  await checkPublishedReview(s.task.id,basis);
 });
 it("核對遠端 PR 時取消，不會被舊結果覆蓋", async () => {
   const s = await scenario();
@@ -2257,8 +2325,7 @@ it("審查失敗摘要先顯示原因，不被成功建置的長日誌截斷", a
         exitCode: 0,
         stdout: JSON.stringify({
           final: JSON.stringify({
-            passed: false,
-            findings: ["新增測試未執行，缺少通過證據"],
+            ...reviewDecision(["新增測試未執行，缺少通過證據"]),
           }),
         }),
         stderr: "",
@@ -2272,8 +2339,8 @@ it("審查失敗摘要先顯示原因，不被成功建置的長日誌截斷", a
   expect(s.counts().published).toBe(0);
   expect(s.counts().codeCalls).toBe(2);
 });
-it("查詢任務只執行調查，存下報告並通知，不收集變更、不測試、不開 PR", async () => {
-  const s = await scenario();
+it.each(comparisonModes)("查詢任務只執行調查，存下報告並通知，不收集變更、不測試、不開 PR（%s）", async basis => {
+  const s = await scenario(basis);
   await db.query("UPDATE tasks SET mode='query',issue_number=7");
   await confirmTask(s.task.id);
   const phases: string[] = [];
@@ -2550,7 +2617,20 @@ it.each(["change", "query"])(
   },
 );
 
-it("審查員把「未發現缺陷」寫進 findings 也不擋發布；人工驗收提醒寫進 PR 的待人工確認", async () => {
+it("審查明確退回時，即使意見寫未發現缺陷也不能改判通過", async () => {
+  const run = await scenario();
+  const orig = run.runner.call.bind(run.runner);
+  run.runner.call = async <T>(path:string,raw:unknown):Promise<T> => {
+    const result = await orig<T>(path, raw);
+    if ((raw as {phase?:string}).phase !== "review") return result;
+    return {...result, stdout:JSON.stringify({final:JSON.stringify(reviewDecision(["未發現缺陷"]))})} as T;
+  };
+  await run.execution.execute(run.task.id);
+  expect((await db.one<Task>("SELECT * FROM tasks WHERE id=$1",[run.task.id])).status).toBe("failed");
+  expect(run.counts()).toMatchObject({codeCalls:2,published:0});
+});
+
+it("審查通過時，人工驗收提醒寫進 PR 的待人工確認", async () => {
   const s = await scenario();
   let report = "";
   s.github.publish = async (_p, _t, _files, body) => {
@@ -2568,10 +2648,7 @@ it("審查員把「未發現缺陷」寫進 findings 也不擋發布；人工驗
         ...(result as object),
         stdout: JSON.stringify({
           final: JSON.stringify({
-            passed: false,
-            findings: [
-              "未發現阻擋發布的缺陷。已核對全部 8 檔完整差異；建置與 412 項單元測試通過。",
-            ],
+            ...reviewDecision(),
             notes: [
               "docs/checkinwip-validation.md 要求的 37 項產線人工驗收需由現場人員完成",
             ],
@@ -2597,27 +2674,38 @@ it("審查員把「未發現缺陷」寫進 findings 也不擋發布；人工驗
   expect(notice?.text).toContain("https://github.com/test/repo/pull/2");
 });
 
-it("審查判定只看阻擋問題", () => {
-  expect(reviewVerdict({ passed: true, findings: [], notes: [] })).toEqual({
-    passed: true,
-    findings: [],
-    notes: [],
+it("審查須明確通過且沒有阻擋問題", () => {
+  const read = (decision: unknown) =>
+    reviewVerdict(JSON.stringify({ final: JSON.stringify(decision) }), []);
+  expect(read({ ...reviewDecision(), notes: ["", " 請人工核對 "] })).toEqual({
+    kind: "passed",
+    basis: "none",
+    notes: ["請人工核對"],
   });
+  expect(read(reviewDecision(["沒有發現任何問題"]))).toEqual({
+    kind: "change",
+    findings: ["沒有發現任何問題"],
+  });
+  const finding = "src/button.ts:12 按鈕仍是藍色，需改成綠色";
   expect(
-    reviewVerdict({ passed: false, findings: ["沒有發現任何問題"] }),
-  ).toMatchObject({ passed: true, findings: [] });
+    read({ ...reviewDecision([finding]), passed: true, blocker: "none" }),
+  ).toEqual({ kind: "change", findings: [finding] });
   expect(
-    reviewVerdict({
+    read({
+      ...reviewDecision(["沒有發現任何問題"]),
       passed: true,
-      findings: ["src/button.ts:12 按鈕仍是藍色，需改成綠色"],
-      notes: ["", 3],
+      blocker: "none",
+      notes: ["請人工核對"],
     }),
   ).toEqual({
-    passed: false,
-    findings: ["src/button.ts:12 按鈕仍是藍色，需改成綠色"],
-    notes: [],
+    kind: "passed",
+    basis: "none",
+    notes: ["請人工核對", "沒有發現任何問題"],
   });
-  expect(reviewVerdict({ passed: true })).toMatchObject({ passed: false });
+  expect(read({ ...reviewDecision(), notes: ["", 3] })).toMatchObject({
+    kind: "invalid",
+  });
+  expect(read({ passed: true })).toMatchObject({ kind: "invalid" });
 });
 
 it("暫時性錯誤退避後自動重試一次、不先通知；仍失敗才回報並註明已自動重試", async () => {

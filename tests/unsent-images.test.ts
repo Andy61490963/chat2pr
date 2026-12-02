@@ -1,4 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
+import { reviewDecision } from "./review-fixture.js";
 import sharp from "sharp";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { answerPostbackData } from "../server/answers.js";
@@ -212,7 +213,7 @@ async function run(id: string, during: { [at in "findPr" | "base" | "code" | "pu
       if (path === "phase" && body.phase === "collect")
         result.stdout = JSON.stringify({ files: [{ path: "src/table.ts", content: "YQ==", mode: "100644" }] });
       if (path === "phase" && body.phase === "review")
-        result.stdout = JSON.stringify({ final: JSON.stringify({ passed: true, findings: [] }) });
+        result.stdout = JSON.stringify({ final: JSON.stringify(reviewDecision()) });
       return result as T;
     },
   };

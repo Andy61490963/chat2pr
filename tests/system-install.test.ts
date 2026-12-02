@@ -1,3 +1,4 @@
+import { reviewDecision } from "./review-fixture.js";
 import { afterAll, beforeEach, expect, it } from "vitest";
 import { db, reset, fixture, confirmTask, session } from "./helpers.js";
 import { Execution, type Runner } from "../server/execution.js";
@@ -192,7 +193,7 @@ async function scenario(
         if (body.phase === "review")
           return ok(
             JSON.stringify({
-              final: JSON.stringify({ passed: true, findings: [] }),
+              final: JSON.stringify(reviewDecision()),
             }),
           );
         if (body.phase === "code")
