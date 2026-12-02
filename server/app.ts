@@ -86,6 +86,10 @@ import { GitHub } from "./github.js";
 import { TargetBranch } from "./task-branch.js";
 import { registerProxy } from "./proxy.js";
 import {
+  type CheckedRepo,
+  beginBindingChange,
+  findMovedProject,
+  lockRepoGroups,
   markRepoMissing,
   repoFound,
   repointRepo,
@@ -378,19 +382,31 @@ export async function buildApp(
         : event === "installation" && body.action === "deleted"
           ? (body.repositories ?? [])
           : [];
-    const elsewhere = new Map<string, { project: string; at: RepoLocation }>();
-    for (const r of removed) {
-      const p = await db.one<Project>(
-        "SELECT * FROM projects WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL",
-        [r.full_name],
+    const deletedRepo =
+      event === "repository" && body.action === "deleted"
+        ? body.repository
+        : undefined;
+    const checkedRepos = new Map<
+      string,
+      { project: CheckedRepo; at?: RepoLocation }
+    >();
+    for (const r of deletedRepo ? [deletedRepo] : removed) {
+      const p = await db.one<Project & CheckedRepo>(
+        "SELECT p.* FROM projects p WHERE lower(repo)=lower($1) AND repo_missing_at IS NULL AND ($2::bigint IS NULL OR repo_id IS NULL OR repo_id=$2)",
+        [r.full_name, r.id],
       );
       if (!p) continue;
+      const checked: { project: CheckedRepo; at?: RepoLocation } = {
+        project: p,
+      };
+      checkedRepos.set(p.id, checked);
+      if (deletedRepo) continue;
       try {
         const at = await github.locateRepo(
           p.repo,
           r.id ?? (p.repo_id ? Number(p.repo_id) : null),
         );
-        if (at) elsewhere.set(r.full_name, { project: p.id, at });
+        if (at) checked.at = at;
       } catch {
         // 查不到就先照失去存取權處理；之後定期檢查找得到會自動接回。
       }
@@ -401,18 +417,19 @@ export async function buildApp(
         [`github:${delivery}`],
       );
       if (!insert.rowCount) return;
-      // 儲存庫被刪除，或 GitHub App 被移出儲存庫／整個解除安裝：對應的專案立即停用並通知。
-      // 其他事件（標籤、分支保護等）也有 action=deleted，所以一定要看事件種類。
-      if (
-        event === "repository" &&
-        body.action === "deleted" &&
-        body.repository
-      )
-        await markRepoMissing(c, body.repository.full_name, "deleted");
-      for (const r of removed) {
-        const moved = elsewhere.get(r.full_name);
-        if (moved) await repoFound(c, moved.project, moved.at);
-        else await markRepoMissing(c, r.full_name, "access");
+      // 依查詢到的專案識別碼與版本處理；等待期間可能已有其他專案使用原路徑。
+      if (checkedRepos.size > 1)
+        await lockRepoGroups(c, [...checkedRepos.keys()]);
+      for (const id of [...checkedRepos.keys()].sort()) {
+        const checked = checkedRepos.get(id)!;
+        if (checked.at) await repoFound(c, id, checked.at, checked.project);
+        else
+          await markRepoMissing(
+            c,
+            checked.project.repo,
+            deletedRepo ? "deleted" : "access",
+            checked.project,
+          );
       }
       // 改名或轉移：GitHub 直接告訴我們新位置，專案跟過去就好。
       if (
@@ -423,17 +440,12 @@ export async function buildApp(
         const [owner, name] = body.repository.full_name.split("/");
         const from = body.changes?.owner?.from;
         const before = `${from?.user?.login ?? from?.organization?.login ?? owner}/${body.changes?.repository?.name?.from ?? name}`;
-        const hit = (
-          await c.query(
-            "SELECT id FROM projects WHERE repo_id=$1 OR (repo_id IS NULL AND lower(repo)=lower($2)) ORDER BY repo_id NULLS LAST LIMIT 1",
-            [body.repository.id, before],
-          )
-        ).rows[0] as { id: string } | undefined;
+        const hit = await findMovedProject(c, body.repository.id, before);
         if (hit)
           await repoFound(c, hit.id, {
             id: body.repository.id,
             full_name: body.repository.full_name,
-          });
+          }, hit);
       }
       if (body.pull_request && body.repository) {
         const p = body.pull_request;
@@ -1089,8 +1101,8 @@ export async function buildApp(
   // 對已回答的查詢追問：建立新的一題，原回答保留。
   app.post("/api/tasks/:id/followup", async (req) => {
     const actor = await requireUser(db, req);
-    const { text } = z
-      .object({ text: z.string().min(1).max(2000) })
+    const { text, request_id } = z
+      .object({ text: z.string().min(1).max(2000), request_id: z.string().uuid().optional() })
       .parse(req.body);
     return createFollowup(
       db,
@@ -1100,6 +1112,7 @@ export async function buildApp(
         .parse((req.params as { id: string }).id),
       text,
       actor.login,
+      request_id,
     );
   });
   app.get("/api/messages/:id/image", async (req, reply) => {
@@ -1201,7 +1214,10 @@ export async function buildApp(
         .uuid()
         .parse((req.params as { id: string }).id),
       p = ProjectInput.parse(req.body),
-      old = await db.one<Project>("SELECT * FROM projects WHERE id=$1", [id]);
+      old = await db.one<Project & CheckedRepo>(
+        "SELECT p.* FROM projects p WHERE id=$1",
+        [id],
+      );
     if (!old) throw new AppError(404, "找不到專案");
     // 儲存庫找得到時不能換；找不到的專案才可以改指到現在的位置或另一個儲存庫。
     let repointed: RepoLocation | null = null;
@@ -1242,9 +1258,10 @@ export async function buildApp(
     if (p.enabled && (!old.validated_at || changed))
       throw new AppError(409, "請先儲存設定並重新驗證環境");
     const saved = await db.transaction(async (c) => {
+      if (changed) await lockRepoGroups(c, [id]);
       const row = (
         await c.query(
-          "UPDATE projects SET name=$2,base_branch=$3,image=$4,install_command=$5,test_command=$6,sensitive_paths=$7,enabled=$8,validated_at=CASE WHEN $9 THEN NULL ELSE validated_at END,config_version=config_version+CASE WHEN $9 THEN 1 ELSE 0 END,description=$11,index_paths=$12,setup_mode=$13,setup_plan=CASE WHEN $9 THEN NULL ELSE setup_plan END,setup_status=CASE WHEN $9 THEN NULL ELSE setup_status END,setup_input=CASE WHEN $9 THEN NULL ELSE setup_input END,collect_excludes=$14,sql_server=$15 WHERE id=$1 AND config_version=$10 RETURNING *",
+          "UPDATE projects SET name=$2,base_branch=$3,image=$4,install_command=$5,test_command=$6,sensitive_paths=$7,enabled=$8,validated_at=CASE WHEN $9 THEN NULL ELSE validated_at END,config_version=config_version+CASE WHEN $9 THEN 1 ELSE 0 END,description=$11,index_paths=$12,setup_mode=$13,setup_plan=CASE WHEN $9 THEN NULL ELSE setup_plan END,setup_status=CASE WHEN $9 THEN NULL ELSE setup_status END,setup_input=CASE WHEN $9 THEN NULL ELSE setup_input END,collect_excludes=$14,sql_server=$15 WHERE id=$1 AND config_version=$10 AND repo_revision=$16 AND repo=$17 AND (NOT $8 OR validated_at IS NOT NULL) RETURNING *",
           [
             id,
             p.name,
@@ -1261,6 +1278,8 @@ export async function buildApp(
             p.setup_mode,
             p.collect_excludes,
             p.sql_server,
+            old.repo_revision,
+            old.repo,
           ],
         )
       ).rows[0] as Project | undefined;
@@ -1303,8 +1322,8 @@ export async function buildApp(
       .parse((req.params as { id: string }).id);
     if (!enqueueValidation) throw new AppError(503, "工作佇列尚未啟動");
     // 「重新檢查」先問 GitHub 儲存庫現在在哪；搬家或改名的話直接接回，再照常驗證環境。
-    const missing = await db.one<Project>(
-      "SELECT * FROM projects WHERE id=$1 AND repo_missing_at IS NOT NULL",
+    const missing = await db.one<Project & CheckedRepo>(
+      "SELECT p.* FROM projects p WHERE id=$1 AND repo_missing_at IS NOT NULL",
       [id],
     );
     if (missing)
@@ -1313,7 +1332,8 @@ export async function buildApp(
           missing.repo,
           missing.repo_id ? Number(missing.repo_id) : null,
         );
-        if (found) await db.transaction((c) => repoFound(c, id, found));
+        if (found)
+          await db.transaction((c) => repoFound(c, id, found, missing));
       } catch {
         // 查不到就照常驗證，由驗證結果說明原因。
       }
@@ -1331,6 +1351,7 @@ export async function buildApp(
       .uuid()
       .parse((req.params as { id: string }).id);
     return db.transaction(async (c) => {
+      await lockRepoGroups(c, [id]);
       const p = (
         await c.query("SELECT * FROM projects WHERE id=$1 FOR UPDATE", [id])
       ).rows[0] as Project | undefined;
@@ -1389,26 +1410,19 @@ export async function buildApp(
       })
       .parse(req.body);
     const ids = [...new Set(b.project_ids)];
-    const found = ids.length
-      ? await db.query<Project>("SELECT * FROM projects WHERE id=ANY($1)", [
-          ids,
-        ])
-      : [];
-    if (found.length !== ids.length) throw new AppError(404, "找不到專案");
-    const missing = found.find((p) => p.repo_missing_at);
-    if (missing)
-      throw new AppError(
-        409,
-        `專案「${missing.name}」的儲存庫目前找不到，無法綁定`,
-      );
-    if (b.enabled && !found.some((p) => p.validated_at && p.enabled))
-      throw new AppError(409, "請至少綁定一個已驗證並啟用的專案");
     return db.transaction(async (c) => {
+      await beginBindingChange(c);
       const id = (req.params as { id: string }).id;
       const old = (
         await c.query("SELECT * FROM groups WHERE id=$1 FOR UPDATE", [id])
       ).rows[0];
       if (!old) throw new AppError(404, "找不到群組");
+      const found = (await c.query<Project>("SELECT * FROM projects WHERE id=ANY($1)", [ids])).rows;
+      if (found.length !== ids.length) throw new AppError(404, "找不到專案");
+      const missing = found.find((p) => p.repo_missing_at);
+      if (missing) throw new AppError(409, `專案「${missing.name}」的儲存庫目前找不到，無法綁定`);
+      if (b.enabled && !found.some((p) => p.validated_at && p.enabled))
+        throw new AppError(409, "請至少綁定一個已驗證並啟用的專案");
       if (old.platform === "line" && b.name.length > 100)
         throw new AppError(400, "群組名稱超過長度限制，請縮短至 100 字元內。");
       if (b.enabled && old.left_at)
@@ -1417,6 +1431,19 @@ export async function buildApp(
       const resetPending =
         old.enabled !== b.enabled || mode !== old.trigger_mode;
       // 啟用前累積的訊息不追溯判讀；移除專案時，已排程到該專案的工作改為待審核。
+      // 先取得觸發器與外鍵稍後需要的專案鎖。兩個群組互換專案時也依相同順序。
+      const changes = await c.query<{ id: string; removed: boolean }>(
+        `SELECT coalesce(old.project_id,wanted.id) AS id,wanted.id IS NULL AS removed
+         FROM (SELECT project_id FROM group_projects WHERE group_id=$1) old
+         FULL JOIN unnest($2::uuid[]) wanted(id) ON old.project_id=wanted.id
+         WHERE old.project_id IS NULL OR wanted.id IS NULL ORDER BY id`,
+        [id, ids],
+      );
+      for (const change of changes.rows) {
+        await c.query(change.removed
+          ? "SELECT id FROM projects WHERE id=$1 FOR UPDATE"
+          : "SELECT id FROM projects WHERE id=$1 FOR KEY SHARE", [change.id]);
+      }
       if (resetPending)
         await c.query("UPDATE messages SET processed=true WHERE group_id=$1", [
           id,

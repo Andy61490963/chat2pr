@@ -1,4 +1,11 @@
 import {
+  groupGate,
+  queuedAt,
+  withTransactionOrder,
+  groupsBeforeProject,
+  expectNoWriteTransaction,
+} from "./transaction-order.js";
+import {
   afterAll,
   afterEach,
   beforeEach,
@@ -87,6 +94,7 @@ async function scenario(mode: "auto" | "manual" = "auto") {
       call: async <T>(path: string, body: unknown): Promise<T> => {
         // 連線變更後同步定期檢查環境（#19）另有測試，這裡只記錄資料庫相關呼叫。
         if (path.startsWith("checks/environments")) return { removed: [] } as T;
+        if (path === "database/snapshot") await expectNoWriteTransaction();
         calls.push({ path, body: body as Record<string, any> });
         if (failure) throw failure;
         return (
@@ -289,11 +297,58 @@ describe("專案資料庫連線", () => {
     });
   });
 
+  it.each(
+    (["擷取", "刪除"] as const).flatMap((action) =>
+      (["快照", "解綁"] as const).map((first) => ({ action, first })),
+    ),
+  )(
+    "$action快照與解除綁定交錯，$first先開始，保留新設定及解綁結果",
+    async ({ action, first }) => {
+      const s = await scenario("auto");
+      await s.request("PUT", "", connectionBody);
+      if (action === "刪除")
+        expect((await s.request("POST", "/snapshot")).statusCode).toBe(200);
+      const before = await s.project();
+      const change = () =>
+        s
+          .request(action === "擷取" ? "POST" : "DELETE", "/snapshot")
+          .then((r) => expect(r.statusCode).toBe(200));
+      const unbind = () =>
+        app
+          .inject({
+            method: "PUT",
+            url: "/api/groups/group-a",
+            headers: s.headers,
+            payload: { name: "範例群組", project_ids: [], enabled: false },
+          })
+          .then((r) => expect(r.statusCode).toBe(200));
+      const pair =
+        first === "快照"
+          ? ([change, unbind] as const)
+          : ([unbind, change] as const);
+      await queuedAt(groupGate, "group-a", pair[0], pair[1]);
+      expect(await s.project()).toMatchObject({
+        enabled: false,
+        validated_at: null,
+        config_version: before.config_version + 1,
+      });
+      expect(
+        await db.query("SELECT 1 FROM group_projects WHERE group_id='group-a'"),
+      ).toEqual([]);
+      expect((await s.request("GET")).json().snapshot === null).toBe(
+        action === "刪除",
+      );
+    },
+  );
+
   it("擷取快照後顯示版本與物件數量；自動模式的專案作廢舊驗證並重新排程", async () => {
     const s = await scenario("auto");
     await s.request("PUT", "", connectionBody);
     const before = await s.project();
-    const first = await s.request("POST", "/snapshot");
+    const first = await withTransactionOrder(
+      () => s.request("POST", "/snapshot"),
+      ...groupsBeforeProject,
+    );
     expect(first.statusCode).toBe(200);
     expect(first.json()).toMatchObject({
       changed: true,
@@ -357,7 +412,10 @@ describe("專案資料庫連線", () => {
       "UPDATE projects SET enabled=true,validated_at=now() WHERE id=$1",
       [s.id],
     );
-    const cleared = await s.request("DELETE", "/snapshot");
+    const cleared = await withTransactionOrder(
+      () => s.request("DELETE", "/snapshot"),
+      ...groupsBeforeProject,
+    );
     expect(cleared.json()).toMatchObject({ snapshot: null, queued: true });
     expect((await s.project())!.setup_status).toBe(
       "資料庫結構快照已刪除，等待重新驗證",

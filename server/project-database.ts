@@ -16,6 +16,7 @@ import {
   type SchemaSnapshotView,
   type SnapshotSummary,
 } from "../shared/project-database.js";
+import { lockProjectForInvalidation } from "./project-context.js";
 import { AppError } from "./policy.js";
 import {
   ExtractSchema,
@@ -565,13 +566,7 @@ export function registerProjectDatabase(
       0,
     );
     const outcome = await db.transaction(async (c) => {
-      const target = (
-        await c.query<Project>(
-          "SELECT * FROM projects WHERE id=$1 FOR UPDATE",
-          [id],
-        )
-      ).rows[0];
-      if (!target) throw new AppError(404, "找不到專案");
+      const target = await lockProjectForInvalidation(c, id);
       if (captured.hostKey && !row.ssh_host_key)
         await c.query(
           "UPDATE project_connections SET ssh_host_key=$2 WHERE project_id=$1 AND ssh_host_key IS NULL",
@@ -631,13 +626,7 @@ export function registerProjectDatabase(
       reply.header("Cache-Control", "no-store");
       const id = params(req);
       const invalidated = await db.transaction(async (c) => {
-        const target = (
-          await c.query<Project>(
-            "SELECT * FROM projects WHERE id=$1 FOR UPDATE",
-            [id],
-          )
-        ).rows[0];
-        if (!target) throw new AppError(404, "找不到專案");
+        const target = await lockProjectForInvalidation(c, id);
         const removed = await c.query(
           "DELETE FROM project_schema_snapshots WHERE project_id=$1",
           [id],

@@ -1,4 +1,10 @@
 import {
+  groupGate,
+  queuedAt,
+  queuedOperations,
+  withTransactionOrder,
+} from "./transaction-order.js";
+import {
   afterAll,
   afterEach,
   beforeEach,
@@ -22,7 +28,11 @@ import { CodexClassifier, Triage } from "../server/triage.js";
 import type { Runner } from "../server/execution.js";
 import { GitHub } from "../server/github.js";
 import { Budget } from "../server/budget.js";
-import { keyPointsOf, threadHistory } from "../server/followup.js";
+import {
+  createFollowup,
+  keyPointsOf,
+  threadHistory,
+} from "../server/followup.js";
 import type {
   Group,
   Message,
@@ -312,7 +322,11 @@ describe("接錯題時改正", () => {
     await db.query(`INSERT INTO task_project_confirmations(task_id,version,project_id,config_version,binding_version,mode,kind,actor,target_branch)
       SELECT t.id,t.version,p.id,p.config_version,g.binding_version,t.mode,'manual','範例管理者',t.target_branch
       FROM tasks t JOIN projects p ON p.id=t.project_id JOIN groups g ON g.id=t.group_id WHERE t.id=$1`, [right.id]);
-    const r = await relink(t, right.id);
+    const r = await withTransactionOrder(
+      () => relink(t, right.id),
+      /FOR NO KEY UPDATE OF g/i,
+      /FROM tasks WHERE id=\$1 FOR UPDATE/i,
+    );
     expect(r.statusCode).toBe(200);
     expect(r.json().status).toBe("queued");
     const after = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [t.id]);
@@ -320,6 +334,58 @@ describe("接錯題時改正", () => {
     expect(after.version).toBe(t.version + 1);
     expect(after.project_routing?.followupOf?.id).toBe(right.id);
   });
+  it("改接等候子題時仍允許群組外鍵讀取", async () => {
+    const t = await wrong(),
+      right = await answered("範例父題", "範例說明");
+    await queuedOperations(
+      "SELECT id FROM tasks WHERE id=$1 FOR UPDATE",
+      t.id,
+      [() => relink(t, right.id)],
+      async () => {
+        expect(
+          await db.query(
+            "SELECT id FROM groups WHERE id='group-a' FOR KEY SHARE SKIP LOCKED",
+          ),
+        ).toEqual([{ id: "group-a" }]);
+        expect(
+          await db.query(
+            "SELECT id FROM groups WHERE id='group-a' FOR SHARE SKIP LOCKED",
+          ),
+        ).toEqual([]);
+      },
+    );
+    expect(
+      (await db.one("SELECT parent_id FROM tasks WHERE id=$1", [t.id]))
+        .parent_id,
+    ).toBe(right.id);
+  });
+  it("兩題同時互相改接，只有一題變更，另一題收到不能接到後續追問的原因", async () => {
+    const left = await wrong();
+    const right = await wrong();
+    const result = (child: Task, other: Task) =>
+      relink(child, other.id).then((response) => {
+        if (response.statusCode === 422)
+          expect(response.body).toContain("不能改接到這一題後面的追問");
+        return response.statusCode;
+      });
+    const results = await queuedAt(
+      groupGate,
+      "group-a",
+      () => result(left, right),
+      () => result(right, left),
+    );
+    expect(results.toSorted()).toEqual([200, 422]);
+    const [changed, kept] = results[0] === 200 ? [left, right] : [right, left];
+    const after = await db.query(
+      "SELECT id,parent_id,version FROM tasks WHERE id=ANY($1::uuid[]) ORDER BY version DESC",
+      [[left.id, right.id]],
+    );
+    expect(after).toEqual([
+      { id: changed.id, parent_id: kept.id, version: changed.version + 1 },
+      { id: kept.id, parent_id: parent.id, version: kept.version },
+    ]);
+  });
+
   it("改成新話題：不再接續，等待確認專案", async () => {
     const t = await wrong();
     const r = await relink(t, null);
@@ -390,8 +456,34 @@ describe("在看板追問", () => {
       payload: { text },
     });
 
+  it("追問等待父題時仍可讀群組，但不能同時改群組設定", async () => {
+    await queuedOperations(
+      "SELECT id FROM tasks WHERE id=$1 FOR UPDATE",
+      parent.id,
+      [() => ask(parent.id, "還有哪些示範欄位？")],
+      async () => {
+        expect(
+          await db.query(
+            "SELECT id FROM groups WHERE id='group-a' FOR NO KEY UPDATE SKIP LOCKED",
+          ),
+        ).toEqual([]);
+        expect(
+          await db.query(
+            "SELECT id FROM groups WHERE id='group-a' FOR SHARE SKIP LOCKED",
+          ),
+        ).toEqual([{ id: "group-a" }]);
+      },
+    );
+    expect(
+      await db.query("SELECT id FROM tasks WHERE parent_id=$1", [parent.id]),
+    ).toHaveLength(1);
+  });
   it("建立新的一題、自動排程，原回答保留，兩題的詳情都看得到對話串", async () => {
-    const r = await ask(parent.id, "那 ch3 呢？");
+    const r = await withTransactionOrder(
+      () => ask(parent.id, "那 ch3 呢？"),
+      /FOR SHARE OF g/i,
+      /FROM tasks WHERE id=\$1 FOR UPDATE/i,
+    );
     expect(r.statusCode).toBe(200);
     const child = await db.one<Task>("SELECT * FROM tasks WHERE id=$1", [
       r.json().id,
@@ -421,9 +513,55 @@ describe("在看板追問", () => {
     expect(r.statusCode).toBe(200);
     expect(r.json().status).toBe("awaiting_approval");
   });
+  it("不同成員使用同一送出識別碼，分別保留自己的追問與稽核", async () => {
+    const key = randomUUID();
+    const first = await createFollowup(
+      db,
+      parent.id,
+      "請說明範例欄位",
+      "小林",
+      key,
+    );
+    const second = await createFollowup(
+      db,
+      parent.id,
+      "請說明範例欄位",
+      "小周",
+      key,
+    );
+    expect(first.id).not.toBe(second.id);
+    expect(
+      await createFollowup(db, parent.id, "請說明範例欄位", "小林", key),
+    ).toEqual(first);
+    expect(
+      await db.query("SELECT task_id FROM audit WHERE kind='followup'"),
+    ).toEqual(
+      expect.arrayContaining([{ task_id: first.id }, { task_id: second.id }]),
+    );
+    expect(
+      await db.query("SELECT id FROM tasks WHERE parent_id=$1", [parent.id]),
+    ).toHaveLength(2);
+  });
   it("只有已回答的查詢可以追問", async () => {
     await db.query("UPDATE tasks SET status='queued' WHERE id=$1", [parent.id]);
     expect((await ask(parent.id, "那 ch3 呢？")).statusCode).toBe(409);
+  });
+  it.each(["追問", "追加修改"])("%s 重送同一份草稿只建立一題，不同次送出仍能問相同內容", async (way) => {
+    if (way === "追加修改")
+      await db.query("UPDATE tasks SET mode='change',status='ready' WHERE id=$1", [parent.id]);
+    const send = (request_id: string, text = "補上範例欄位") => app.inject({
+      method: "POST", url: `/api/tasks/${parent.id}/followup`, headers, payload: { text, request_id },
+    });
+    const key = randomUUID();
+    const [first, repeat] = await Promise.all([send(key), send(key)]);
+    expect(first.statusCode).toBe(200);
+    expect(repeat.json()).toEqual(first.json());
+    expect((await send(key, "不同的問題")).statusCode).toBe(409);
+    const next = await send(randomUUID());
+    expect(next.statusCode).toBe(200);
+    expect(next.json().id).not.toBe(first.json().id);
+    expect(await db.query("SELECT id FROM tasks WHERE parent_id=$1", [parent.id])).toHaveLength(2);
+    expect(await db.query("SELECT id FROM audit WHERE kind='followup' AND task_id=$1", [first.json().id])).toHaveLength(1);
   });
   it("專案已停用時不能追問", async () => {
     await db.query("UPDATE projects SET enabled=false WHERE id=$1", [project]);

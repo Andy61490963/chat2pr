@@ -1,3 +1,11 @@
+import { ingestDiscord } from "../server/discord.js";
+import { syncProjectRepos } from "../server/repo-missing.js";
+import {
+  groupGate,
+  queuedOperations,
+  queuedAt,
+  withTransactionOrder,
+} from "./transaction-order.js";
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { reviewDecision } from "./review-fixture.js";
@@ -699,17 +707,164 @@ it("目標分支修好後重試：改用最新的 commit 重新驗證基底，�
   ]);
 });
 
+it.each(["修復", "撤回"])(
+  "來源撤回與建立目標分支修復交錯，%s先開始",
+  async (first) => {
+    const s = await autoScenario([ok, redBaseline]);
+    await s.execution.execute(s.task.id);
+    const group = "discord:100";
+    await db.query(
+      "INSERT INTO groups(id,name,platform,enabled,reply_mode) VALUES($1,'範例頻道','discord',true,'off')",
+      [group],
+    );
+    await db.query(
+      "INSERT INTO group_projects(group_id,project_id) VALUES($1,$2)",
+      [group, s.task.project_id],
+    );
+    await ingestDiscord(db, {
+      type: "create",
+      channel: "100",
+      id: "101",
+      name: "範例頻道",
+      author: { id: "102", name: "小林" },
+      botId: "103",
+      images: [],
+      text: "修復範例報表",
+    });
+    const prior = await db.one<Task>(
+      "UPDATE tasks SET group_id=$2,source_ids=ARRAY['discord:101'] WHERE id=$1 RETURNING *",
+      [s.task.id, group],
+    );
+    const app = await buildApp(db);
+    try {
+      const headers = await session();
+      const repair = () =>
+        app
+          .inject({
+            method: "POST",
+            url: `/api/tasks/${s.task.id}/baseline-repair`,
+            headers,
+          })
+          .then((r) => r.statusCode);
+      const withdraw = () =>
+        ingestDiscord(db, { type: "delete", id: "101", channel: "100" });
+      const pair =
+        first === "修復"
+          ? ([repair, withdraw] as const)
+          : ([withdraw, repair] as const);
+      const results = await queuedAt(groupGate, group, pair[0], pair[1]);
+      expect(results[first === "修復" ? 0 : 1]).toBe(
+        first === "修復" ? 200 : 409,
+      );
+      expect(
+        await db.one(
+          "SELECT revoked,text FROM messages WHERE id='discord:101'",
+        ),
+      ).toEqual({ revoked: true, text: null });
+      expect(
+        await db.one(
+          "SELECT status,version,approved_version FROM tasks WHERE id=$1",
+          [prior.id],
+        ),
+      ).toEqual({
+        status: "awaiting_approval",
+        version: prior.version + 1,
+        approved_version: null,
+      });
+      for (const table of ["notifications", "audit"])
+        expect(
+          await db.query(
+            `SELECT id FROM ${table} WHERE task_id=$1 AND kind='unsend'`,
+            [prior.id],
+          ),
+        ).toHaveLength(1);
+      expect(
+        await db.query(
+          "SELECT status,approved_version FROM tasks WHERE baseline_repair",
+        ),
+      ).toEqual(
+        first === "修復"
+          ? [{ status: "awaiting_approval", approved_version: null }]
+          : [],
+      );
+    } finally {
+      await app.close();
+    }
+  },
+);
+
+it.each(["修復", "盤點"])(
+  "建立目標分支修復與儲存庫盤點交錯，%s先開始",
+  async (first) => {
+    const s = await autoScenario([ok, redBaseline]);
+    await s.execution.execute(s.task.id);
+    const app = await buildApp(db);
+    try {
+      const headers = await session();
+      const repair = () =>
+        app
+          .inject({
+            method: "POST",
+            url: `/api/tasks/${s.task.id}/baseline-repair`,
+            headers,
+          })
+          .then((r) => r.statusCode);
+      const inspect = () =>
+        syncProjectRepos(db, { locateRepo: async () => null });
+      const pair =
+        first === "修復"
+          ? ([repair, inspect] as const)
+          : ([inspect, repair] as const);
+      const result = await queuedAt(groupGate, "group-a", pair[0], pair[1]);
+      expect(result[first === "修復" ? 0 : 1]).toBe(
+        first === "修復" ? 200 : 409,
+      );
+      expect(
+        await db.one(
+          "SELECT enabled,validated_at,repo_missing_at IS NOT NULL AS missing FROM projects WHERE id=$1",
+          [s.task.project_id],
+        ),
+      ).toEqual({ enabled: false, validated_at: null, missing: true });
+      expect(
+        await db.query(
+          "SELECT status,project_id,approved_version FROM tasks WHERE baseline_repair",
+        ),
+      ).toEqual(
+        first === "修復"
+          ? [
+              {
+                status: "awaiting_approval",
+                project_id: null,
+                approved_version: null,
+              },
+            ]
+          : [],
+      );
+      expect(
+        await db.query("SELECT kind FROM audit WHERE kind='baseline_repair'"),
+      ).toHaveLength(first === "修復" ? 1 : 0);
+      expect(
+        await db.query(
+          "SELECT id FROM notifications WHERE kind='repo_missing'",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  },
+);
+
 it("從基底失敗的任務建立修復任務：帶入失敗的測試，等人工核准，重複按只會有一筆", async () => {
   const s = await autoScenario([ok, redBaseline]);
   await s.execution.execute(s.task.id);
   const app = await buildApp(db);
   try {
     const headers = await session();
-    const created = await app.inject({
+    const created = await withTransactionOrder(() => app.inject({
       method: "POST",
       url: `/api/tasks/${s.task.id}/baseline-repair`,
       headers,
-    });
+    }), /FROM groups g .*FOR SHARE OF g/i, /FROM projects p .*FOR SHARE OF p/i, /FROM tasks WHERE id=\$1 FOR UPDATE/i);
     expect(created.statusCode).toBe(200);
     const repair = created.json() as Task;
     expect(repair).toMatchObject({
@@ -923,4 +1078,34 @@ it("獨立審查意見引述連線字串：修復提示、候選的審查意見�
   expect(s.counts().feedback).not.toContain(leakedPass);
   expect(s.counts().prompt).not.toContain(leakedPass);
   await expectNoLeak(s.task.id);
+});
+
+it("修復等待父任務時，專案允許外鍵讀取並阻擋設定變更", async () => {
+  const s = await autoScenario([ok, redBaseline]);
+  await s.execution.execute(s.task.id);
+  await queuedOperations(
+    "SELECT id FROM tasks WHERE id=$1 FOR UPDATE",
+    s.task.id,
+    [() => createBaselineRepair(db, s.task.id, "示範管理者")],
+    async () => {
+      expect(
+        await db.query(
+          "SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE SKIP LOCKED",
+          [s.task.project_id],
+        ),
+      ).toEqual([]);
+      expect(
+        await db.query(
+          "SELECT id FROM projects WHERE id=$1 FOR KEY SHARE SKIP LOCKED",
+          [s.task.project_id],
+        ),
+      ).toHaveLength(1);
+    },
+  );
+  expect(
+    await db.query(
+      "SELECT id FROM tasks WHERE baseline_repair AND project_id=$1 AND status='awaiting_approval'",
+      [s.task.project_id],
+    ),
+  ).toHaveLength(1);
 });

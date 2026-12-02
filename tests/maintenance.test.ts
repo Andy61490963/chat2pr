@@ -49,6 +49,9 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
   process.env.TEST_BACKUP_DIR = dir;
   try {
     const project = await fixture();
+    await db.query("UPDATE projects SET repo='example/restored' WHERE id=$1", [
+      project,
+    ]);
     await db.query(
       "INSERT INTO messages(id,group_id,type,text,image,user_id,received_at) VALUES('expired','group-a','image','不應保留的原文',$1,'使用者',now()-interval '31 days')",
       [Buffer.from("image")],
@@ -127,6 +130,9 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
     };
     await emptyDestination();
     await restore(file);
+    expect(await db.one("SELECT repo_revision FROM projects")).toEqual({
+      repo_revision: 2,
+    });
     expect(await db.one("SELECT auto_continue_version=version AS valid FROM tasks")).toEqual({ valid: true });
     expect(await db.one("SELECT question,assumptions FROM tasks")).toEqual({
       question,
@@ -244,6 +250,27 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
     ).rejects.toThrow("備份資料表不完整");
     expect(await db.query("SELECT id FROM tasks")).toHaveLength(0);
 
+    // 儲存庫版本與自動繼續許可分別在兩次升級加入；缺少其中一個、兩個都缺或都有的備份都要能還原。
+    for (const [revision, permit] of [
+      [false, false],
+      [true, false],
+      [false, true],
+      [true, true],
+    ]) {
+      const snapshot = structuredClone(decoded);
+      if (!revision) delete snapshot.tables.projects[0].repo_revision;
+      if (!permit) delete snapshot.tables.tasks[0].auto_continue_version;
+      await emptyDestination();
+      await restore(
+        await encrypt(`columns-${revision}-${permit}.afbackup`, snapshot),
+      );
+      expect(
+        await db.one(
+          "SELECT p.repo_revision,t.auto_continue_version=t.version AS permit FROM projects p CROSS JOIN tasks t",
+        ),
+      ).toEqual({ repo_revision: revision ? 2 : 1, permit: permit || null });
+    }
+
     // 重現舊版加密備份：只有群組欄位記錄單一專案，且沒有後續遷移的欄位。
     const old = structuredClone(decoded);
     old.version = 1;
@@ -257,10 +284,14 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
       delete old.tables[key];
     old.tables.groups[0].project_id = project;
     delete old.tables.projects[0].config_version;
+    delete old.tables.projects[0].repo_revision;
     delete old.tables.settings[0].value.rag_enabled;
     const legacyFile = await encrypt("legacy.afbackup", old);
     await emptyDestination();
     await restore(legacyFile);
+    expect(await db.one("SELECT repo_revision FROM projects")).toEqual({
+      repo_revision: 1,
+    });
     expect(
       await db.query("SELECT group_id,project_id FROM group_projects"),
     ).toEqual([{ group_id: "group-a", project_id: project }]);

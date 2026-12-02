@@ -1,3 +1,8 @@
+import {
+  withTransactionOrder,
+  groupsBeforeProject,
+  waitForBlockedStatement,
+} from "./transaction-order.js";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { db, fixture, reset, session } from "./helpers.js";
 import { buildApp } from "../server/app.js";
@@ -1042,6 +1047,53 @@ it("補問只通知一次、不重開容器，回覆後帶入資訊重新驗證"
   expect(replay.statusCode).toBe(409);
 });
 
+it("等待專案期間多了一個綁定群組，專案資訊回 409 且可重讀後儲存", async () => {
+  const s = await scenario();
+  const old = await s.project();
+  await db.query("INSERT INTO groups(id,name) VALUES('another','範例乙群組')");
+  const gate = await db.pool.connect();
+  const save = () =>
+    app.inject({
+      method: "PUT",
+      url: `/api/projects/${s.id}/context`,
+      headers: s.headers,
+      payload: {
+        configVersion: old.config_version,
+        context: { ...emptyContext, notes: "新版說明" },
+      },
+    });
+  let saving: Promise<number> | undefined;
+  try {
+    await gate.query("BEGIN");
+    const {
+      rows: [owner],
+    } = await gate.query(
+      "SELECT pg_backend_pid() AS pid FROM projects WHERE id=$1 FOR NO KEY UPDATE",
+      [s.id],
+    );
+    saving = save().then((res) => res.statusCode);
+    await waitForBlockedStatement(
+      owner.pid,
+      /FROM projects WHERE id=\$1 FOR UPDATE/,
+    );
+    // 模擬這筆合法綁定先提交。若儲存持有整張綁定表的互斥鎖，立即報錯而非互等。
+    await gate.query("LOCK TABLE group_projects IN ROW EXCLUSIVE MODE NOWAIT");
+    await gate.query(
+      "INSERT INTO group_projects(group_id,project_id) VALUES('another',$1)",
+      [s.id],
+    );
+    await gate.query("COMMIT");
+    expect(await saving).toBe(409);
+    expect((await s.project()).config_version).toBe(old.config_version);
+    expect((await save()).statusCode).toBe(200);
+    expect((await s.project()).project_context?.notes).toBe("新版說明");
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+    await saving;
+  }
+});
+
 it("專案資訊與未合併記憶都提供給設定 AI；編輯後清除舊驗證並拒絕過期頁面", async () => {
   const s = await scenario();
   await s.validate();
@@ -1054,12 +1106,12 @@ it("專案資訊與未合併記憶都提供給設定 AI；編輯後清除舊驗�
       constraints: "禁止寫入正式資料庫",
     },
   };
-  const save = await app.inject({
+  const save = await withTransactionOrder(() => app.inject({
     method: "PUT",
     url: `/api/projects/${s.id}/context`,
     headers: s.headers,
     payload: body,
-  });
+  }), ...groupsBeforeProject);
   expect(save.statusCode).toBe(200);
   expect(await s.project()).toMatchObject({
     enabled: false,

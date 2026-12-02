@@ -678,6 +678,9 @@ export async function runCheck(
       redact(e instanceof Error ? e.message : String(e)).slice(0, 300);
   }
   await db.transaction(async (c) => {
+    // 調查任務依賴當下的群組綁定，先等群組設定提交再核對檢查版本。
+    if (outcome === "alert" && check.investigate && check.project_id)
+      await c.query("SELECT id FROM groups WHERE id=$1 FOR SHARE", [check.group_id]);
     const current = (
       await c.query<ScheduledCheck>(
         "SELECT * FROM scheduled_checks WHERE id=$1 FOR UPDATE",

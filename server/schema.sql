@@ -550,6 +550,19 @@ UPDATE service_health h SET checked_at=b.completed_at FROM rag_backfill b
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS repo_missing_at timestamptz;
 -- 儲存庫搬家或改名時靠 GitHub 的固定編號找回來；找不到時先記下原本的啟用狀態、群組綁定與交回人工的任務，接回後自動復原。
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS repo_id bigint;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS repo_revision integer NOT NULL DEFAULT 1;
+-- 只有儲存庫身分或可見性異動才使外部查詢過期；還原可 INSERT 備份保存的版本。
+CREATE OR REPLACE FUNCTION track_repo_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ NEW.repo_revision := OLD.repo_revision;
+ IF (NEW.repo_missing_at IS NULL) <> (OLD.repo_missing_at IS NULL)
+    OR NEW.repo <> OLD.repo OR NEW.repo_id <> OLD.repo_id THEN
+   NEW.repo_revision := OLD.repo_revision + 1;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER project_repo_revision BEFORE UPDATE ON projects
+ FOR EACH ROW EXECUTE FUNCTION track_repo_revision();
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS repo_missing_state jsonb;
 -- 完全存取：工作容器每個階段都可連所有網路（含公司內網與 Tailscale），並以環境變數取得專案登記的資料庫連線。管理者逐專案開啟。
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS full_access boolean NOT NULL DEFAULT false;

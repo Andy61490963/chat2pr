@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../server/app.js";
 import { Budget } from "../server/budget.js";
 import { GitHub } from "../server/github.js";
@@ -13,6 +13,7 @@ import type {
 } from "../shared/types.js";
 import type { PickList } from "../shared/pick-list.js";
 import { db, fixture, reset, session } from "./helpers.js";
+import { databaseErrors, queuedOperations } from "./transaction-order.js";
 
 beforeEach(async () => {
   await reset();
@@ -288,4 +289,69 @@ describe("待挑選清單和任務建立", () => {
       expect(await state()).toMatchObject({ pickLists: [], tasks: [] });
     });
   });
+});
+
+it("清單項目的專案順序和識別碼相反，另一個群組同時解除綁定，兩邊都完成", async () => {
+  const small = "00000000-0000-4000-8000-00000000000a";
+  const large = "ffffffff-ffff-4fff-bfff-fffffffffff0";
+  await meeting(3);
+  await db.query("INSERT INTO groups(id,name) VALUES('group-b','範例乙群組')");
+  for (const [id, repo] of [
+    [large, "example/b"],
+    [small, "example/a"],
+  ])
+    await db.query(
+      "INSERT INTO projects(id,name,repo,enabled,validated_at) VALUES($1,$2,$2,true,now())",
+      [id, repo],
+    );
+  for (const group of ["group-a", "group-b"])
+    for (const id of [large, small])
+      await db.query("INSERT INTO group_projects VALUES($1,$2)", [group, id]);
+  // 前兩個項目依序屬於較大與較小的專案；按下建立時走真正的 API。
+  await db.query(
+    "UPDATE pick_lists SET items=jsonb_set(jsonb_set(items,'{0,project_id}',to_jsonb($1::text)),'{1,project_id}',to_jsonb($2::text))",
+    [large, small],
+  );
+  const app = await buildApp(db);
+  const headers = await session();
+  const errors = databaseErrors();
+  try {
+    const [list] = (
+      await app.inject({ url: "/api/state", headers })
+    ).json().pickLists as PickList[];
+    const results = await queuedOperations(
+      "SELECT id FROM projects WHERE id=$1 FOR UPDATE",
+      small,
+      [
+        () =>
+          app.inject({
+            method: "PUT",
+            url: "/api/groups/group-b",
+            headers,
+            payload: { name: "範例乙群組", enabled: false, project_ids: [] },
+          }),
+        () =>
+          app.inject({
+            method: "POST",
+            url: `/api/pick-lists/${list.id}/resolve`,
+            headers,
+            payload: {
+              version: list.version,
+              itemIds: list.items.slice(0, 2).map((item) => item.id),
+            },
+          }),
+      ],
+    );
+    expect(errors).toEqual([]);
+    expect(results).toMatchObject([{ statusCode: 200 }, { statusCode: 200 }]);
+    const created = await db.query<{ title: string }>(
+      "SELECT title FROM tasks",
+    );
+    expect(created.map(({ title }) => title).sort()).toEqual(
+      titles.slice(0, 2).sort(),
+    );
+  } finally {
+    vi.restoreAllMocks();
+    await app.close();
+  }
 });

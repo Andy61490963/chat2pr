@@ -166,6 +166,8 @@ export class RepoIndexer {
   }
   private async save(job: Target, items: IndexedChunk[]) {
     return this.db.transaction(async (c) => {
+      // 解除最後一個綁定要先鎖專案，再刪除這一代索引。
+      await c.query("SELECT id FROM projects WHERE id=$1 FOR KEY SHARE", [job.project_id]);
       const active = await c.query(
         `SELECT project_id FROM repo_indexes WHERE generation=$1 AND ${enabled} FOR UPDATE`,
         [job.generation],
