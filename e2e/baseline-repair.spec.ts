@@ -116,8 +116,7 @@ test("有等待原因時，審查缺證仍以補充需求為主；補充後的�
     "系統問題（獨立審查階段）：缺少必要的系統證據，未發布。",
     "錯誤重點：目前沒有逐項報告",
     "建議：目前系統無法提供逐項報告；請補充需求並調整這項驗收條件，或自行驗收。也可以按「重試」重新測試並審查。",
-  ].join("
-")};
+  ].join("\n")};
   const amended = {...evidence, id:"88888888-8888-4888-8888-888888888888", status:"awaiting_approval" as const, version:2, last_error:null};
   await mockDashboard(page, {state:{tasks:[evidence, amended]},routes:{
     [`/api/tasks/${evidence.id}`]:{...detail,task:evidence,queue:null},
