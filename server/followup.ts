@@ -8,6 +8,7 @@ import { assertContextText } from "./project-context.js";
 import type { Task } from "../shared/types.js";
 import { shortFollowupTitle } from "../shared/task-title.js";
 import { imageBlockedText } from "../shared/status-glossary.js";
+import { hasContinuePermit } from "../shared/review-holds.js";
 
 /**
  * 對話串沒有使用者看得到的題數上限。內部只限制讀取深度，避免異常資料造成無窮迴圈；
@@ -228,8 +229,8 @@ async function createChangeFollowup(
   const risk = classifyRisk(text, []);
   const t = (
     await c.query<Task>(
-      `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,parent_id,dedupe_key,suggestions,mode,discord_thread_id)
-       VALUES($1,$2,$3,$4,$5,$6,'[]','{}','awaiting_approval',$7,$8,'[]','change',$9) RETURNING *`,
+      `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,parent_id,dedupe_key,suggestions,mode,discord_thread_id,review_holds)
+       VALUES($1,$2,$3,$4,$5,$6,'[]','{}','awaiting_approval',$7,$8,'[]','change',$9,'{}') RETURNING *`,
       [
         parent.project_id,
         parent.group_id,
@@ -309,8 +310,8 @@ export async function createFollowupInTransaction(
   const risk = queryRisk(options.riskText ?? question) || options.retainedRisk;
   const t = (
     await c.query<Task>(
-      `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,approved_version,parent_id,dedupe_key,suggestions,mode,discord_thread_id)
-         VALUES($1,$2,$3,$4,$5,$6,'[]','{}',$7,$8,$9,$10,'[]','query',$11) RETURNING *`,
+      `INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,approved_version,parent_id,dedupe_key,suggestions,mode,discord_thread_id,review_holds)
+         VALUES($1,$2,$3,$4,$5,$6,'[]','{}',$7,$8,$9,$10,'[]','query',$11,'{}') RETURNING *`,
       [
         parent.project_id,
         parent.group_id,
@@ -446,7 +447,7 @@ export async function relinkTask(
       !t.question;
     // 改接不會改變圖片來源；先檢查，再用一次更新同時存下改接結果與狀態。
     const blockers = await imageBlockersFor(c, t);
-    const eligible = !!ready && blockers.length === 0 && t.auto_continue_version === t.version;
+    const eligible = !!ready && blockers.length === 0 && hasContinuePermit(t);
     const review = eligible && (await c.query("SELECT 1 FROM messages WHERE group_id=$1 AND id=ANY($2::text[]) AND needs_source_review LIMIT 1", [t.group_id, t.source_ids])).rowCount;
     // 即使已有其他等待原因，失效的圖片與來源仍要給出可行的下一步。
     const sourceReason = blockers.length ? null : await sourceReviewReason(c, { ...t, status: "awaiting_approval" });
@@ -468,7 +469,7 @@ export async function relinkTask(
       nextStep = t.question ? "請到看板先回答補問。" : "請到看板補齊需求缺漏後確認。";
     } else if (t.risk_reasons.length) {
       nextStep = "請到看板檢視這題的風險後確認。";
-    } else if (t.auto_continue_version !== t.version) {
+    } else if (!hasContinuePermit(t)) {
       nextStep = `${t.project_id ? "" : "原任務尚未指定專案。"}這個需求版本沒有自動繼續許可。請到看板檢視需求、來源與目標分支後確認。`;
     }
     const routing = parent

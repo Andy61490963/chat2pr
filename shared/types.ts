@@ -225,6 +225,7 @@ export interface Task {
   version: number;
   approved_version: number | null;
   auto_continue_version?: number | null;
+  review_holds?: import("./review-holds.js").ReviewHolds | null;
   base_sha: string | null;
   branch: string | null;
   issue_number: number | null;

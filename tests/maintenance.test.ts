@@ -64,7 +64,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
       text: "要保留哪個日期格式？",
       choices: ["西元年", "民國年"],
     };
-    await db.query("UPDATE tasks SET question=$1,assumptions=$2,auto_continue_version=version", [
+    await db.query("UPDATE tasks SET question=$1,assumptions=$2,auto_continue_version=version,review_holds='{\"branch\":1}'", [
       JSON.stringify(question),
       JSON.stringify(["保留原有欄位順序"]),
     ]);
@@ -133,7 +133,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
     expect(await db.one("SELECT repo_revision FROM projects")).toEqual({
       repo_revision: 2,
     });
-    expect(await db.one("SELECT auto_continue_version=version AS valid FROM tasks")).toEqual({ valid: true });
+    expect(await db.one("SELECT auto_continue_version=version AS valid,review_holds FROM tasks")).toEqual({ valid: true, review_holds: { branch: 1 } });
     expect(await db.one("SELECT question,assumptions FROM tasks")).toEqual({
       question,
       assumptions: ["保留原有欄位順序"],
@@ -200,6 +200,7 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
     // 納入成員名單之前產生的備份仍可還原：其餘資料照舊，成員名單留空並提示重新加入。
     const previous = structuredClone(decoded);
     delete previous.tables.tasks[0].auto_continue_version;
+    delete previous.tables.tasks[0].review_holds;
     previous.version = 2;
     delete previous.tables.tasks[0].question;
     delete previous.tables.tasks[0].assumptions;
@@ -209,7 +210,8 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
       await encrypt("previous.afbackup", previous),
     );
     expect(stdout).toContain("這份備份沒有成員名單");
-    expect(await db.one("SELECT auto_continue_version FROM tasks")).toEqual({ auto_continue_version: null });
+    // 舊備份沒有等待原因，還原後是不知道，不是沒有原因。
+    expect(await db.one("SELECT auto_continue_version,review_holds FROM tasks")).toEqual({ auto_continue_version: null, review_holds: null });
     expect(stdout).toContain("沒有結構化的補問與假設");
     expect(await db.one("SELECT question,assumptions FROM tasks")).toEqual({
       question: null,
@@ -219,6 +221,25 @@ it("到期原文與圖片清除；加密備份保留摘要而不納入來源或�
     expect(await db.one("SELECT summary FROM tasks")).toEqual({
       summary: "保留的驗收摘要",
     });
+
+    // 第一列沒有欄位時，後面的任務仍須還原自己的原因；已知沒有原因也要和不知道分開。
+    const partial = structuredClone(decoded);
+    partial.tables.tasks[0].review_holds = {};
+    partial.tables.tasks.unshift({ ...partial.tables.tasks[0], id: "00000000-0000-4000-8000-000000000330", dedupe_key: "缺少原因的第一列" });
+    delete partial.tables.tasks[0].review_holds;
+    delete partial.tables.tasks[0].auto_continue_version;
+    await emptyDestination();
+    await restore(await encrypt("partial.afbackup", partial));
+    expect(await db.query("SELECT review_holds FROM tasks ORDER BY id")).toEqual(
+      expect.arrayContaining([{ review_holds: null }, { review_holds: {} }]));
+    const invalid = structuredClone(decoded);
+    invalid.tables.tasks[0].review_holds = { branch: Number(invalid.tables.tasks[0].version) + 1 };
+    await emptyDestination();
+    await expect(restore(await encrypt("invalid.afbackup", invalid))).rejects.toMatchObject({
+      stderr: expect.stringMatching(/備份中的等待原因格式不正確/),
+      message: expect.not.stringContaining("保留的驗收摘要"),
+    });
+    expect(await db.query("SELECT id FROM tasks")).toEqual([]);
 
     // 新格式的備份少了成員名單就是不完整，不能當成空名單還原。
     const broken = structuredClone(decoded);

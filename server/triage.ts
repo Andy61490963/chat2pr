@@ -31,7 +31,8 @@ import {
 } from "./project-routing.js";
 import type { RoutingSource } from "../shared/project-routing.js";
 import { suggestUnboundProjects } from "./project-suggestions.js";
-import { recordContextEvidence } from "./task-context.js";
+import { recordContextEvidence, sourcesNeedReview } from "./task-context.js";
+import { nextReviewHolds, reviewHoldsClear } from "../shared/review-holds.js";
 import {
   pendingPickItems,
   matchingPickLists,
@@ -1299,7 +1300,6 @@ export class Triage {
         )
       ).revision;
     const allowed = new Set(messages.map((m) => m.id));
-    const reviewSources = new Set(messages.filter((m) => m.needs_source_review).map((m) => m.id));
     const roots = new Set(
       messages.filter((m) => !m.contextOnly).map((m) => m.id),
     );
@@ -1763,6 +1763,8 @@ export class Triage {
           branch = {
             name: related.target_branch,
             automatic: false,
+            unresolved: true,
+            mentioned: true,
             selection: {
               basis: "uncertain",
               reason: "補充需求保留原任務分支，請重新確認需求與分支",
@@ -1774,6 +1776,8 @@ export class Triage {
           branch = {
             name: followupOf.target_branch,
             automatic: true,
+            unresolved: false,
+            mentioned: false,
             selection: {
               basis: "followup",
               reason: `延續上一題的目標分支「${followupOf.target_branch}」`,
@@ -1798,6 +1802,30 @@ export class Triage {
           ? queryRisk(sourceText, d.risks)
           : classifyRisk(riskText, d.risks);
         const queryNotes = isQuery && !risk ? d.risks : [];
+        const taskType = d.taskType ?? "change";
+        const merging =
+          related &&
+          absorbsFollowups(related) &&
+          (!routing.unboundSuggestions || !related.project_id) &&
+          ["request", "clarification"].includes(d.kind)
+            ? related
+            : undefined;
+        // 併入時，用舊原因加上合併後的完整狀態計算；這次訊息沒有問題，不代表舊原因已解決。
+        const holds = nextReviewHolds(
+          merging ? merging.review_holds : {},
+          (merging?.version ?? 0) + 1,
+          {
+            mode: !!merging && merging.mode !== taskType,
+            source: await sourcesNeedReview(c, group.id, [
+              ...(merging?.source_ids ?? []),
+              ...sourceIds,
+            ]),
+            // 專案還不明確時，猜到的專案判斷出的分支不確定只算專案不明；文字或模型確實提到分支才保留。
+            branch: branch.unresolved && (routing.status === "clear" || branch.mentioned),
+            attachment: unsupported.length > 0,
+          },
+          branch.selection.basis === "explicit" ? "branch" : undefined,
+        );
         if (
           pickRoot ||
           (d.relatedListItemId &&
@@ -1820,6 +1848,7 @@ export class Triage {
             risk_reasons: risk ? [redact(risk)] : [],
             source_ids: sourceIds,
             discord_thread_id: threadId,
+            review_holds: holds,
             project_routing: { ...routing, reason: redact(routing.reason) },
             target_branch: branch.name,
             branch_selection: {
@@ -1884,36 +1913,31 @@ export class Triage {
           } else await updatePickItem(c, group.id, item);
           continue;
         }
-        function review(project: string | null | undefined, risky: boolean, relationRequiresReview: boolean) {
-          const retained = !branch.automatic || relationRequiresReview || d.sourceIds.some(id => reviewSources.has(id));
+        function review(project: string | null | undefined, risky: boolean) {
+          const retained = !reviewHoldsClear(holds) || !branch.automatic || (!merging && !!related && !isQuery);
           return {
             hold: retained || !isQuery || routing.status !== "clear" || risky || !!missing.length || d.kind === "clarification" || !project,
             permit: !retained && (branch.selection.basis !== "followup" || related?.project_confirmed === true) &&
               !needsHumanReview.has(d) && !unsupported.length && !!d.acceptance.length && !!d.summary.trim(),
           };
         }
-        if (
-          related &&
-          absorbsFollowups(related) &&
-          (!routing.unboundSuggestions || !related.project_id) &&
-          ["request", "clarification"].includes(d.kind)
-        ) {
+        if (merging) {
           // 原需求尚未開始：補充併入同一張任務成為新版本，不另開任務造成重工。
-          const merged = projectId ?? related.project_id;
+          const merged = projectId ?? merging.project_id;
           // 查詢只沿用原需求「索取機密實際值」的理由；舊規則的關鍵字風險不再阻擋。
           const kept = isQuery
-            ? related.risk_reasons.filter((r) => r === secretValueRisk)
-            : related.risk_reasons;
+            ? merging.risk_reasons.filter((r) => r === secretValueRisk)
+            : merging.risk_reasons;
           const risks = [...kept, ...(risk ? [risk] : [])];
-          const { hold, permit } = review(merged, risks.length > 0, related.mode !== (d.taskType ?? "change"));
+          const { hold, permit } = review(merged, risks.length > 0);
           const t = (
             await c.query(
               `UPDATE tasks SET title=$2,summary=$3,acceptance=$4,missing=$5,risk_reasons=$6,suggestions=$7,project_id=$8,source_ids=ARRAY(SELECT DISTINCT unnest(source_ids||$9::text[])),version=version+1,approved_version=NULL,approved_paths='{}',pending_paths='{}',base_sha=NULL,branch=NULL,question=$10,assumptions=$11,updated_at=now(),
-                auto_continue_version=CASE WHEN $12 AND NOT EXISTS (SELECT 1 FROM unnest(source_ids||$9::text[]) AS src(id) WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id=src.id AND m.group_id=tasks.group_id AND NOT m.needs_source_review)) THEN version+1 END
-                WHERE id=$1 AND status='awaiting_approval' RETURNING *`,
+                auto_continue_version=CASE WHEN $12 AND NOT EXISTS (SELECT 1 FROM unnest(source_ids||$9::text[]) AS src(id) WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id=src.id AND m.group_id=tasks.group_id AND NOT m.needs_source_review)) THEN version+1 END,review_holds=$13
+                WHERE id=$1 AND status='awaiting_approval' AND version=$14 RETURNING *`,
               [
-                related.id,
-                d.title || related.title,
+                merging.id,
+                d.title || merging.title,
                 d.summary,
                 JSON.stringify(d.acceptance),
                 JSON.stringify(missing),
@@ -1924,6 +1948,9 @@ export class Triage {
                 JSON.stringify(d.question),
                 JSON.stringify(d.assumptions),
                 permit,
+                holds,
+                // 讀取後若有人改類型、編輯來源或作答，就重新判讀，不能蓋掉新原因。
+                merging.version,
               ],
             )
           ).rows[0] as Task | undefined;
@@ -1933,7 +1960,7 @@ export class Triage {
             [
               t.id,
               JSON.stringify(routing),
-              d.taskType ?? "change",
+              taskType,
               branch.name,
               JSON.stringify(branch.selection),
             ],
@@ -1941,7 +1968,7 @@ export class Triage {
           t.project_routing = routing;
           t.target_branch = branch.name;
           t.branch_selection = branch.selection;
-          t.mode = d.taskType ?? "change";
+          t.mode = taskType;
           // 內容與這次新增的圖片引用都存好後才檢查，通過才排程；否則維持待確認。
           await saveTaskImageRefs(c, t, messages);
           const blockers = hold ? undefined : await queueIfImagesUsable(c, t);
@@ -1958,7 +1985,7 @@ export class Triage {
               held ? null : "系統規則",
             ],
           );
-          await recordContextEvidence(c, t.id, "triage-selected", documents.filter(doc => !related.source_ids.includes(doc.source_id)));
+          await recordContextEvidence(c, t.id, "triage-selected", documents.filter(doc => !merging.source_ids.includes(doc.source_id)));
           await this.db.audit(
             t.id,
             "merged",
@@ -1982,11 +2009,11 @@ export class Triage {
           if (held && t.question) await askInGroup(c, t);
           continue;
         }
-        const { hold: manual, permit } = review(projectId, !!risk, !!related && !isQuery);
+        const { hold: manual, permit } = review(projectId, !!risk);
         const key = `${group.id}:${[...d.sourceIds].sort().join(",")}:${d.title}`;
         const t = (
           await c.query(
-            "INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,parent_id,dedupe_key,suggestions,mode,question,assumptions,check_draft,discord_thread_id,auto_continue_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'awaiting_approval',$9,$10,$11,$12,$13,$14,$15,$16,$17) ON CONFLICT(dedupe_key) DO NOTHING RETURNING *",
+            "INSERT INTO tasks(project_id,group_id,title,summary,acceptance,risk_reasons,missing,source_ids,status,parent_id,dedupe_key,suggestions,mode,question,assumptions,check_draft,discord_thread_id,auto_continue_version,review_holds) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'awaiting_approval',$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) ON CONFLICT(dedupe_key) DO NOTHING RETURNING *",
             [
               projectId,
               group.id,
@@ -2008,6 +2035,7 @@ export class Triage {
                 : null,
               threadId,
               permit ? 1 : null,
+              holds,
             ],
           )
         ).rows[0] as Task | undefined;

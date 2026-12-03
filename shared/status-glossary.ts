@@ -1,4 +1,5 @@
-import type { TaskStatus, Project, Group, ImageBlocker } from "./types.js";
+import type { TaskStatus, Project, Group, ImageBlocker, Task } from "./types.js";
+import { reviewHoldKinds, type ReviewHold } from "./review-holds.js";
 
 export const memberRoleLabels = {
   admin: "管理者",
@@ -207,6 +208,26 @@ export const taskClarificationLabels = {
   amend: "修改這一題",
   amendEvidence: "補充需求",
 } as const;
+
+export const reviewHoldLabels: Record<ReviewHold, string> = {
+  mode: "任務類型曾在查詢與修改之間改變",
+  source: "來源曾編輯、撤回、到期或無法取得",
+  branch: "目標分支尚未明確指定",
+  attachment: "附件讀不到，無法確認補充內容能否取代",
+};
+export const reviewHoldsUnknown = "升級前的任務沒有完整的等待原因紀錄";
+
+/** 管理者通知與任務詳情共用。修改任務每版都要核准，不必另外說明沒有紀錄。 */
+export function reviewHoldReasons(task: Pick<Task, "mode" | "review_holds">) {
+  const holds = task.review_holds;
+  if (!holds)
+    return holds === null && task.mode === "query" ? [reviewHoldsUnknown] : [];
+  return reviewHoldKinds.flatMap((hold) =>
+    holds[hold] === undefined
+      ? []
+      : [`${reviewHoldLabels[hold]}（第 ${holds[hold]} 版起）`],
+  );
+}
 
 export const taskAcceptanceLabels = {
   heading: "預期驗收條件",

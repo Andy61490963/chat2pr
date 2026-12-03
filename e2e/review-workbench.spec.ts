@@ -69,6 +69,7 @@ test("桌面佇列依等待時間排序，每列只有一個決定按鈕，審�
     task: {
       ...firstDetail.task,
       risk_reasons: ["修改會影響範例匯出流程。"],
+      review_holds: { attachment: 1 },
       assumptions: ["沿用示範表單的欄位順序。"],
     },
   });
@@ -163,6 +164,9 @@ test("桌面佇列依等待時間排序，每列只有一個決定按鈕，審�
   await expect(
     review.getByRole("list", { name: "風險與待確認事項" }),
   ).toContainText("修改會影響範例匯出流程");
+  await expect(
+    review.getByRole("list", { name: "風險與待確認事項" }),
+  ).toContainText("附件讀不到，無法確認補充內容能否取代（第 1 版起）");
   await expect(
     review.getByRole("region", { name: "我先這樣假設" }),
   ).toContainText("沿用示範表單的欄位順序。");

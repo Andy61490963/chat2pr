@@ -2,7 +2,7 @@ import { useId, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { pickListReviewId, type ReviewItem } from "../../shared/review-queue.js";
-import { groupPlatformLabels, inboxStatusLabels } from "../../shared/status-glossary.js";
+import { groupPlatformLabels, inboxStatusLabels, reviewHoldReasons } from "../../shared/status-glossary.js";
 import type { Task } from "../../shared/types.js";
 import { ago, type Detail, type State } from "./shared";
 
@@ -10,6 +10,7 @@ function simpleChange(task: Task) {
   return task.mode === "change" && task.status === "awaiting_approval" &&
     !task.last_error && !task.question && task.missing?.length === 0 && task.suggestions?.length === 0 &&
     task.risk_reasons?.length === 0 && task.pending_paths?.length === 0 &&
+    !reviewHoldReasons(task).length &&
     !task.assumptions?.length && !task.baseline_repair && !task.check_draft &&
     !task.project_routing?.relatedProjects?.length &&
     (!task.project_routing || task.project_routing.status === "clear") &&
